@@ -321,7 +321,10 @@ jobs:
         $testOutput = & (Join-Path $out 'WorldTest.exe') 2>&1
         $testCode = $LASTEXITCODE
         $testOutput | ForEach-Object { Write-Host $_ }
-        if (($testCode -ne 0) -or ($testOutput -notmatch 'ALL PASS')) {
+        # -notmatch on an array returns the lines that do not match, which is "true"
+        # whenever the output has more than one line, so flatten it first.
+        $testText = ($testOutput | Out-String)
+        if (($testCode -ne 0) -or ($testText -notmatch 'ALL PASS')) {
           $failed = $testOutput | Select-String -Pattern 'FAIL' | Select-Object -First 8
           foreach ($line in $failed) { Write-Host "::error::WorldTest: $line" }
           Write-Host "::error::WorldTest: exit code $testCode, ALL PASS missing"
