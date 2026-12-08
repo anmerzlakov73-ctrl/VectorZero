@@ -1,0 +1,102 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <d3d12.h>
+
+//
+// BindlessHeap.h - one shader-visible descriptor heap, indexed from HLSL.
+//
+// With Shader Model 6.6 the descriptor heap itself is the binding mechanism:
+// a shader reads `ResourceDescriptorHeap[index]`, so the engine no longer has to
+// rebuild root signatures or descriptor tables when the set of resources
+// changes. This class owns that heap and hands out dense indices:
+//
+//     u32 slot = bindless.CreateRawBufferSrv(vertexBuffer);
+//     ... pass `slot` to the shader through a 32-bit root constant ...
+//     bindless.Release(slot);            // slot is reusable again
+//
+// Slot bookkeeping is a bitmap (no STL, no allocation, O(words) first-fit scan),
+// which keeps the object a fixed ~600 bytes and makes allocation deterministic.
+//
+// Bound to the pipeline with Bind(): it must be called after every
+// SetPipelineState/Reset, because the heap binding is part of the command list
+// state, not of the root signature.
+//
+
+namespace VZ
+{
+    // Engine-wide scalar aliases (identical redeclaration is fine, so this
+    // header stays self-contained).
+    using i8  = std::int8_t;
+    using u8  = std::uint8_t;
+    using i16 = std::int16_t;
+    using u16 = std::uint16_t;
+    using i32 = std::int32_t;
+    using u32 = std::uint32_t;
+    using i64 = std::int64_t;
+    using u64 = std::uint64_t;
+    using f32 = float;
+    using f64 = double;
+    using usize = std::size_t;
+
+    namespace Rhi
+    {
+        class GpuBuffer;
+
+        class BindlessHeap
+        {
+        public:
+            // Hard ceiling: one word of bitmap per 64 slots, 64 words = 4 KiB of
+            // bitmap at the maximum. 4096 shader-visible descriptors is far more
+            // than this milestone needs and still fits the 1M-descriptor tier.
+            static constexpr u32 kMaxCapacity = 4096;
+            static constexpr u32 kInvalidSlot = 0xFFFFFFFFu;
+
+            BindlessHeap() noexcept = default;
+            ~BindlessHeap() noexcept { Shutdown(); }
+
+            BindlessHeap(const BindlessHeap&) = delete;
+            BindlessHeap& operator=(const BindlessHeap&) = delete;
+
+            // Creates a shader-visible heap with D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.
+            bool Initialize(ID3D12Device* device, u32 capacity = 256, const wchar_t* debugName = nullptr) noexcept;
+            void Shutdown() noexcept;
+
+            bool IsValid() const noexcept { return m_Heap != nullptr; }
+            u32  Capacity() const noexcept { return m_Capacity; }
+            u32  AllocatedCount() const noexcept { return m_Allocated; }
+
+            // Whole-buffer raw SRV (ByteAddressBuffer): R32_TYPELESS + RAW flag.
+            // Returns the heap index, or kInvalidSlot when the buffer is unusable
+            // or the heap is full.
+            u32 CreateRawBufferSrv(const GpuBuffer& buffer) noexcept;
+
+            // Frees a slot. Safe to call with kInvalidSlot (no-op).
+            void Release(u32 slot) noexcept;
+
+            // SetDescriptorHeaps with this heap. Must run after the command list
+            // was reset or a new PSO was set.
+            void Bind(ID3D12GraphicsCommandList* commandList) const noexcept;
+
+            ID3D12DescriptorHeap* Heap() const noexcept { return m_Heap; }
+            u32 DescriptorSize() const noexcept { return m_DescriptorSize; }
+
+        private:
+            static constexpr u32 kWordCount = kMaxCapacity / 64u;
+
+            u32 FindFreeSlot() const noexcept;
+            D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(u32 slot) const noexcept;
+            D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(u32 slot) const noexcept;
+
+            ID3D12Device*         m_Device = nullptr;      // borrowed
+            ID3D12DescriptorHeap* m_Heap = nullptr;
+            u32                   m_Capacity = 0;
+            u32                   m_DescriptorSize = 0;
+            u32                   m_Allocated = 0;
+
+            // One bit per slot: 1 = occupied.
+            u64 m_Occupied[kWordCount] = {};
+        };
+    }
+}

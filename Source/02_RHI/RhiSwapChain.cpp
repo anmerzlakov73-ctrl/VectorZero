@@ -17,13 +17,19 @@
 // RhiSwapChain.cpp - flip-model swap chain setup, per-frame command state and
 // the fence/event pacing that keeps several frames in flight.
 //
-// Frame flow of ClearAndPresent():
+// Frame flow (BeginFrame / EndFrame, ClearAndPresent is both halves in one go):
 //   1. wait for the fence value of the back buffer we are about to reuse;
 //   2. reset that frame's allocator/list, transition PRESENT -> RENDER_TARGET,
-//      clear, transition back RENDER_TARGET -> PRESENT;
-//   3. execute, Present (tearing path uses SyncInterval 0 + ALLOW_TEARING);
-//   4. signal the fence for this frame and advance to the next back buffer
+//      bind RTV + DSV with viewport/scissor, clear colour and depth;
+//   3. ... the renderer records its draws here ...
+//   4. transition back RENDER_TARGET -> PRESENT, execute, Present (the tearing
+//      path uses SyncInterval 0 + ALLOW_TEARING);
+//   5. signal the fence for this frame and advance to the next back buffer
 //      without blocking - the wait happens lazily in step 1 of a later frame.
+//
+// The depth buffer stays in D3D12_RESOURCE_STATE_DEPTH_WRITE for the whole
+// lifetime of the swap chain: every frame writes it, so it never needs a
+// per-frame barrier.
 //
 
 namespace VZ
@@ -186,6 +192,8 @@ namespace VZ
             m_Fence = fence.Detach();
             m_FenceEvent = fenceEvent;
 
+            if (!CreateDepthBuffer(d3dDevice, width, height)) return false;
+
             m_RtvDescriptorSize = rtvDescriptorSize;
             m_Width = width;
             m_Height = height;
@@ -207,6 +215,8 @@ namespace VZ
                 m_FenceValues[i] = 0;
             }
 
+            SafeRelease(m_DepthBuffer);
+            SafeRelease(m_DsvHeap);
             SafeRelease(m_RtvHeap);
             SafeRelease(m_Fence);
 
@@ -221,6 +231,7 @@ namespace VZ
             m_Device = nullptr;         // borrowed from RhiDevice
             m_CommandQueue = nullptr;   // borrowed from RhiDevice
 
+            m_FrameRecording = false;
             m_Width = 0;
             m_Height = 0;
             m_FrameIndex = 0;
@@ -229,9 +240,70 @@ namespace VZ
             m_NextFenceValue = 1;
         }
 
-        bool RhiSwapChain::ClearAndPresent(const f32 clearColor[4]) noexcept
+        bool RhiSwapChain::CreateDepthBuffer(ID3D12Device* device, u32 width, u32 height) noexcept
         {
-            if ((m_SwapChain == nullptr) || (m_CommandQueue == nullptr) || (m_Fence == nullptr)) return false;
+#if !defined(_MSC_VER)
+            (void)device;
+            (void)width;
+            (void)height;
+            return false;
+#else
+            if ((device == nullptr) || (width == 0) || (height == 0)) return false;
+
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            heap.CreationNodeMask = 1;
+            heap.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = width;
+            desc.Height = height;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_D32_FLOAT;
+            desc.SampleDesc.Count = 1;
+            desc.SampleDesc.Quality = 0;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+            D3D12_CLEAR_VALUE clearValue{};
+            clearValue.Format = DXGI_FORMAT_D32_FLOAT;
+            clearValue.DepthStencil.Depth = 1.0f;
+            clearValue.DepthStencil.Stencil = 0;
+
+            // Created already in DEPTH_WRITE: the buffer is written every frame and
+            // never read as a texture, so it needs no transition at all.
+            if (FAILED(device->CreateCommittedResource(&heap,
+                                                       D3D12_HEAP_FLAG_NONE,
+                                                       &desc,
+                                                       D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                       &clearValue,
+                                                       IID_PPV_ARGS(&m_DepthBuffer))))
+            {
+                return false;
+            }
+            (void)m_DepthBuffer->SetName(L"VectorZero Depth");
+
+            D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
+            dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            dsvHeapDesc.NumDescriptors = 1;
+            dsvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+            if (FAILED(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&m_DsvHeap)))) return false;
+
+            D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+            dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+            dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
+            device->CreateDepthStencilView(m_DepthBuffer, &dsvDesc, m_DsvHeap->GetCPUDescriptorHandleForHeapStart());
+            return true;
+#endif
+        }
+
+        ID3D12GraphicsCommandList* RhiSwapChain::BeginFrame(const f32 clearColor[4]) noexcept
+        {
+            if ((m_SwapChain == nullptr) || (m_CommandQueue == nullptr) || (m_Fence == nullptr)) return nullptr;
+            if (m_FrameRecording) return nullptr;      // the previous frame was not finished
 
             const u32 frame = m_FrameIndex;
             WaitForFrame(frame);
@@ -239,10 +311,10 @@ namespace VZ
             ID3D12CommandAllocator* allocator = m_CommandAllocators[frame];
             ID3D12GraphicsCommandList* commandList = m_CommandLists[frame];
             ID3D12Resource* backBuffer = m_BackBuffers[frame];
-            if ((allocator == nullptr) || (commandList == nullptr) || (backBuffer == nullptr)) return false;
+            if ((allocator == nullptr) || (commandList == nullptr) || (backBuffer == nullptr)) return nullptr;
 
-            if (FAILED(allocator->Reset())) return false;
-            if (FAILED(commandList->Reset(allocator, nullptr))) return false;
+            if (FAILED(allocator->Reset())) return nullptr;
+            if (FAILED(commandList->Reset(allocator, nullptr))) return nullptr;
 
             D3D12_RESOURCE_BARRIER barrier = MakeTransition(backBuffer,
                                                             D3D12_RESOURCE_STATE_PRESENT,
@@ -252,13 +324,53 @@ namespace VZ
             const D3D12_CPU_DESCRIPTOR_HANDLE rtv =
                 OffsetDescriptor(m_RtvHeap->GetCPUDescriptorHandleForHeapStart(), frame * m_RtvDescriptorSize);
 
-            commandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-            commandList->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
+            D3D12_VIEWPORT viewport{};
+            viewport.TopLeftX = 0.0f;
+            viewport.TopLeftY = 0.0f;
+            viewport.Width = static_cast<float>(m_Width);
+            viewport.Height = static_cast<float>(m_Height);
+            viewport.MinDepth = 0.0f;
+            viewport.MaxDepth = 1.0f;
 
-            barrier = MakeTransition(backBuffer,
-                                     D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                     D3D12_RESOURCE_STATE_PRESENT);
+            D3D12_RECT scissor{};
+            scissor.left = 0;
+            scissor.top = 0;
+            scissor.right = static_cast<LONG>(m_Width);
+            scissor.bottom = static_cast<LONG>(m_Height);
+
+            commandList->RSSetViewports(1, &viewport);
+            commandList->RSSetScissorRects(1, &scissor);
+
+            // The depth target lives for the whole swap chain lifetime, so binding
+            // it here keeps every frame renderer-agnostic.
+            const D3D12_CPU_DESCRIPTOR_HANDLE dsv = (m_DsvHeap != nullptr)
+                ? m_DsvHeap->GetCPUDescriptorHandleForHeapStart()
+                : D3D12_CPU_DESCRIPTOR_HANDLE{ 0 };
+
+            commandList->OMSetRenderTargets(1, &rtv, FALSE, (m_DsvHeap != nullptr) ? &dsv : nullptr);
+            commandList->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
+            if (m_DsvHeap != nullptr)
+                commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+            m_FrameRecording = true;
+            return commandList;
+        }
+
+        bool RhiSwapChain::EndFrame() noexcept
+        {
+            if (!m_FrameRecording) return false;
+
+            const u32 frame = m_FrameIndex;
+            ID3D12GraphicsCommandList* commandList = m_CommandLists[frame];
+            ID3D12Resource* backBuffer = m_BackBuffers[frame];
+            if ((commandList == nullptr) || (backBuffer == nullptr)) return false;
+
+            D3D12_RESOURCE_BARRIER barrier = MakeTransition(backBuffer,
+                                                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                            D3D12_RESOURCE_STATE_PRESENT);
             commandList->ResourceBarrier(1, &barrier);
+
+            m_FrameRecording = false;
 
             if (FAILED(commandList->Close())) return false;
 
@@ -279,6 +391,22 @@ namespace VZ
 
             m_FrameIndex = m_SwapChain->GetCurrentBackBufferIndex();
             return true;
+        }
+
+        bool RhiSwapChain::ClearAndPresent(const f32 clearColor[4]) noexcept
+        {
+            if (BeginFrame(clearColor) == nullptr) return false;
+            return EndFrame();
+        }
+
+        u64 RhiSwapChain::LastSignalledFenceValue() const noexcept
+        {
+            return (m_NextFenceValue == 1) ? 0 : (m_NextFenceValue - 1);
+        }
+
+        u64 RhiSwapChain::CompletedFenceValue() const noexcept
+        {
+            return (m_Fence != nullptr) ? m_Fence->GetCompletedValue() : 0;
         }
 
         void RhiSwapChain::WaitForFrame(u32 frameIndex) noexcept

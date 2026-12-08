@@ -41,6 +41,8 @@ namespace VZ
     using f64 = double;
     using usize = std::size_t;
 
+    class Input;
+
     struct WindowDesc
     {
         const wchar_t* Title = L"VectorZero";
@@ -72,6 +74,11 @@ namespace VZ
         // Native HWND as an opaque pointer (see Window.cpp for the cast).
         void* NativeHandle() const noexcept { return m_Handle; }
 
+        // Routes every raw message to `input` before the window handles it, so
+        // 01_Core/Platform keeps a single message path (keyboard, Raw Input, mouse
+        // buttons all arrive here). Pass nullptr to detach.
+        void AttachInput(Input* input) noexcept { m_Input = input; }
+
         // Current client area size, kept in sync with WM_SIZE.
         u32 ClientWidth() const noexcept { return m_Width; }
         u32 ClientHeight() const noexcept { return m_Height; }
@@ -82,6 +89,7 @@ namespace VZ
         bool HandleMessage(void* nativeHandle, u32 message, u64 wParam, i64 lParam, i64& result) noexcept;
 
     private:
+        Input* m_Input = nullptr;       // optional, not owned
         void* m_Handle = nullptr;       // HWND
         u32   m_Width = 0;              // client width, pixels
         u32   m_Height = 0;             // client height, pixels

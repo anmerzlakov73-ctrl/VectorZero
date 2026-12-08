@@ -1,0 +1,189 @@
+#include "06_GameRuntime/DemoRenderer.h"
+
+#include "02_RHI/RhiDevice.h"
+#include "02_RHI/RhiSwapChain.h"
+#include "02_RHI/ShaderLibrary.h"
+
+#include <cstring>
+
+//
+// DemoRenderer.cpp - pipeline creation and the per-frame draw of the cube.
+//
+// Cube geometry: six quads, each in its own colour, built once as a constexpr
+// table and uploaded through GpuBuffer::UploadSync() (a blocking load-time
+// copy). Nothing about the vertex data is described to the input assembler -
+// the pipeline state has no input layout, and Cube.hlsl reads the bytes back by
+// offset.
+//
+
+namespace VZ
+{
+    namespace
+    {
+        // 36 vertices, position + flat per-face colour, 24 bytes each.
+        constexpr DemoRenderer::Vertex kCubeVertices[DemoRenderer::kVertexCount] =
+        {
+            {    1.0f,   -1.0f,   -1.0f, 1.00f, 0.25f, 0.25f },   // +X
+            {    1.0f,    1.0f,   -1.0f, 1.00f, 0.25f, 0.25f },   // +X
+            {    1.0f,    1.0f,    1.0f, 1.00f, 0.25f, 0.25f },   // +X
+            {    1.0f,   -1.0f,   -1.0f, 1.00f, 0.25f, 0.25f },   // +X
+            {    1.0f,    1.0f,    1.0f, 1.00f, 0.25f, 0.25f },   // +X
+            {    1.0f,   -1.0f,    1.0f, 1.00f, 0.25f, 0.25f },   // +X
+            {   -1.0f,   -1.0f,    1.0f, 0.25f, 0.85f, 0.95f },   // -X
+            {   -1.0f,    1.0f,    1.0f, 0.25f, 0.85f, 0.95f },   // -X
+            {   -1.0f,    1.0f,   -1.0f, 0.25f, 0.85f, 0.95f },   // -X
+            {   -1.0f,   -1.0f,    1.0f, 0.25f, 0.85f, 0.95f },   // -X
+            {   -1.0f,    1.0f,   -1.0f, 0.25f, 0.85f, 0.95f },   // -X
+            {   -1.0f,   -1.0f,   -1.0f, 0.25f, 0.85f, 0.95f },   // -X
+            {   -1.0f,    1.0f,   -1.0f, 0.35f, 0.90f, 0.35f },   // +Y
+            {   -1.0f,    1.0f,    1.0f, 0.35f, 0.90f, 0.35f },   // +Y
+            {    1.0f,    1.0f,    1.0f, 0.35f, 0.90f, 0.35f },   // +Y
+            {   -1.0f,    1.0f,   -1.0f, 0.35f, 0.90f, 0.35f },   // +Y
+            {    1.0f,    1.0f,    1.0f, 0.35f, 0.90f, 0.35f },   // +Y
+            {    1.0f,    1.0f,   -1.0f, 0.35f, 0.90f, 0.35f },   // +Y
+            {   -1.0f,   -1.0f,    1.0f, 0.85f, 0.35f, 0.85f },   // -Y
+            {   -1.0f,   -1.0f,   -1.0f, 0.85f, 0.35f, 0.85f },   // -Y
+            {    1.0f,   -1.0f,   -1.0f, 0.85f, 0.35f, 0.85f },   // -Y
+            {   -1.0f,   -1.0f,    1.0f, 0.85f, 0.35f, 0.85f },   // -Y
+            {    1.0f,   -1.0f,   -1.0f, 0.85f, 0.35f, 0.85f },   // -Y
+            {    1.0f,   -1.0f,    1.0f, 0.85f, 0.35f, 0.85f },   // -Y
+            {   -1.0f,   -1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
+            {    1.0f,   -1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
+            {    1.0f,    1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
+            {   -1.0f,   -1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
+            {    1.0f,    1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
+            {   -1.0f,    1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
+            {    1.0f,   -1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
+            {   -1.0f,   -1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
+            {   -1.0f,    1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
+            {    1.0f,   -1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
+            {   -1.0f,    1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
+            {    1.0f,    1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
+        };
+
+        static_assert(sizeof(DemoRenderer::Vertex) == DemoRenderer::kVertexStride,
+                      "Vertex struct must stay tightly packed at 24 bytes");
+    }
+
+    bool DemoRenderer::Initialize(Rhi::RhiDevice& device, Rhi::RhiSwapChain& swapChain) noexcept
+    {
+        Shutdown();
+
+        if (!device.IsValid() || !swapChain.IsValid()) return false;
+        if (!Rhi::ShaderLibrary::IsValid()) return false;      // dxc build step did not run
+
+        m_Device = &device;
+        m_SwapChain = &swapChain;
+
+        ID3D12Device* d3dDevice = device.Device();
+        if (d3dDevice == nullptr) return false;
+
+        // ---- bindless heap: the only descriptor heap the draw path touches ----
+        if (!m_Bindless.Initialize(d3dDevice, 64, L"VectorZero Bindless Heap")) return false;
+
+        // ---- root signature: b0 root constants + b1 root CBV ------------------
+        if (!m_RootSignature.Initialize(d3dDevice, kRootConstantCount, true, L"VectorZero Root Signature"))
+        {
+            return false;
+        }
+
+        // ---- pipeline state: no input layout, no descriptor tables ------------
+        Rhi::PipelineDesc pipelineDesc;
+        pipelineDesc.VertexShaderBytecode = Rhi::ShaderLibrary::CubeVertexShader();
+        pipelineDesc.VertexShaderSize = Rhi::ShaderLibrary::CubeVertexShaderSize();
+        pipelineDesc.PixelShaderBytecode = Rhi::ShaderLibrary::CubePixelShader();
+        pipelineDesc.PixelShaderSize = Rhi::ShaderLibrary::CubePixelShaderSize();
+        pipelineDesc.RenderTargetFormat = swapChain.RenderTargetFormat();
+        pipelineDesc.DepthStencilFormat = swapChain.DepthStencilFormat();
+        // No culling: the cube is convex, so the depth test alone resolves which
+        // face is visible, and the demo cannot be broken by a winding mistake.
+        pipelineDesc.CullMode = D3D12_CULL_MODE_NONE;
+        pipelineDesc.DepthEnable = true;
+
+        if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc, L"VectorZero Cube PSO"))
+        {
+            return false;
+        }
+
+        // ---- upload ring: per-frame matrices ---------------------------------
+        if (!m_UploadRing.Initialize(d3dDevice, 1ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
+
+        // ---- cube vertices: default heap, filled once -------------------------
+        if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Cube Vertices"))
+        {
+            return false;
+        }
+        if (!m_CubeVertices.UploadSync(d3dDevice,
+                                       device.CommandQueue(),
+                                       kCubeVertices,
+                                       kVertexBufferSize,
+                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+        {
+            return false;
+        }
+
+        // ---- bindless slot for the vertex buffer ------------------------------
+        m_VertexSlot = m_Bindless.CreateRawBufferSrv(m_CubeVertices);
+        return IsValid();
+    }
+
+    void DemoRenderer::Shutdown() noexcept
+    {
+        if (m_Bindless.IsValid() && (m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot))
+        {
+            m_Bindless.Release(m_VertexSlot);
+        }
+        m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
+
+        if (m_SwapChain != nullptr) m_SwapChain->WaitForGpu();
+
+        m_CubeVertices.Shutdown();
+        m_PipelineState.Shutdown();
+        m_RootSignature.Shutdown();
+        m_UploadRing.Shutdown();
+        m_Bindless.Shutdown();
+
+        m_Device = nullptr;
+        m_SwapChain = nullptr;
+    }
+
+    bool DemoRenderer::RenderFrame(const f32 clearColor[4], const FrameMatrices& matrices) noexcept
+    {
+        if (!IsValid() || (m_SwapChain == nullptr)) return false;
+
+        // Recycle the oldest ring segment (its frame is done) before writing.
+        m_UploadRing.BeginFrame(m_SwapChain->CompletedFenceValue());
+
+        ID3D12GraphicsCommandList* commandList = m_SwapChain->BeginFrame(clearColor);
+        if (commandList == nullptr) return false;
+
+        // Matrices go into GPU-visible memory: the GPU reads them at execution
+        // time, so a stack copy would be a use-after-free.
+        const Rhi::UploadRingBuffer::Allocation constants =
+            m_UploadRing.Allocate(sizeof(FrameMatrices), Rhi::UploadRingBuffer::kDefaultAlignment);
+
+        if (!constants.IsValid())
+        {
+            (void)m_SwapChain->EndFrame();      // still present the cleared frame
+            return false;
+        }
+        std::memcpy(constants.Cpu, &matrices, sizeof(FrameMatrices));
+
+        m_Bindless.Bind(commandList);           // ResourceDescriptorHeap[] source
+        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
+        commandList->SetPipelineState(m_PipelineState.Get());
+        commandList->SetGraphicsRootConstantBufferView(1, constants.Gpu);
+
+        DrawConstants draw{};
+        draw.VertexHeapSlot = m_VertexSlot;
+        commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+
+        // Vertex pulling: the IA only needs a topology, no buffers.
+        commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        commandList->DrawInstanced(kVertexCount, 1, 0, 0);
+
+        const bool presented = m_SwapChain->EndFrame();
+        m_UploadRing.EndFrame(m_SwapChain->LastSignalledFenceValue());
+        return presented;
+    }
+}
