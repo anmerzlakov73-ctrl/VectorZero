@@ -35,8 +35,8 @@
 
          This only guarantees the order when the reference resolves through a
          solution configuration - that is, when 05_AssetCooker is itself listed in
-         the .sln. It is listed in both ApexCore.sln and VectorZero.sln, with an
-         explicit ProjectDependencies entry, because a reference to a project the
+         the .sln. It is listed in VectorZero.sln, with an explicit ProjectDependencies
+         entry, because a reference to a project the
          solution does not know about is built with default global properties
          (Debug|x64) and leaves the requested configuration without an exe:
          MSB3073 / "'05_AssetCooker.exe' is not recognized" (9009). -->

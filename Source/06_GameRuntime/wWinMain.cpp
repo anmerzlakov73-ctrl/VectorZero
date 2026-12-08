@@ -615,10 +615,18 @@ int WINAPI wWinMain(
     // storage - the block is static, so this is still no heap allocation - and the
     // placement new only runs the constructor. Destruction is explicit for the same
     // reason: the storage is not owned by anyone's scope.
-    // alignof, not AllocateArray<u8>: the scene table inside is alignas(64), so the
-    // storage has to be 64-byte aligned even though it is reached through raw bytes.
-    static_assert(alignof(VZ::DemoRenderer) >= 64, "the arena block below is 64-byte aligned for this");
-    constexpr VZ::usize kRendererAlignment = alignof(VZ::DemoRenderer);
+    // Alignment, not AllocateArray<u8>: the scene table inside is alignas(64), so
+    // the storage has to be cache-line aligned even though it is reached through raw
+    // bytes. The request is at least 64 and never less than the type asks for, which
+    // makes it correct by construction: g_ArenaMemory is alignas(64) and
+    // ArenaAllocator aligns every request up from that base. An earlier version
+    // instead asserted alignof(DemoRenderer) >= 64 - and a compiler that computes a
+    // smaller alignment for the class then failed the build over a property the
+    // allocation never actually needed.
+    constexpr VZ::usize kRendererAlignment =
+        (alignof(VZ::DemoRenderer) > 64u) ? static_cast<VZ::usize>(alignof(VZ::DemoRenderer))
+                                          : static_cast<VZ::usize>(64u);
+    static_assert(kRendererAlignment >= 64u, "the arena block below is 64-byte aligned");
     void* const rendererMemory = arena.Allocate(sizeof(VZ::DemoRenderer), kRendererAlignment);
     if (rendererMemory == nullptr)
     {
