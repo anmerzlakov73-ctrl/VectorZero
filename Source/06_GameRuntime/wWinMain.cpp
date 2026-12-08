@@ -281,6 +281,20 @@ namespace
         }
     }
 
+    // "#RRGGBB" of one captured pixel, so a flat frame names its own colour.
+    void AppendHexColor(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length,
+                        const VZ::u8* pixel) noexcept
+    {
+        static const wchar_t kDigits[] = L"0123456789abcdef";
+        AppendText(buffer, capacity, length, L"#");
+        for (VZ::u32 channel = 0; channel < 3u; ++channel)
+        {
+            const VZ::u8 value = (pixel != nullptr) ? pixel[channel] : 0u;
+            wchar_t pair[3] = { kDigits[(value >> 4u) & 0x0Fu], kDigits[value & 0x0Fu], L'\0' };
+            AppendText(buffer, capacity, length, pair);
+        }
+    }
+
     // One line for everything the GPU decided, written by whoever asks for it.
     //
     // The smoke report and the `--frames` run have to produce byte-identical text,
@@ -1118,6 +1132,46 @@ int WINAPI wWinMain(
             break;
         }
 
+        // --- what the GPU is about to be handed ------------------------------
+        //
+        // A frame that fills the viewport with one flat colour has two possible
+        // causes: the geometry is wrong (a scale of kilometres), or the draw reads
+        // the wrong buffer. The numbers below separate them, and the smoke run is
+        // the only place they are cheap enough to print.
+        if (options.SmokeTest && (framesPresented == 0u))
+        {
+            VZ::f32 maxScale = 0.0f;
+            VZ::f32 maxRadius = 0.0f;
+            VZ::u32 giants = 0;
+            for (VZ::u32 index = 0; index < instanceCount; ++index)
+            {
+                const VZ::WorldRenderInstance& instance = instances[index];
+                if (instance.Scale > maxScale) maxScale = instance.Scale;
+                if (instance.Radius > maxRadius) maxRadius = instance.Radius;
+                if (instance.Scale > 200.0f) ++giants;
+            }
+
+            wchar_t line[192] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 192, length, L"objects: ");
+            AppendUnsigned(line, 192, length, instanceCount);
+            AppendText(line, 192, length, L" | max half-extent ");
+            AppendFixed2(line, 192, length, maxScale);
+            AppendText(line, 192, length, L" m | max radius ");
+            AppendFixed2(line, 192, length, maxRadius);
+            AppendText(line, 192, length, L" m | larger than 200 m: ");
+            AppendUnsigned(line, 192, length, giants);
+            AppendText(line, 192, length, L" | first centre (");
+            AppendFixed2(line, 192, length, instances[0].Center[0]);
+            AppendText(line, 192, length, L", ");
+            AppendFixed2(line, 192, length, instances[0].Center[1]);
+            AppendText(line, 192, length, L", ");
+            AppendFixed2(line, 192, length, instances[0].Center[2]);
+            AppendText(line, 192, length, L")");
+            VZ::StartupTrace::Write(line);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
         // --- GPU-driven frame: culling dispatch + one indirect draw ---
         // The automated run captures its frame and inspects it: with back-face
         // culling enabled a winding mistake draws nothing at all, and with GPU-side
@@ -1225,6 +1279,27 @@ int WINAPI wWinMain(
                     AppendText(detail, 64, detailLength, L" distinct shades");
                     VZ::StartupTrace::Write(L"image: ");
                     VZ::StartupTrace::Write(detail);
+                    VZ::StartupTrace::Write(L"\n");
+                }
+
+                {
+                    // The colour samples ride in the trace: a flat frame that names
+                    // its own colour is diagnosable from an annotation, a percentage
+                    // is not.
+                    const VZ::u8* const samples = renderer->SamplePixels();
+                    wchar_t colours[160] = {};
+                    VZ::u32 coloursLength = 0;
+                    AppendText(colours, 160, coloursLength, L"image: corners ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 0);
+                    AppendText(colours, 160, coloursLength, L" ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 4);
+                    AppendText(colours, 160, coloursLength, L" ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 8);
+                    AppendText(colours, 160, coloursLength, L" ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 12);
+                    AppendText(colours, 160, coloursLength, L" | centre ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 16);
+                    VZ::StartupTrace::Write(colours);
                     VZ::StartupTrace::Write(L"\n");
                 }
 

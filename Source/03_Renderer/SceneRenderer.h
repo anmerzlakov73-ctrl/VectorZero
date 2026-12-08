@@ -356,6 +356,7 @@ namespace VZ
         u32 m_VisiblePhase2Slot = Rhi::BindlessHeap::kInvalidSlot;    // phase 2
         u32 m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
+        bool m_SlotsReported = false;
 
         // Resource states, tracked explicitly. Every transition goes through
         // TransitionTo(), which is a no-op when the state already matches, so a

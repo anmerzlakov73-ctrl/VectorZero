@@ -258,6 +258,26 @@ namespace VZ
             }
         }
 
+        // Five pixels, taken before the unmap: corners and centre. This is what
+        // turns "the frame is flat" from a guess into a colour a human can read.
+        if ((m_CaptureWidth > 2u) && (m_CaptureHeight > 2u))
+        {
+            const auto sample = [&](u32 x, u32 y, u8* out) noexcept
+            {
+                const u8* pixel = pixels + (static_cast<usize>(y) * m_CapturePitch) +
+                                  (static_cast<usize>(x) * 4u);
+                out[0] = pixel[0];
+                out[1] = pixel[1];
+                out[2] = pixel[2];
+                out[3] = pixel[3];
+            };
+            sample(0u, 0u, m_SampledPixels + 0);
+            sample(m_CaptureWidth - 1u, 0u, m_SampledPixels + 4);
+            sample(0u, m_CaptureHeight - 1u, m_SampledPixels + 8);
+            sample(m_CaptureWidth - 1u, m_CaptureHeight - 1u, m_SampledPixels + 12);
+            sample(m_CaptureWidth / 2u, m_CaptureHeight / 2u, m_SampledPixels + 16);
+        }
+
         m_CaptureBuffer->Unmap(0, nullptr);
 
         m_CapturedPixels = m_CaptureWidth * m_CaptureHeight;

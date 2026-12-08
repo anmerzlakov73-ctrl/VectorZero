@@ -1045,6 +1045,36 @@ namespace VZ
             return WriteDiagnostic("Hi-Z depth source: ", m_HiZ.LastErrorText());
         }
 
+        // One line, once: the numbers a bindless bug shows up in. Two passes sharing
+        // a slot is invisible in a shader and unmissable here.
+        if (!m_SlotsReported)
+        {
+            m_SlotsReported = true;
+            VZ::StartupTrace::Write(L"  bindless slots: vertex ");
+            wchar_t numbers[96] = {};
+            VZ::u32 length = 0;
+            auto appendSlot = [&](u32 value)
+            {
+                if (length != 0u) numbers[length++] = L',';
+                wchar_t digits[12] = {};
+                VZ::u32 count = 0;
+                do { digits[count++] = static_cast<wchar_t>(L'0' + (value % 10u)); value /= 10u; }
+                while ((value != 0u) && (count < 12u));
+                while ((count > 0u) && (length < 95u)) numbers[length++] = digits[--count];
+            };
+            appendSlot(m_VertexSlot);
+            appendSlot(m_ObjectSlot);
+            appendSlot(m_VisibleSlot);
+            appendSlot(m_VisiblePhase2Slot);
+            appendSlot(m_CounterUavSlot);
+            appendSlot(m_HiZ.DepthSrvSlot());
+            appendSlot(m_HiZ.SrvSlot());
+            numbers[length] = L'\0';
+            VZ::StartupTrace::Write(numbers);
+            VZ::StartupTrace::Write(L" (vertex, objects, phase1 list, phase2 list, counter, "
+                                    L"depth SRV, pyramid SRV)\n");
+        }
+
         // ---- every buffer back to UAV ----------------------------------------
         //
         // One line per buffer, all through TransitionTo(): the first frame goes

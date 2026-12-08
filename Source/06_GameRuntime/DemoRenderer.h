@@ -89,6 +89,15 @@ namespace VZ
         // above that. Coverage alone cannot tell those apart any more - the
         // world legitimately fills the whole viewport from the demo camera.
         u32  DistinctColorCount() const noexcept { return m_DistinctColors; }
+
+        // Five sampled pixels from the captured frame, in the buffer's own byte
+        // order, so a "flat" report can name the colour instead of describing it.
+        // Four corners plus the centre is enough to tell a sky/ground split from a
+        // single slab covering everything.
+        const u8* SamplePixels() const noexcept { return m_SampledPixels; }
+        u32  ClearColorRed() const noexcept { return m_ClearColorBytes[0]; }
+        u32  ClearColorGreen() const noexcept { return m_ClearColorBytes[1]; }
+        u32  ClearColorBlue() const noexcept { return m_ClearColorBytes[2]; }
         const char* ImageCheckFailure() const noexcept { return m_ImageCheckFailure; }
 
         // Hands the frame's camera-relative instances to the renderer. 04_World
@@ -149,6 +158,7 @@ namespace VZ
         u8              m_ClearColorBytes[3] = { 0, 0, 0 };   // clear colour as RGBA8
         u32             m_CapturedPixels = 0;
         u32             m_DistinctColors = 0;
+        u8              m_SampledPixels[20] = {};   // TL, TR, BL, BR, centre (RGBA)
         u32             m_NonClearPixels = 0;
         char            m_ImageCheckFailure[128] = {};
 
