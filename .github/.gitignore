@@ -1,0 +1,42 @@
+# Visual Studio 2022 user-specific & cache files
+.vs/
+*.user
+*.userosscache
+*.sln.docstates
+*.suo
+*.opensdf
+*.sdf
+*.cachefile
+*.VC.db
+*.VC.opendb
+
+# Build outputs (Binaries, Libraries, Intermediate Object files)
+Build/
+x64/
+Win32/
+Debug/
+Release/
+*.obj
+*.tlog
+*.log
+*.idb
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.pch
+*.ipch
+
+# Compiled Shaders & Cooked Assets (генерируются локально через AssetCooker)
+Assets/Cooked/
+*.cso
+*.dxil
+
+# Large raw binary assets (модели/текстуры хранятся через Git LFS или отдельно)
+*.fbx
+*.glb
+*.gltf
+*.hdr
+*.exr

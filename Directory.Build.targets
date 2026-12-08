@@ -1,0 +1,9 @@
+<Project>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- Принудительно отключаем PCH поверх настроек любых шаблонов .vcxproj -->
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PrecompiledHeaderFile></PrecompiledHeaderFile>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

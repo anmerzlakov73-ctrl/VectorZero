@@ -1,0 +1,4 @@
+# VISUAL STUDIO 2022 & GITHUB WORKFLOW
+- При создании новых `.h` и `.cpp` файлов всегда напоминай о необходимости добавить их в соответствующий `.vcxproj` и `.vcxproj.filters` (или обновляй XML-структуру `.vcxproj` напрямую, если у тебя есть доступ к файловой системе).
+- Все пути в `#include` пиши относительно корня `Source/` (например: `#include "01_Core/Memory/ArenaAllocator.h"`), так как `$(SolutionDir)Source` прописан в `AdditionalIncludeDirectories` в `Directory.Build.props`.
+- Не используй относительные пути с выходом наверх (`../../`), это ломает навигацию и рефакторинг.
