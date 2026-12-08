@@ -229,9 +229,18 @@ jobs:
         New-Item -ItemType Directory -Force -Path $out | Out-Null
         $log = Join-Path $out 'compile.log'
 
+        # The switches mirror Directory.Build.props, because the point is to test
+        # the code as the renderer compiles it: /fp:fast changes the arithmetic,
+        # _HAS_EXCEPTIONS=0 and NOMINMAX change the headers, and 4324 is the
+        # alignment padding the props file suppresses on purpose (Vec3/Vec3d are
+        # alignas(16), VZ_CACHE_ALIGN types are alignas(64)). Everything else stays
+        # at the project bar: /W4 /WX, level 4 warnings are errors.
+        $flags = "/nologo /std:c++20 /W4 /WX /O2 /fp:fast /GS- /EHsc /wd4324 " +
+                 "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_HAS_EXCEPTIONS=0 " +
+                 "/I `"$root\Source`""
         $sources = "$root\Tools\ViewMathTest\ViewMathTest.cpp $root\Source\03_Renderer\RenderCamera.cpp"
         $command = "call `"$vcvars`" >nul 2>&1 && cd /d `"$out`" && " +
-                   "cl /nologo /std:c++20 /W4 /WX /EHsc /O2 /I `"$root\Source`" $sources /Fe:ViewMathTest.exe 2>&1"
+                   "cl $flags $sources /Fe:ViewMathTest.exe 2>&1"
         $output = cmd /c $command
         $code = $LASTEXITCODE
         $output | Set-Content -Path $log
