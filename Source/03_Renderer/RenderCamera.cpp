@@ -124,7 +124,11 @@ namespace VZ
         // The eye is the origin - that is the whole point of camera-relative
         // rendering. Nothing in this matrix depends on where the camera is in the
         // absolute world, so it cannot lose precision as the player walks away.
-        return Mat4::LookAtLH(Vec3(0.0f, 0.0f, 0.0f), Forward(), kWorldUp);
+        // LookToLH, not LookAtLH: the camera is at the origin in view space (that is
+        // the point of camera-relative rendering), so there is no target to aim at
+        // and no translation to undo - only the basis. Built straight from
+        // Forward()/Right()/Up, which is the same basis the movement code uses.
+        return Mat4::LookToLH(Vec3(0.0f, 0.0f, 0.0f), Forward(), kWorldUp);
     }
 
     Mat4 RenderCamera::Projection(f32 aspect) const noexcept

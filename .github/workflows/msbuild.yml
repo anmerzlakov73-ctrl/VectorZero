@@ -199,6 +199,71 @@ jobs:
         & msbuild @msbuildArgs 2>&1 | Tee-Object -FilePath $log
         exit $LASTEXITCODE
 
+    # Convention gate: the camera maths is verified by a program, not by eye.
+    #
+    # The whole chain is one convention - DirectX left-handed, +X right, +Y up,
+    # +Z into the screen, NDC depth in [0, 1], column vectors with row-major
+    # storage, HLSL `row_major float4x4` + `mul(matrix, vector)`. A single
+    # transposed matrix still compiles and still draws something, only the world
+    # comes out mirrored and the depth order is wrong, which is exactly the bug
+    # this step exists to prevent. It compiles the same sources the renderer uses
+    # (01_Core/Math and 03_Renderer/RenderCamera.cpp), so it cannot drift from
+    # them, and it fails the build on any sign regression.
+    - name: Verify view/projection conventions (ViewMathTest, /W4 /WX)
+      if: success()
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = $env:GITHUB_WORKSPACE
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
+
+        # vcvars64 through cmd: the compiler and its environment come from the same
+        # VS installation the solution was built with, without depending on any
+        # PowerShell module being importable in this shell.
+        $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $install" }
+
+        $out = Join-Path $root 'Build\ViewMathTest'
+        New-Item -ItemType Directory -Force -Path $out | Out-Null
+        $log = Join-Path $out 'compile.log'
+
+        # The switches mirror Directory.Build.props, because the point is to test
+        # the code as the renderer compiles it: /fp:fast changes the arithmetic,
+        # _HAS_EXCEPTIONS=0 and NOMINMAX change the headers, and 4324 is the
+        # alignment padding the props file suppresses on purpose (Vec3/Vec3d are
+        # alignas(16), VZ_CACHE_ALIGN types are alignas(64)). Everything else stays
+        # at the project bar: /W4 /WX, level 4 warnings are errors.
+        $flags = "/nologo /std:c++20 /W4 /WX /O2 /fp:fast /GS- /EHsc /wd4324 " +
+                 "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_HAS_EXCEPTIONS=0 " +
+                 "/I `"$root\Source`""
+        # Input.cpp comes along because RenderCamera::Update takes an Input&: the test
+        # never calls Update(), but the linker still resolves its symbol, and the
+        # real translation unit is cheaper to link than a stub that could drift.
+        # It is also the only TU that imports from Win32, hence user32.lib.
+        $sources = "$root\Tools\ViewMathTest\ViewMathTest.cpp " +
+                   "$root\Source\03_Renderer\RenderCamera.cpp " +
+                   "$root\Source\01_Core\Platform\Input.cpp"
+        $command = "call `"$vcvars`" >nul 2>&1 && cd /d `"$out`" && " +
+                   "cl $flags $sources user32.lib /Fe:ViewMathTest.exe 2>&1"
+        $output = cmd /c $command
+        $code = $LASTEXITCODE
+        $output | Set-Content -Path $log
+        $output | ForEach-Object { Write-Host $_ }
+
+        if ($code -ne 0) {
+          # Annotations are the only channel that survives this runner, so every
+          # diagnostic is repeated as one.
+          $diagnostics = $output | Select-String -Pattern 'error|warning' | Select-Object -First 8
+          if (-not $diagnostics) { Write-Host "::error::ViewMathTest: cl exited $code without a diagnostic (see $log)" }
+          foreach ($line in $diagnostics) { Write-Host "::error::ViewMathTest: $line" }
+          throw "ViewMathTest did not compile clean under /W4 /WX (exit $code)"
+        }
+
+        & (Join-Path $out 'ViewMathTest.exe')
+        if ($LASTEXITCODE -ne 0) { throw "view/projection convention test reported a failure (exit $LASTEXITCODE)" }
+
     # Runtime check: the engine is not only compiled but actually started. The
     # window stays off-screen (--smoke) and the process has to present exactly one
     # bindless cube frame on whatever adapter is available (WARP on a runner) and
