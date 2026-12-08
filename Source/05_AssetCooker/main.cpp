@@ -1,4 +1,10 @@
 #include <Windows.h>
+
+// WIN32_LEAN_AND_MEAN (set for the whole tree in Directory.Build.props) keeps the
+// COM headers out of <Windows.h>, and dxcapi.h derives its interfaces from
+// IUnknown/IStream - so they have to be pulled in explicitly, before dxcapi.h.
+#include <Unknwn.h>
+#include <ObjIdl.h>
 #include <dxcapi.h>
 
 #include <cstdint>

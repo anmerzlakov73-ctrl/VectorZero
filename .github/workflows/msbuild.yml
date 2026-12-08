@@ -46,7 +46,7 @@ jobs:
           # The job log is not always reachable from the API, so the first few
           # diagnostics are re-emitted as annotations: they are what makes a red run
           # diagnosable without downloading anything.
-          $diagnostics = @(Get-Content $cookerLog | Select-String -Pattern ': error |warning [A-Z]+[0-9]+' |
+          $diagnostics = @(Get-Content $cookerLog | Select-String -Pattern ': error [A-Z]+[0-9]+|: fatal error' |
             Select-Object -First 10 | ForEach-Object { $_.Line.Trim() })
           foreach ($diagnostic in $diagnostics) { Write-Host "::error::$diagnostic" }
           if ($diagnostics.Count -eq 0) { Write-Host "::notice::no error lines matched in $cookerLog" }
