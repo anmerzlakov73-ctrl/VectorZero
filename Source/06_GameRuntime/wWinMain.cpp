@@ -324,7 +324,16 @@ namespace
         AppendUnsigned(line, 256, length, renderer.HiZDepthRectCount());
         AppendText(line, 256, length, L" footprints reaching the far plane, ");
         AppendUnsigned(line, 256, length, renderer.HiZBehindCount());
-        AppendText(line, 256, length, L" behind");
+        AppendText(line, 256, length, L" behind | mean nearest/farthest (1e-6): ");
+        AppendUnsigned(line, 256, length,
+                       (renderer.FrustumPassedCount() > 0u)
+                           ? (renderer.HiZNearestSum() / renderer.FrustumPassedCount())
+                           : 0u);
+        AppendText(line, 256, length, L"/");
+        AppendUnsigned(line, 256, length,
+                       (renderer.FrustumPassedCount() > 0u)
+                           ? (renderer.HiZFarthestSum() / renderer.FrustumPassedCount())
+                           : 0u);
         if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
         if (renderer.CullFrozen()) AppendText(line, 256, length, L" | cull frozen");
         VZ::StartupTrace::Write(line);

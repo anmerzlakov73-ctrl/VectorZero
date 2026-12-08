@@ -115,6 +115,12 @@ static const uint kCounterPhase1Count  = 6u;
 // CI runs; two counters answer it in one.
 static const uint kCounterHiZFarRects   = 7u;   // footprints that reached the far plane
 static const uint kCounterHiZBehind     = 8u;   // objects deeper than their footprint
+// Sums in millionths, divided by the object count on the CPU: the mean depth of
+// what the footprints see versus the mean depth of the objects themselves. If the
+// two are the same the geometry is simply not hiding anything; if the footprints
+// see the far plane the pyramid is being sampled wrong.
+static const uint kCounterHiZNearestSum = 9u;
+static const uint kCounterHiZFarthestSum = 10u;
 
 // Slack that makes a rejection harder, never easier - expressed in *metres*, then
 // converted to the depth units the pyramid stores.
@@ -174,10 +180,24 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection,
     if (nearDistance <= 1.0f) return false;               // touches the near plane
 
     // A standard perspective matrix gives clip.z = A * w + B with the view-space
-    // distance w in clip.w, so ndc.z = A + B / w. Both constants come out of the
-    // matrix itself, which keeps this correct for any near/far pair without extra
-    // parameters that could drift out of sync.
-    const float depthScale = viewProjection._m22;
+    // distance w in clip.w, so ndc.z = A + B / w. Both constants have to come out of
+    // the matrix, because the near/far pair is the camera's business and duplicating
+    // it here is how the two drift apart.
+    //
+    // B is row 2, column 3 of the view-projection: the view matrix is affine, so it
+    // leaves the constant column alone. A is *not* row 2, column 2 - that element is
+    // A multiplied by the view's z row (row 3), which is 1 only while the camera
+    // looks straight down the world axis. A pitched camera folds cos(pitch) into it:
+    // the previous version read 0.9439 where the depth range needed 1.0000 and
+    // compared objects at depth 0.9999 against it, so nothing was ever occluded and
+    // the whole pass silently did nothing. Row 2 is exactly A times row 3 for the
+    // rotated matrix, so projecting one onto the other recovers A for any camera.
+    const float3 depthRow = float3(viewProjection._m20, viewProjection._m21, viewProjection._m22);
+    const float3 wRow = float3(viewProjection._m30, viewProjection._m31, viewProjection._m32);
+    const float wRowLengthSquared = dot(wRow, wRow);
+    const float depthScale = (wRowLengthSquared > 1.0e-12f)
+                                 ? (dot(depthRow, wRow) / wRowLengthSquared)
+                                 : viewProjection._m22;
     const float depthBias = viewProjection._m23;
     const float nearestDepth = depthScale + (depthBias / nearDistance);
     if (nearestDepth <= 0.0f) return false;               // in front of the near plane
@@ -255,6 +275,11 @@ void CullPhase1(uint3 threadId : SV_DispatchThreadID)
     {
         if (farthest >= 0.99999f) InterlockedAdd(g_Counters[kCounterHiZFarRects], 1u);
         if ((farthest >= 0.0f) && (nearest > farthest)) InterlockedAdd(g_Counters[kCounterHiZBehind], 1u);
+        if (nearest > 0.0f)
+        {
+            InterlockedAdd(g_Counters[kCounterHiZNearestSum], (uint)(nearest * 1000000.0f));
+            InterlockedAdd(g_Counters[kCounterHiZFarthestSum], (uint)(max(farthest, 0.0f) * 1000000.0f));
+        }
     }
 
     if (occluded)

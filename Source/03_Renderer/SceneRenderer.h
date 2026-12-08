@@ -278,6 +278,8 @@ namespace VZ
         u32 RescuedCount() const noexcept { return m_RescuedCount; }
         u32 HiZDepthRectCount() const noexcept { return m_HiZDepthRects; }
         u32 HiZBehindCount() const noexcept { return m_HiZBehind; }
+        u32 HiZNearestSum() const noexcept { return m_HiZNearestSum; }
+        u32 HiZFarthestSum() const noexcept { return m_HiZFarthestSum; }
 
         // Culling flags the last recorded frame ran with. Bit 0 is the occlusion
         // test: reading it back separately is what separates "the test never ran"
@@ -423,6 +425,8 @@ namespace VZ
         u32 m_RescuedCount = 0;
         u32 m_HiZDepthRects = 0;
         u32 m_HiZBehind = 0;
+        u32 m_HiZNearestSum = 0;
+        u32 m_HiZFarthestSum = 0;
         u32 m_LastCullFlags = 0;
 
         InitStage m_LastStage = InitStage::Count;

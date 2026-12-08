@@ -124,6 +124,8 @@ namespace VZ
         u32 RescuedCount() const noexcept { return m_Scene.RescuedCount(); }
         u32 HiZDepthRectCount() const noexcept { return m_Scene.HiZDepthRectCount(); }
         u32 HiZBehindCount() const noexcept { return m_Scene.HiZBehindCount(); }
+        u32 HiZNearestSum() const noexcept { return m_Scene.HiZNearestSum(); }
+        u32 HiZFarthestSum() const noexcept { return m_Scene.HiZFarthestSum(); }
         u32 LastCullFlags() const noexcept { return m_Scene.LastCullFlags(); }
         const f32* PyramidProbe() const noexcept { return m_Scene.PyramidProbe(); }
         const f32* DepthProbe() const noexcept { return m_Scene.DepthProbe(); }

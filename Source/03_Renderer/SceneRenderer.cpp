@@ -1325,6 +1325,8 @@ namespace VZ
         m_RescuedCount = counters[static_cast<u32>(CullCounter::AppendPhase2)];
         m_HiZDepthRects = counters[static_cast<u32>(CullCounter::HiZFarRects)];
         m_HiZBehind = counters[static_cast<u32>(CullCounter::HiZBehind)];
+        m_HiZNearestSum = counters[static_cast<u32>(CullCounter::HiZNearestSum)];
+        m_HiZFarthestSum = counters[static_cast<u32>(CullCounter::HiZFarthestSum)];
 
         const auto* probe = reinterpret_cast<const u32*>(
             static_cast<const u8*>(mapped) + kCounterBytes);

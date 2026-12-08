@@ -96,6 +96,8 @@ namespace VZ
         Phase1Count,        // resolved phase-1 count (written by the argument builder)
         HiZFarRects,        // diagnostic: footprints whose maximum is the far plane
         HiZBehind,          // diagnostic: objects deeper than their rect, slack excluded
+        HiZNearestSum,      // diagnostic: sum of nearest depths, millionths
+        HiZFarthestSum,     // diagnostic: sum of footprint maxima, millionths
         Count = 16          // buffer size; the rest is reserved
     };
 
