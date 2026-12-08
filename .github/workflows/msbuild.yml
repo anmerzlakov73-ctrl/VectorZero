@@ -241,11 +241,12 @@ jobs:
         # Input.cpp comes along because RenderCamera::Update takes an Input&: the test
         # never calls Update(), but the linker still resolves its symbol, and the
         # real translation unit is cheaper to link than a stub that could drift.
+        # It is also the only TU that imports from Win32, hence user32.lib.
         $sources = "$root\Tools\ViewMathTest\ViewMathTest.cpp " +
                    "$root\Source\03_Renderer\RenderCamera.cpp " +
                    "$root\Source\01_Core\Platform\Input.cpp"
         $command = "call `"$vcvars`" >nul 2>&1 && cd /d `"$out`" && " +
-                   "cl $flags $sources /Fe:ViewMathTest.exe 2>&1"
+                   "cl $flags $sources user32.lib /Fe:ViewMathTest.exe 2>&1"
         $output = cmd /c $command
         $code = $LASTEXITCODE
         $output | Set-Content -Path $log
