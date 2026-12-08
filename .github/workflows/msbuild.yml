@@ -38,8 +38,18 @@ jobs:
       shell: pwsh
       run: |
         $cookerProject = Join-Path $env:GITHUB_WORKSPACE "Source/05_AssetCooker/05_AssetCooker.vcxproj"
-        & msbuild $cookerProject '/nologo' '/m' "/p:Configuration=${{ matrix.configuration }}" '/p:Platform=x64' '/p:VZ_ExtraCompilerOptions=/WX'
+        $cookerLog = "cooker-${{ matrix.configuration }}.log"
+
+        & msbuild $cookerProject '/nologo' '/m' "/p:Configuration=${{ matrix.configuration }}" '/p:Platform=x64' '/p:VZ_ExtraCompilerOptions=/WX' '/verbosity:detailed' 2>&1 |
+          Tee-Object -FilePath $cookerLog
         if ($LASTEXITCODE -ne 0) {
+          # The job log is not always reachable from the API, so the first few
+          # diagnostics are re-emitted as annotations: they are what makes a red run
+          # diagnosable without downloading anything.
+          $diagnostics = @(Get-Content $cookerLog | Select-String -Pattern ': error |warning [A-Z]+[0-9]+' |
+            Select-Object -First 10 | ForEach-Object { $_.Line.Trim() })
+          foreach ($diagnostic in $diagnostics) { Write-Host "::error::$diagnostic" }
+          if ($diagnostics.Count -eq 0) { Write-Host "::notice::no error lines matched in $cookerLog" }
           Write-Host "::error::05_AssetCooker did not build (exit $LASTEXITCODE)"
           exit 1
         }
