@@ -183,7 +183,7 @@
          generated headers out of the CL item type. -->
     <CustomBuild Include="Shaders\Cube.hlsl">
       <FileType>Document</FileType>
-      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\Cube.hlsl" "$(OutDir)Shaders" 6_6</Command>
+      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\Cube.hlsl" "$(OutDir)Shaders\CubeVS.h" "$(OutDir)Shaders\CubePS.h" g_CubeVS g_CubePS 6_6</Command>
       <Outputs>$(OutDir)Shaders\CubeVS.h;$(OutDir)Shaders\CubePS.h</Outputs>
       <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd</AdditionalInputs>
       <Message>Compiling Shaders\Cube.hlsl with dxc (Shader Model 6.6, direct heap indexing)</Message>
@@ -194,7 +194,7 @@
          prerequisite (see RootSignature.h, BindingMode::DescriptorTable). -->
     <CustomBuild Include="Shaders\CubeTable.hlsl">
       <FileType>Document</FileType>
-      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\CubeTable.hlsl" "$(OutDir)Shaders" 6_0</Command>
+      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\CubeTable.hlsl" "$(OutDir)Shaders\CubeTableVS.h" "$(OutDir)Shaders\CubeTablePS.h" g_CubeTableVS g_CubeTablePS 6_0</Command>
       <Outputs>$(OutDir)Shaders\CubeTableVS.h;$(OutDir)Shaders\CubeTablePS.h</Outputs>
       <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd</AdditionalInputs>
       <Message>Compiling Shaders\CubeTable.hlsl with dxc (Shader Model 6.0, unbounded SRV table)</Message>

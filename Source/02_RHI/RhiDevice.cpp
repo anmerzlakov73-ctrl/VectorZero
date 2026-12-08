@@ -169,29 +169,28 @@ namespace VZ
             // it does not know (E_INVALIDARG) on older Windows builds, so ask for the
             // newest model first and step down. Never assume - a Windows 10 1809
             // runtime refuses 6.6 even on hardware that would support it.
-            static constexpr D3D_SHADER_MODEL kShaderModels[] = {
-                D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5, D3D_SHADER_MODEL_6_4,
-                D3D_SHADER_MODEL_6_3, D3D_SHADER_MODEL_6_2, D3D_SHADER_MODEL_6_1,
-                D3D_SHADER_MODEL_6_0
-            };
-
+            //
+            // D3D_SHADER_MODEL values are 0x51 for 5.1 and 0x66 for 6.6, i.e. the
+            // nibbles encode major.minor; the loop walks 6.7 down to 6.0 and stops at
+            // the first model the device accepts.
             bool shaderModelKnown = false;
-            for (const D3D_SHADER_MODEL model : kShaderModels)
+            for (u32 minor = 7u; !shaderModelKnown && (minor <= 7u); --minor)
             {
-                D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{};
-                shaderModel.HighestShaderModel = model;
+                D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {};
+                shaderModel.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(0x60u + minor);
 
                 if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,
                                                             &shaderModel,
                                                             sizeof(shaderModel))))
                 {
-                    // The runtime reports the highest model it supports, which may be
-                    // lower than the one asked for.
+                    // The device answers with the highest model it supports, which may
+                    // be lower than the one asked for.
                     m_Capabilities.ShaderModelMajor = static_cast<u32>(shaderModel.HighestShaderModel) >> 4u;
                     m_Capabilities.ShaderModelMinor = static_cast<u32>(shaderModel.HighestShaderModel) & 0xFu;
                     shaderModelKnown = true;
-                    break;
                 }
+
+                if (minor == 0u) break;         // u32 underflow guard
             }
 
             if (!shaderModelKnown)

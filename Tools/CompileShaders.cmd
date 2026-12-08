@@ -1,42 +1,47 @@
 @echo off
 rem -----------------------------------------------------------------------------
-rem CompileShaders.cmd - turns 02_RHI/Shaders/<Name>.hlsl into DXIL byte arrays
-rem that are compiled straight into the binary (dxc -Fh emits a C header holding
-rem the shader blob, so no runtime file loading and no .cso next to the .exe).
+rem CompileShaders.cmd - compiles one HLSL file into two DXIL byte arrays that are
+rem linked straight into the binary (dxc -Fh emits a C header holding the blob, so
+rem there is no runtime file loading and no .cso next to the .exe).
 rem
-rem Output names follow the input stem, so the two bindless variants stay apart:
+rem Output paths and array names are passed in explicitly instead of being derived
+rem from the input file name: a derivation that goes wrong leaves MSBuild looking
+rem for a header that was never written (MSB8065) with no hint why.
 rem
-rem   Cube.hlsl       -> <OutDir>\CubeVS.h       (g_CubeVS)       vs_6_6, ps_6_6
-rem   CubeTable.hlsl  -> <OutDir>\CubeTableVS.h  (g_CubeTableVS)  vs_6_0, ps_6_0
+rem usage:
+rem   CompileShaders.cmd <input.HLSL> <vsHeader.h> <psHeader.h> <vsArray> <psArray> [shaderModel]
 rem
-rem The shader model is the third argument (default 6_6) because the fallback
-rem path must not need SM 6.6: it targets the oldest model that supports
-rem dynamic indexing of an unbounded descriptor array.
+rem example:
+rem   CompileShaders.cmd Shaders\Cube.hlsl out\CubeVS.h out\CubePS.h g_CubeVS g_CubePS 6_6
 rem
-rem usage: CompileShaders.cmd <input.hlsl> <outputDir> [shaderModel]
+rem The shader model is explicit because the two variants differ exactly in it:
+rem Cube.hlsl needs 6.6 (ResourceDescriptorHeap), CubeTable.hlsl must stay at 6.0
+rem so the fallback path does not depend on what it is falling back from.
 rem -----------------------------------------------------------------------------
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 
 set "INPUT=%~1"
-set "OUTDIR=%~2"
-set "SHADERMODEL=%~3"
+set "VSHEADER=%~2"
+set "PSHEADER=%~3"
+set "VSVAR=%~4"
+set "PSVAR=%~5"
+set "SHADERMODEL=%~6"
+
 if "%SHADERMODEL%"=="" set "SHADERMODEL=6_6"
 
 if "%INPUT%"=="" goto :usage
-if "%OUTDIR%"=="" goto :usage
+if "%VSHEADER%"=="" goto :usage
+if "%PSHEADER%"=="" goto :usage
+if "%VSVAR%"=="" goto :usage
+if "%PSVAR%"=="" goto :usage
 
 if not exist "%INPUT%" (
     echo error: shader source not found: "%INPUT%"
     exit /b 1
 )
-if not exist "%OUTDIR%" mkdir "%OUTDIR%" >nul 2>&1
 
-rem ---- name the outputs after the input stem ---------------------------------
-set "STEM=%~n1"
-set "VSVAR=g_%STEM%VS"
-set "PSVAR=g_%STEM%PS"
-set "VSHEADER=%OUTDIR%\%STEM%VS.h"
-set "PSHEADER=%OUTDIR%\%STEM%PS.h"
+rem ---- make sure the output directory exists --------------------------------
+if not exist "%~dp2" mkdir "%~dp2" >nul 2>&1
 
 rem ---- locate dxc.exe -------------------------------------------------------
 rem 1) the Windows SDK resolved by MSBuild for this project (dxc ships with
@@ -60,6 +65,7 @@ if not defined DXC (
     exit /b 1
 )
 echo dxc: "%DXC%"
+echo compiling "%INPUT%" at SM %SHADERMODEL% -^> "%VSHEADER%", "%PSHEADER%"
 
 rem ---- vertex shader --------------------------------------------------------
 "%DXC%" -nologo -HV 2021 -T vs_%SHADERMODEL% -E VSMain -O3 -Vn %VSVAR% -Fh "%VSHEADER%" "%INPUT%"
@@ -75,9 +81,19 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem ---- the compiler can report success and still write nothing: fail loudly ---
+if not exist "%VSHEADER%" (
+    echo error: dxc reported success but did not write "%VSHEADER%"
+    exit /b 1
+)
+if not exist "%PSHEADER%" (
+    echo error: dxc reported success but did not write "%PSHEADER%"
+    exit /b 1
+)
+
 echo shaders compiled into "%VSHEADER%" and "%PSHEADER%"
 exit /b 0
 
 :usage
-echo usage: CompileShaders.cmd ^<input.hlsl^> ^<outputDir^> [shaderModel]
+echo usage: CompileShaders.cmd ^<input.HLSL^> ^<vsHeader.h^> ^<psHeader.h^> ^<vsArray^> ^<psArray^> [shaderModel]
 exit /b 1
