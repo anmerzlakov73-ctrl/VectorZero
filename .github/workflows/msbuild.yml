@@ -380,19 +380,7 @@ jobs:
 
         # Unconditional evidence: whatever happens next, these two notices say what
         # the process did and what it printed.
-        Write-Host "::notice::--smoke exit code $code"
-        # GitHub truncates a single annotation near 4 KB, and the interesting part of a
-        # failure is at the end of the trace, so publish it tail-first in slices.
-        $slice = 3000
-        $tail = $trace
-        if ($tail.Length -gt ($slice * 4)) { $tail = $tail.Substring($tail.Length - ($slice * 4)) }
-        for ($offset = $tail.Length; $offset -gt 0; $offset -= $slice) {
-          $start = [Math]::Max(0, $offset - $slice)
-          Write-Host "::notice::--smoke trace [tail $start..$offset]: $($tail.Substring($start, $offset - $start))"
-        }
-        if ($trace.Length -gt $tail.Length) {
-          Write-Host "::notice::--smoke trace [head 2000]: $($trace.Substring(0, [Math]::Min(2000, $trace.Length)))"
-        }
+        Write-Host "::notice::--stream-test exit code $code"
 
         if ($code -ne 0) {
           $hint = switch ($code) {
@@ -481,6 +469,20 @@ jobs:
         }
 
         $code = $process.ExitCode
+        if ($null -eq $code) { $code = -1 }
+
+        # Unconditional evidence: the job log is not reachable from every environment,
+        # and GitHub truncates one annotation near 4 KB while the reason for a failure
+        # sits at the end of the trace. So the exit code and the tail go out first.
+        Write-Host "::notice::--smoke exit code $code"
+        $slice = 3000
+        $tail = $trace
+        if ($tail.Length -gt ($slice * 3)) { $tail = $tail.Substring($tail.Length - ($slice * 3)) }
+        for ($offset = $tail.Length; $offset -gt 0; $offset -= $slice) {
+          $start = [Math]::Max(0, $offset - $slice)
+          Write-Host "::notice::--smoke trace [tail $start..$offset]: $($tail.Substring($start, $offset - $start))"
+        }
+
         if ($code -ne 0) {
           $hint = switch ($code) {
             40 { 'window creation' }
