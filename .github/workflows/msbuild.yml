@@ -214,30 +214,40 @@ jobs:
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
+        $root = $env:GITHUB_WORKSPACE
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
         if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
-        Import-Module (Join-Path $install 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-        Enter-VsDevShell -VsInstallPath $install -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 
-        # Built from the repository root as the working directory, with the objects
-        # kept in Build/ViewMathTest so nothing lands in the source tree.
-        $out = Join-Path $env:GITHUB_WORKSPACE 'Build\ViewMathTest'
+        # vcvars64 through cmd: the compiler and its environment come from the same
+        # VS installation the solution was built with, without depending on any
+        # PowerShell module being importable in this shell.
+        $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $install" }
+
+        $out = Join-Path $root 'Build\ViewMathTest'
         New-Item -ItemType Directory -Force -Path $out | Out-Null
-        Push-Location $out
-        try {
-          cl /nologo /std:c++20 /W4 /WX /EHsc /O2 /I "$env:GITHUB_WORKSPACE\Source" `
-             "$env:GITHUB_WORKSPACE\Tools\ViewMathTest\ViewMathTest.cpp" `
-             "$env:GITHUB_WORKSPACE\Source\03_Renderer\RenderCamera.cpp" `
-             /Fe:ViewMathTest.exe
-          if ($LASTEXITCODE -ne 0) { throw "ViewMathTest did not compile clean under /W4 /WX" }
+        $log = Join-Path $out 'compile.log'
 
-          .\ViewMathTest.exe
-          if ($LASTEXITCODE -ne 0) { throw "view/projection convention test reported a failure" }
+        $sources = "$root\Tools\ViewMathTest\ViewMathTest.cpp $root\Source\03_Renderer\RenderCamera.cpp"
+        $command = "call `"$vcvars`" >nul 2>&1 && cd /d `"$out`" && " +
+                   "cl /nologo /std:c++20 /W4 /WX /EHsc /O2 /I `"$root\Source`" $sources /Fe:ViewMathTest.exe 2>&1"
+        $output = cmd /c $command
+        $code = $LASTEXITCODE
+        $output | Set-Content -Path $log
+        $output | ForEach-Object { Write-Host $_ }
+
+        if ($code -ne 0) {
+          # Annotations are the only channel that survives this runner, so every
+          # diagnostic is repeated as one.
+          $diagnostics = $output | Select-String -Pattern 'error|warning' | Select-Object -First 8
+          if (-not $diagnostics) { Write-Host "::error::ViewMathTest: cl exited $code without a diagnostic (see $log)" }
+          foreach ($line in $diagnostics) { Write-Host "::error::ViewMathTest: $line" }
+          throw "ViewMathTest did not compile clean under /W4 /WX (exit $code)"
         }
-        finally {
-          Pop-Location
-        }
+
+        & (Join-Path $out 'ViewMathTest.exe')
+        if ($LASTEXITCODE -ne 0) { throw "view/projection convention test reported a failure (exit $LASTEXITCODE)" }
 
     # Runtime check: the engine is not only compiled but actually started. The
     # window stays off-screen (--smoke) and the process has to present exactly one
