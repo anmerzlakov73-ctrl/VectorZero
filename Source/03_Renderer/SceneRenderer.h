@@ -127,6 +127,13 @@ namespace VZ
         static constexpr u32 kCounterCount = static_cast<u32>(CullCounter::Count);
         static constexpr u32 kCounterBytes = kCounterCount * 4u;
 
+        // The first entries of the phase-1 list, copied out with the counters when
+        // telemetry is requested. Eight indices answer "is the list real?" - a
+        // list full of zeros draws object 0 once per instance, which looks like a
+        // solid-colour frame and nothing like a culling bug.
+        static constexpr u32 kVisibleProbeEntries = 8u;
+        static constexpr u32 kVisibleProbeBytes = kVisibleProbeEntries * 4u;
+
         // D3D12_DRAW_ARGUMENTS is four 32-bit fields.
         static constexpr u32 kArgumentBytes = 16u;
 
@@ -264,6 +271,8 @@ namespace VZ
         // completed). The renderer never reads this to draw - it exists only for
         // the window title and the CI trace.
         u32 VisibleCount() const noexcept { return m_VisibleCount; }
+        // GPU list contents from the last ResolveStats(), for the smoke report only.
+        const u32* VisibleProbe() const noexcept { return m_VisibleProbe; }
         bool StatsAvailable() const noexcept { return m_StatsAvailable; }
 
         // Asks the next RecordFrame() to copy the counter into a readback buffer.
@@ -397,6 +406,7 @@ namespace VZ
         bool m_StatsRequested = false;
         bool m_StatsAvailable = false;
         u32  m_VisibleCount = 0;
+        u32  m_VisibleProbe[kVisibleProbeEntries] = {};
 
         // Camera-relative object records are rebuilt every frame; this is the
         // scratch the ring is written through, so no allocation happens per frame.

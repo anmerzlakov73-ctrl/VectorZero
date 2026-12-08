@@ -1237,7 +1237,32 @@ int WINAPI wWinMain(
             // frustum, how many of those the *previous* frame's pyramid proved hidden,
             // how many of those phase 2 had to rescue once this frame's depth existed,
             // and how many indirect draws the two lists became.
-            if (renderer->StatsAvailable()) WriteCullLine(*renderer, L"cull: ");
+            if (renderer->StatsAvailable())
+            {
+                WriteCullLine(*renderer, L"cull: ");
+
+                // The head of the GPU's visible list: the indices the vertex shader
+                // will turn into objects. A list of zeros draws object 0 for every
+                // instance and fills the screen with one colour, which is exactly
+                // what a bindless slot mix-up looks like from the outside.
+                const VZ::u32* const probe = renderer->VisibleProbe();
+                wchar_t listLine[160] = {};
+                VZ::u32 listLength = 0;
+                AppendText(listLine, 160, listLength, L"cull list: ");
+                for (VZ::u32 index = 0; index < 8u; ++index)
+                {
+                    if (index != 0u) AppendText(listLine, 160, listLength, L",");
+                    AppendUnsigned(listLine, 160, listLength, probe[index]);
+                }
+                AppendText(listLine, 160, listLength, L" | object 0: centre ");
+                AppendFixed2(listLine, 160, listLength, instances[0].Center[0]);
+                AppendText(listLine, 160, listLength, L", ");
+                AppendFixed2(listLine, 160, listLength, instances[0].Center[2]);
+                AppendText(listLine, 160, listLength, L" | half-extent ");
+                AppendFixed2(listLine, 160, listLength, instances[0].Scale);
+                VZ::StartupTrace::Write(listLine);
+                VZ::StartupTrace::Write(L"\n");
+            }
 
             if (!renderer->ImageCaptured())
             {

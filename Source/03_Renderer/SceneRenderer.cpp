@@ -703,7 +703,7 @@ namespace VZ
 
         D3D12_RESOURCE_DESC readbackDesc{};
         readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        readbackDesc.Width = kCounterBytes;
+        readbackDesc.Width = kCounterBytes + kVisibleProbeBytes;
         readbackDesc.Height = 1;
         readbackDesc.DepthOrArraySize = 1;
         readbackDesc.MipLevels = 1;
@@ -1208,6 +1208,16 @@ namespace VZ
 
             TransitionTo(commandList, m_Counter.Resource(), m_CounterState,
                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            // Same request, second buffer: the head of the phase-1 list. Both copies
+            // are read back together, so the counters and the list they describe
+            // can never come from different frames.
+            TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                         D3D12_RESOURCE_STATE_COPY_SOURCE);
+            commandList->CopyBufferRegion(m_StatsBuffer, kCounterBytes, m_VisiblePhase1.Resource(), 0,
+                                          kVisibleProbeBytes);
+            TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
         // ---- draw 2: whatever phase 2 rescued --------------------------------
@@ -1250,7 +1260,7 @@ namespace VZ
         if (!m_StatsRequested || (m_StatsBuffer == nullptr)) return false;
 
         void* mapped = nullptr;
-        const D3D12_RANGE readRange{ 0, kCounterBytes };
+        const D3D12_RANGE readRange{ 0, kCounterBytes + kVisibleProbeBytes };
         if (FAILED(m_StatsBuffer->Map(0, &readRange, &mapped)) || (mapped == nullptr)) return false;
 
         const auto* counters = static_cast<const u32*>(mapped);
@@ -1258,6 +1268,11 @@ namespace VZ
         m_FrustumCount = counters[static_cast<u32>(CullCounter::FrustumPassed)];
         m_OccludedCount = counters[static_cast<u32>(CullCounter::OccludedPhase1)];
         m_RescuedCount = counters[static_cast<u32>(CullCounter::AppendPhase2)];
+
+        const auto* probe = reinterpret_cast<const u32*>(
+            static_cast<const u8*>(mapped) + kCounterBytes);
+        for (u32 index = 0; index < kVisibleProbeEntries; ++index) m_VisibleProbe[index] = probe[index];
+
         m_StatsBuffer->Unmap(0, nullptr);
 
         m_StatsAvailable = true;
