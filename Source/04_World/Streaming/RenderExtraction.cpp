@@ -4,7 +4,7 @@
 #include "01_Core/Threading/Atomics.h"
 
 #if defined(_MSC_VER)
-#include <intrin.h>         // YieldProcessor(): the PAUSE instruction of the spin below
+#include <intrin.h>         // _mm_pause(): the PAUSE instruction of the backpressure spin
 #endif
 
 //
@@ -24,13 +24,15 @@ namespace VZ
             return static_cast<f32>((packed >> shift) & 0xFFu) * (1.0f / 255.0f);
         }
 
-        // Backpressure spin. YieldProcessor() is an MSVC intrinsic; elsewhere the
-        // compiler fence is enough to keep the retry loop from being folded away,
-        // which is all this file needs to build on a non-Windows analyser host.
+        // Backpressure spin. _mm_pause() (the PAUSE instruction) is the intrinsic;
+        // YieldProcessor() is only a macro in <winnt.h> that wraps it, and this file
+        // deliberately does not include <Windows.h> (04_World stays platform-free).
+        // Elsewhere the compiler fence is enough to keep the retry loop from being
+        // folded away, which is all a non-Windows analyser host needs.
         inline void YieldOnce() noexcept
         {
 #if defined(_MSC_VER)
-            YieldProcessor();
+            _mm_pause();
 #else
             CompilerFence();
 #endif
