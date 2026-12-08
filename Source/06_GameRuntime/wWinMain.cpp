@@ -635,6 +635,11 @@ int WINAPI wWinMain(
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
         input.EndFrame();
 
+        // Nothing on screen (covered window, locked session, remote desktop):
+        // Windows still accepts the frames but shows none, so idle instead of
+        // burning a core on presents nobody sees.
+        if (swapChain.IsOccluded()) Sleep(16);
+
         // The single legitimate early exit: an automated one-frame run.
         if (options.SmokeTest && (framesPresented >= options.SmokeFrameCount))
         {
@@ -656,8 +661,17 @@ int WINAPI wWinMain(
 
     if (!presented)
     {
-        ReportFatal(L"frame presentation (Present failed)", 43, interactive);
-        return 43;
+        // A lost device is a different beast from an invalid present call, and the
+        // diagnostic text carries the HRESULT either way.
+        const bool deviceLost = renderer.DeviceWasRemoved();
+        const VZ::i32 failureCode = deviceLost ? 48 : 43;
+        ReportFatal(deviceLost
+                        ? L"the graphics device was removed (driver reset / TDR)"
+                        : L"frame presentation (Present failed)",
+                    failureCode,
+                    interactive,
+                    renderer.LastDiagnostic());
+        return failureCode;
     }
 
     // Exit code 0 must mean "the user closed a working window" (or --smoke ran).

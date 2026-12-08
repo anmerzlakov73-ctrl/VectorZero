@@ -143,10 +143,15 @@ namespace VZ
 
         u32 BindlessSlot() const noexcept { return m_VertexSlot; }
 
-        // The D3D12 validator's own message for the last refused root signature
-        // (empty when there is nothing to report). The caller shows it in the error
-        // dialog: "stage 52" alone never explained anything.
-        const char* LastDiagnostic() const noexcept { return m_RootSignature.LastErrorText(); }
+        // Plain-ASCII explanation of the last failure - the validator's message for
+        // a refused root signature, or "EndFrame failed at Present, hr=..., device
+        // removed reason=..." for a failed frame. The caller traces it and shows it
+        // in the error dialog: "exit code 43" alone never explained anything.
+        const char* LastDiagnostic() const noexcept { return m_Diagnostic; }
+
+        // True when the last frame failed because the GPU was lost (TDR / driver
+        // reset), which is what GetDeviceRemovedReason answers.
+        bool DeviceWasRemoved() const noexcept { return m_DeviceRemoved; }
 
         // Which bindless implementation actually came up.
         Rhi::RootSignature::BindingMode Binding() const noexcept { return m_RootSignature.Mode(); }
@@ -168,6 +173,11 @@ namespace VZ
 
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
         InitStage m_LastStage = InitStage::Count;
+
+        // Fixed-buffer diagnostics: no allocation on a failure path.
+        static constexpr u32 kDiagnosticCapacity = 512;
+        char m_Diagnostic[kDiagnosticCapacity] = {};
+        bool m_DeviceRemoved = false;
 
         // Creates the root signature and the PSO for one binding mode, using the
         // matching shader variant. On failure `stage` says which of the two calls

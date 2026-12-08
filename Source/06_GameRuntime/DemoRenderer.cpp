@@ -70,6 +70,34 @@ namespace VZ
         static_assert(sizeof(DemoRenderer::Vertex) == DemoRenderer::kVertexStride,
                       "Vertex struct must stay tightly packed at 24 bytes");
 
+        namespace
+        {
+            // Minimal append-only text building for the diagnostic line: the failure
+            // path must not allocate and must not depend on <cstdio> formatting.
+            char* AppendText(char* out, char* end, const char* text) noexcept
+            {
+                if (text == nullptr) return out;
+                while ((*text != '\0') && (out < end)) *out++ = *text++;
+                *out = '\0';
+                return out;
+            }
+
+            char* AppendHex(char* out, char* end, unsigned long value) noexcept
+            {
+                const char digits[16] = { '0', '1', '2', '3', '4', '5', '6', '7',
+                                          '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
+
+                if ((end - out) < 11) return out;          // "0x" + 8 digits + NUL
+
+                *out++ = '0';
+                *out++ = 'x';
+                for (int shift = 28; shift >= 0; shift -= 4) *out++ = digits[(value >> shift) & 0xFu];
+                *out = '\0';
+                return out;
+            }
+
+        }
+
 #if defined(_MSC_VER) && defined(_DEBUG)
         // Pulls the last few D3D12 debug-layer messages into the trace. Without it
         // a failed CreateGraphicsPipelineState is just E_INVALIDARG and the reason
@@ -255,6 +283,13 @@ namespace VZ
                 VZ::StartupTrace::WriteAscii("  validator: ");
                 VZ::StartupTrace::WriteAscii(m_RootSignature.LastErrorText());
                 VZ::StartupTrace::WriteAscii("\n");
+
+                char* out = m_Diagnostic;
+                char* end = m_Diagnostic + kDiagnosticCapacity - 1;
+                out = AppendText(out, end, "root signature (");
+                out = AppendText(out, end, useTable ? "descriptor table" : "direct heap");
+                out = AppendText(out, end, "): ");
+                out = AppendText(out, end, m_RootSignature.LastErrorText());
             }
             return false;
         }
@@ -319,12 +354,26 @@ namespace VZ
     {
         if (!IsValid() || (m_SwapChain == nullptr)) return false;
 
+        m_Diagnostic[0] = '\0';
+
         // Recycle the oldest ring segment (its frame is done) before writing.
         m_UploadRing.BeginFrame(m_SwapChain->CompletedFenceValue());
 
         VZ::StartupTrace::Write(L"  frame: begin\n");
         ID3D12GraphicsCommandList* commandList = m_SwapChain->BeginFrame(clearColor);
-        if (commandList == nullptr) return false;
+        if (commandList == nullptr)
+        {
+            // Not a present failure: no frame was started at all, so say so instead
+            // of letting the caller blame Present (exit 43).
+            char* out = m_Diagnostic;
+            char* end = m_Diagnostic + kDiagnosticCapacity - 1;
+            m_Diagnostic[0] = '\0';
+            out = AppendText(out, end, "BeginFrame returned no command list "
+                                       "(already recording, or the swap chain is invalid)");
+            (void)out;
+            VZ::StartupTrace::WriteAscii("  BeginFrame returned nullptr\n");
+            return false;
+        }
 
         // Matrices go into GPU-visible memory: the GPU reads them at execution
         // time, so a stack copy would be a use-after-free.
@@ -368,7 +417,57 @@ namespace VZ
 
         VZ::StartupTrace::Write(L"  frame: draw recorded, presenting\n");
         const bool presented = m_SwapChain->EndFrame();
-        VZ::StartupTrace::Write(presented ? L"  frame: presented\n" : L"  frame: present FAILED\n");
+
+        if (!presented)
+        {
+            // Name the call, its HRESULT and whether the GPU is gone: that is the
+            // whole difference between "we passed a bad argument" and "the driver
+            // reset the device".
+            using Stage = Rhi::RhiSwapChain::FrameStage;
+            const Stage stage = m_SwapChain->LastFrameStage();
+            const char* stageText = "unknown";
+            if (stage == Stage::Close) stageText = "ID3D12GraphicsCommandList::Close";
+            if (stage == Stage::Present) stageText = "IDXGISwapChain::Present";
+            if (stage == Stage::Signal) stageText = "ID3D12CommandQueue::Signal";
+
+            char* out = m_Diagnostic;
+            char* end = m_Diagnostic + kDiagnosticCapacity - 1;
+            m_Diagnostic[0] = '\0';
+            out = AppendText(out, end, "frame failed at ");
+            out = AppendText(out, end, stageText);
+            out = AppendText(out, end, ", hresult=");
+            out = AppendHex(out, end, static_cast<unsigned long>(m_SwapChain->LastFrameResult()));
+
+            const long removedReason = m_SwapChain->DeviceRemovedReason();
+            if (removedReason != 0)
+            {
+                out = AppendText(out, end, ", device removed reason=");
+                out = AppendHex(out, end, static_cast<unsigned long>(removedReason));
+                m_DeviceRemoved = true;
+            }
+            if (m_SwapChain->PresentFellBack())
+            {
+                out = AppendText(out, end, " (preferred present mode was refused)");
+            }
+            (void)out;
+
+            VZ::StartupTrace::WriteAscii("  frame FAILED: ");
+            VZ::StartupTrace::WriteAscii(m_Diagnostic);
+            VZ::StartupTrace::WriteAscii("\n");
+#if defined(_MSC_VER) && defined(_DEBUG)
+            if (m_Device != nullptr) DumpDebugLayerMessages(m_Device->Device());
+#endif
+        }
+        else
+        {
+            VZ::StartupTrace::Write(L"  frame: presented\n");
+            if (m_SwapChain->PresentFellBack())
+            {
+                VZ::StartupTrace::Write(L"  present: preferred mode refused by the driver, "
+                                        L"using a working one instead\n");
+            }
+        }
+
         m_UploadRing.EndFrame(m_SwapChain->LastSignalledFenceValue());
         return presented;
     }

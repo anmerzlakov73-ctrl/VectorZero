@@ -99,7 +99,8 @@ jobs:
             40 { 'window creation' }
             41 { 'D3D12 device creation' }
             42 { 'swap chain creation' }
-            43 { 'present' }
+            43 { 'present failed - the trace names the call, its HRESULT and the device-removed reason' }
+            48 { 'device removed (driver reset / TDR)' }
             44 { 'input initialisation' }
             50 { 'embedded DXIL missing (dxc step)' }
             51 { 'bindless descriptor heap' }
