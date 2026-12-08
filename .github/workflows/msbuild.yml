@@ -217,7 +217,10 @@ jobs:
         $root = $env:GITHUB_WORKSPACE
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
+        if (-not $install) {
+          Write-Host "::error::WorldTest: vswhere found no Visual Studio with the C++ x64 toolset"
+          throw "Visual Studio with the C++ x64 toolset was not found"
+        }
 
         # vcvars64 through cmd: the compiler and its environment come from the same
         # VS installation the solution was built with, without depending on any
@@ -263,6 +266,145 @@ jobs:
 
         & (Join-Path $out 'ViewMathTest.exe')
         if ($LASTEXITCODE -ne 0) { throw "view/projection convention test reported a failure (exit $LASTEXITCODE)" }
+
+    # World gate: swap-and-pop, generational handles and streaming determinism, as a
+    # program. The store's contract (packed rows, patched handle table, no holes) and
+    # the streamer's contract (a chunk regenerates bit for bit) are both invisible in
+    # a screenshot, so they are checked here instead of being trusted.
+    - name: Build and run world tests (WorldTest, /W4 /WX)
+      if: success()
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = $env:GITHUB_WORKSPACE
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
+
+        $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $install" }
+
+        $out = Join-Path $root 'Build\WorldTest'
+        New-Item -ItemType Directory -Force -Path $out | Out-Null
+        $log = Join-Path $out 'compile.log'
+
+        # Same switches as the solution (Directory.Build.props): the test links the
+        # real 04_World sources, the real job system and the real timer, so a warning
+        # in them fails this build too.
+        $flags = "/nologo /std:c++20 /W4 /WX /O2 /fp:fast /GS- /EHsc /wd4324 " +
+                 "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_HAS_EXCEPTIONS=0 " +
+                 "/I `"$root\Source`""
+        $sources = "$root\Tools\WorldTest\WorldTest.cpp " +
+                   "$root\Source\04_World\ECS\WorldStorage.cpp " +
+                   "$root\Source\04_World\Streaming\ChunkStreamer.cpp " +
+                   "$root\Source\04_World\Streaming\RenderExtraction.cpp " +
+                   "$root\Source\01_Core\Threading\JobSystem.cpp " +
+                   "$root\Source\01_Core\Telemetry\Timer.cpp"
+        $command = "call `"$vcvars`" >nul 2>&1 && cd /d `"$out`" && " +
+                   "cl $flags $sources /Fe:WorldTest.exe 2>&1"
+        $output = cmd /c $command
+        $code = $LASTEXITCODE
+        $output | Set-Content -Path $log
+        $output | ForEach-Object { Write-Host $_ }
+
+        if ($code -ne 0) {
+          # The runner's job log is not readable from every auditor environment, so the
+          # diagnostics go out as annotations: the matched lines first, then the raw tail
+          # as a fallback (a linker error or a missing vcvars matches neither pattern).
+          $diagnostics = $output | Select-String -Pattern 'error|warning' | Select-Object -First 8
+          foreach ($line in $diagnostics) { Write-Host "::error::WorldTest: $line" }
+          $tail = $output | Select-Object -Last 12
+          foreach ($line in $tail) { Write-Host "::error::WorldTest tail: $line" }
+          throw "WorldTest did not compile clean under /W4 /WX (exit $code)"
+        }
+
+        $testOutput = & (Join-Path $out 'WorldTest.exe') 2>&1
+        $testCode = $LASTEXITCODE
+        $testOutput | ForEach-Object { Write-Host $_ }
+        # -notmatch on an array returns the lines that do not match, which is "true"
+        # whenever the output has more than one line, so flatten it first.
+        $testText = ($testOutput | Out-String)
+        if (($testCode -ne 0) -or ($testText -notmatch 'ALL PASS')) {
+          $failed = $testOutput | Select-String -Pattern 'FAIL' | Select-Object -First 8
+          foreach ($line in $failed) { Write-Host "::error::WorldTest: $line" }
+          Write-Host "::error::WorldTest: exit code $testCode, ALL PASS missing"
+          $tail = $testOutput | Select-Object -Last 16
+          foreach ($line in $tail) { Write-Host "::error::WorldTest tail: $line" }
+          throw "world tests reported a failure (exit $testCode)"
+        }
+
+        $summary = $testOutput | Select-String -Pattern '^\d+ checks' | Select-Object -Last 1
+        $entities = $testOutput | Select-String -Pattern 'centre \(0, 0\)' | Select-Object -Last 1
+        Write-Host "::notice::world tests: $($summary.Line.Trim())"
+        if ($entities) { Write-Host "::notice::world tests: $($entities.Line.Trim())" }
+
+    # The streaming promise, checked in the shipped binary and without a GPU: walk the
+    # chunk grid away from the start and back, then compare world checksums. This is
+    # the same StreamToChunk() the render loop uses, so a regression here is a real
+    # regression, and a world that stopped being reproducible fails the build.
+    - name: Run streaming determinism test (--stream-test, headless)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        if (-not (Test-Path $exe)) {
+          Write-Host "::error::expected executable not found: $exe"
+          exit 1
+        }
+
+        $stdout = "streamtest-${{ matrix.configuration }}-stdout.txt"
+        $stderr = "streamtest-${{ matrix.configuration }}-stderr.txt"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "streamtest-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--stream-test' -PassThru `
+          -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+
+        if (-not $process.WaitForExit(120000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          Write-Host "::error::--stream-test did not finish within 120 s"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        $code = $process.ExitCode
+        if ($code -ne 0) {
+          $hint = switch ($code) {
+            61 { 'world storage / streamer initialisation (arena too small?)' }
+            62 { 'the same chunk did not regenerate bit for bit - streaming is not deterministic' }
+            63 { 'the entity store came out of the walk inconsistent (swap-and-pop bug)' }
+            default { 'unknown stage' }
+          }
+          Write-Host "::error::--stream-test exited with code $code ($hint). trace: $trace"
+          exit 1
+        }
+
+        if ($trace -notmatch 'stream-test: ([0-9]+) crossings [|] worst ([0-9.]+) ms [|] ([0-9]+) entities') {
+          Write-Host "::error::--stream-test did not report its walk. trace: $trace"
+          exit 1
+        }
+        $crossings = [int]$Matches[1]
+        $worstMs = [double]$Matches[2]
+        $entities = [int]$Matches[3]
+        if ($crossings -lt 32) {
+          Write-Host "::error::only $crossings chunk crossings were exercised (expected at least 32)"
+          exit 1
+        }
+        if (($entities -lt 9800) -or ($entities -gt 20000)) {
+          Write-Host "::error::the streamed world is out of budget: $entities entities (expected ~10 000-20 000)"
+          exit 1
+        }
+        if ($trace -notmatch 'stream-test: OK') {
+          Write-Host "::error::--stream-test did not confirm reproducibility. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::chunk streaming: $crossings crossings, worst step $worstMs ms, $entities entities, world reproduced bit for bit"
 
     # Runtime check: the engine is not only compiled but actually started. The
     # window stays off-screen (--smoke) and the process has to present exactly one
@@ -352,12 +494,21 @@ jobs:
         Write-Host "::notice::GPU culling: $($Matches[1]) of $($Matches[2]) objects visible, drawn with 1 ExecuteIndirect"
 
         # The telemetry string is what the interactive build puts in the title bar;
-        # checking it here keeps the two from drifting apart.
-        if ($trace -notmatch 'telemetry: VectorZero [|] 10,000 objects [|] 1 indirect draw [|] [0-9.]+ ms') {
-          Write-Host "::error::the telemetry line is missing or malformed (expected 'telemetry: VectorZero | 10,000 objects | 1 indirect draw | <ms> ms'). trace: $trace"
+        # checking it here keeps the two from drifting apart. The object count is the
+        # streaming world's live entity count now, so it is a number, not a constant -
+        # but the chunk fields are fixed: 7x7 around the camera, always 49.
+        if ($trace -notmatch 'telemetry: VectorZero [|] ([0-9,]+) entities [|] ([0-9,]+) chunks [|] chunk [(](-?[0-9]+), (-?[0-9]+)[)] [|] 1 indirect draw [|] [0-9.]+ ms') {
+          Write-Host "::error::the telemetry line is missing or malformed (expected 'telemetry: VectorZero | <n> entities | 49 chunks | chunk (x, z) | 1 indirect draw | <ms> ms'). trace: $trace"
           exit 1
         }
-        $telemetryLine = [regex]::Match($trace, 'telemetry: [^|]*([|][^|]*){3}').Value
+        $entityCount = [int]($Matches[1] -replace ',', '')
+        $chunkCount = [int]$Matches[2]
+        if (($chunkCount -ne 49) -or ($entityCount -lt 9800) -or ($entityCount -gt 20000)) {
+          Write-Host "::error::the streamed world is out of budget: $entityCount entities in $chunkCount chunks (expected 200-400 entities in each of 49 chunks). trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::streamed world: $entityCount entities in $chunkCount chunks, camera in chunk ($($Matches[3]), $($Matches[4]))"
+        $telemetryLine = [regex]::Match($trace, 'telemetry: VectorZero.*ms').Value
         Write-Host "::notice::$telemetryLine"
 
         # The image check is the evidence that the cube survived back-face culling:

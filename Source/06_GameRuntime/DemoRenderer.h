@@ -84,6 +84,15 @@ namespace VZ
         u32  NonClearPixelCount() const noexcept { return m_NonClearPixels; }
         const char* ImageCheckFailure() const noexcept { return m_ImageCheckFailure; }
 
+        // Hands the frame's camera-relative instances to the renderer. 04_World
+        // produced them (it subtracted the camera in double), so the renderer only
+        // copies them into the upload ring. Returns false when the array does not
+        // fit the renderer's ceiling or the layout does not match.
+        bool SetFrameObjects(const GpuObject* objects, u32 count) noexcept
+        {
+            return m_Scene.SetFrameObjects(objects, count);
+        }
+
         // ---- telemetry -------------------------------------------------------
         u32 ObjectCount() const noexcept { return m_Scene.ObjectCount(); }
         u32 IndirectDrawCount() const noexcept { return m_Scene.IndirectDrawCount(); }
