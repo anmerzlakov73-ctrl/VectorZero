@@ -79,6 +79,20 @@ namespace VZ
             // start part way into an element).
             u32 CreateRawBufferSrv(ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
 
+            // Whole-buffer UAV (RWByteAddressBuffer): what ClearUnorderedAccessViewUint
+            // needs, and what a compute pass would bind through the heap. The same
+            // resource can own both an SRV and a UAV slot.
+            u32 CreateRawBufferUav(const GpuBuffer& buffer) noexcept;
+
+            // Handles of an existing slot. A clear needs one of each: the GPU handle
+            // identifies the view inside a shader-visible heap, the CPU handle is
+            // where the view itself lives.
+            D3D12_CPU_DESCRIPTOR_HANDLE CpuHandleFor(u32 slot) const noexcept { return CpuHandle(slot); }
+            D3D12_GPU_DESCRIPTOR_HANDLE GpuHandleFor(u32 slot) const noexcept
+            {
+                return (m_Heap != nullptr) ? GpuHandle(slot) : D3D12_GPU_DESCRIPTOR_HANDLE{ 0 };
+            }
+
             // Re-points an existing slot at a new range: one descriptor write, no
             // allocation, no heap walk. This is how the object array is rebound
             // every frame; it costs a couple of nanoseconds and keeps the slot

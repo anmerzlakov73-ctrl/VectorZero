@@ -211,6 +211,11 @@ namespace VZ
         bool CreateCullPipeline(Rhi::RhiDevice& device, InitStage& stage) noexcept;
         bool CreateIndirectResources(Rhi::RhiDevice& device, InitStage& stage) noexcept;
 
+        // First-frame setup of the three indirect buffers: COMMON -> UNORDERED_ACCESS
+        // and a GPU-side clear of the append index. No CPU copy, no second command
+        // list, no fence.
+        bool ClearIndirectData(ID3D12GraphicsCommandList* commandList) noexcept;
+
         bool WriteDiagnostic(const char* prefix, const char* detail) noexcept;
 
         Rhi::RhiDevice* m_Device = nullptr;         // borrowed
@@ -234,6 +239,8 @@ namespace VZ
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
+        u32 m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
+        bool m_IndirectReady = false;
 
         InitStage m_LastStage = InitStage::Count;
         char m_Diagnostic[kDiagnosticCapacity] = {};

@@ -123,6 +123,31 @@ namespace VZ
             m_Device->CreateShaderResourceView(resource, &desc, CpuHandle(slot));
         }
 
+        u32 BindlessHeap::CreateRawBufferUav(const GpuBuffer& buffer) noexcept
+        {
+            if (!IsValid() || !buffer.IsValid()) return kInvalidSlot;
+
+            const u64 dwordCount = buffer.Size() / 4u;
+            if (dwordCount == 0) return kInvalidSlot;
+
+            const u32 slot = FindFreeSlot();
+            if (slot == kInvalidSlot) return kInvalidSlot;
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;              // raw view
+            desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            desc.Buffer.FirstElement = 0;
+            desc.Buffer.NumElements = static_cast<UINT>(dwordCount);
+            desc.Buffer.StructureByteStride = 0;
+            desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+
+            m_Device->CreateUnorderedAccessView(buffer.Resource(), nullptr, &desc, CpuHandle(slot));
+
+            m_Occupied[slot >> 6] |= (u64(1) << (slot & 63u));
+            ++m_Allocated;
+            return slot;
+        }
+
         u32 BindlessHeap::CreateRawBufferSrv(const GpuBuffer& buffer) noexcept
         {
             if (!IsValid() || !buffer.IsValid()) return kInvalidSlot;

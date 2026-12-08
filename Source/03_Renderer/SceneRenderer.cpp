@@ -66,12 +66,6 @@ namespace VZ
         static_assert(sizeof(SceneRenderer::Vertex) == SceneRenderer::kVertexStride,
                       "Vertex struct must stay tightly packed at 24 bytes");
 
-        // Zero-filled source for the visible list's initial upload. The contents are
-        // never read (the culling pass writes every entry it makes visible before the
-        // draw reads it); the upload exists to put the buffer into the SRV state
-        // explicitly instead of assuming what a buffer's creation state becomes.
-        alignas(64) const u8 kZeroIndices[SceneRenderer::kVisibleBufferBytes] = {};
-
         // ---- winding guard (compile time) --------------------------------------
         // D3D12_CULL_MODE_BACK with FrontCounterClockwise = FALSE means: a triangle
         // is front-facing when its vertices run clockwise as seen by the viewer.
@@ -466,27 +460,18 @@ namespace VZ
         stage = InitStage::CullBuffers;
         VZ::StartupTrace::Write(L"  stage 60: visible list, counter, draw arguments\n");
 
-        // Visible list: written as a UAV by the culling pass, read as an SRV by the
-        // vertex shader. D3D12 creates buffers in COMMON regardless of the initial
-        // state it was asked for, so the state is established by an (empty) upload
-        // barrier rather than assumed - a wrong assumed state is a device removal, not
-        // a warning.
-        // COPY_DEST is the state UploadSync expects (it copies into the buffer and
-        // then barriers it to the state the shaders use).
-        if (!m_VisibleList.Initialize(d3dDevice, kVisibleBufferBytes,
-                                      D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Visible List"))
+        // All three live in COMMON until the first frame establishes their states.
+        // Nothing is uploaded: the visible list's contents are never read before the
+        // culling pass writes them, the draw arguments are rewritten every frame, and
+        // the single value that must start at zero - the append index - is cleared on
+        // the GPU in the first frame (ClearIndirectData). A CPU-side copy at startup
+        // would mean a staging buffer, a second command list and a fence for eight
+        // bytes, which is exactly the kind of fragile startup plumbing this engine
+        // keeps trying to lose.
+        if (!m_VisibleList.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
+                                      L"VectorZero Visible List"))
         {
             return WriteDiagnostic("visible index buffer creation failed", nullptr);
-        }
-
-        if (!m_VisibleList.UploadSync(d3dDevice, device.CommandQueue(), kZeroIndices, kVisibleBufferBytes,
-                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
-        {
-            VZ::StartupTrace::WriteHex(L"  visible list upload step=",
-                                       static_cast<unsigned long>(m_VisibleList.LastUploadStep()));
-            VZ::StartupTrace::WriteHex(L"  result=",
-                                       static_cast<unsigned long>(m_VisibleList.LastUploadResult()));
-            return WriteDiagnostic("visible list upload failed", nullptr);
         }
 
         // The vertex shader reads the compacted list through this slot.
@@ -496,38 +481,22 @@ namespace VZ
             return WriteDiagnostic("bindless SRV for the visible list failed", nullptr);
         }
 
-        // The counter starts at zero: the culling pass appends from there.
-        const u32 zeroCounters[2] = { 0u, 0u };
-        if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+        if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COMMON,
                                   L"VectorZero Cull Counter"))
         {
             return WriteDiagnostic("cull counter creation failed", nullptr);
         }
-        if (!m_Counter.UploadSync(d3dDevice, device.CommandQueue(), zeroCounters, kCounterBytes,
-                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+
+        m_CounterUavSlot = m_Bindless.CreateRawBufferUav(m_Counter);
+        if (m_CounterUavSlot == Rhi::BindlessHeap::kInvalidSlot)
         {
-            VZ::StartupTrace::WriteHex(L"  counter upload step=",
-                                       static_cast<unsigned long>(m_Counter.LastUploadStep()));
-            VZ::StartupTrace::WriteHex(L"  result=", static_cast<unsigned long>(m_Counter.LastUploadResult()));
-            return WriteDiagnostic("cull counter upload failed - see the upload step in the trace", nullptr);
+            return WriteDiagnostic("bindless UAV for the cull counter failed", nullptr);
         }
 
-        // Draw arguments: filled by BuildArguments, consumed by ExecuteIndirect.
-        // The initial contents are irrelevant (the first frame overwrites them), but
-        // the state has to be INDIRECT_ARGUMENT before the first draw.
-        const u32 zeroArguments[4] = { 0u, 0u, 0u, 0u };
-        if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+        if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
                                    L"VectorZero Draw Arguments"))
         {
             return WriteDiagnostic("indirect argument buffer creation failed", nullptr);
-        }
-        if (!m_Arguments.UploadSync(d3dDevice, device.CommandQueue(), zeroArguments, kArgumentBytes,
-                                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
-        {
-            VZ::StartupTrace::WriteHex(L"  argument upload step=",
-                                       static_cast<unsigned long>(m_Arguments.LastUploadStep()));
-            VZ::StartupTrace::WriteHex(L"  result=", static_cast<unsigned long>(m_Arguments.LastUploadResult()));
-            return WriteDiagnostic("indirect argument buffer upload failed", nullptr);
         }
 
         // A DRAW command signature: one argument, D3D12_DRAW_ARGUMENTS (16 bytes).
@@ -604,9 +573,12 @@ namespace VZ
         if (m_Bindless.IsValid())
         {
             m_Bindless.Release(m_ObjectSlot);
+            m_Bindless.Release(m_CounterUavSlot);
             m_Bindless.Release(m_VisibleSlot);
             m_Bindless.Release(m_VertexSlot);
         }
+        m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
+        m_IndirectReady = false;
         m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
         m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;
         m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
@@ -620,6 +592,45 @@ namespace VZ
         m_LastStage = InitStage::Count;
         m_Diagnostic[0] = '\0';
         m_Device = nullptr;
+    }
+
+    bool SceneRenderer::ClearIndirectData(ID3D12GraphicsCommandList* commandList) noexcept
+    {
+        if ((commandList == nullptr) || !m_Counter.IsValid() || !m_Arguments.IsValid() ||
+            !m_VisibleList.IsValid())
+        {
+            return WriteDiagnostic("indirect buffers are not valid", nullptr);
+        }
+
+        D3D12_RESOURCE_BARRIER barriers[3] = {};
+        ID3D12Resource* resources[3] = { m_VisibleList.Resource(), m_Counter.Resource(), m_Arguments.Resource() };
+
+        for (u32 index = 0; index < 3u; ++index)
+        {
+            barriers[index].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barriers[index].Transition.pResource = resources[index];
+            barriers[index].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barriers[index].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            barriers[index].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+
+        commandList->ResourceBarrier(3, barriers);
+
+        // counter[1] is the atomic append index and must start at zero; counter[0],
+        // the telemetry copy of the last visible count, is written by BuildArguments
+        // before anything reads it. Clearing on the GPU needs the bindless heap bound:
+        // the clear takes the view's GPU handle from it.
+        m_Bindless.Bind(commandList);
+
+        const UINT zeroes[4] = { 0u, 0u, 0u, 0u };
+        commandList->ClearUnorderedAccessViewUint(m_Bindless.GpuHandleFor(m_CounterUavSlot),
+                                                  m_Bindless.CpuHandleFor(m_CounterUavSlot),
+                                                  m_Counter.Resource(),
+                                                  zeroes, 0, nullptr);
+
+        m_IndirectReady = true;
+        VZ::StartupTrace::Write(L"  indirect buffers: cleared on the GPU, states established\n");
+        return true;
     }
 
     bool SceneRenderer::RecordFrame(ID3D12GraphicsCommandList* commandList,
@@ -658,9 +669,16 @@ namespace VZ
         m_Bindless.UpdateRawBufferSrv(m_ObjectSlot, m_UploadRing.Resource(), objects.Offset, objects.Size);
 
         // ---- resource states for the culling pass ----------------------------
-        // Visible list: SRV (last frame's draw) -> UAV (this frame's append).
-        // Draw arguments: INDIRECT_ARGUMENT (last frame's draw) -> UAV.
+        if (!m_IndirectReady)
         {
+            // First frame: bring the three indirect buffers up from COMMON and clear
+            // the append index on the GPU.
+            if (!ClearIndirectData(commandList)) return false;
+        }
+        else
+        {
+            // Visible list: SRV (last frame's draw) -> UAV (this frame's append).
+            // Draw arguments: INDIRECT_ARGUMENT (last frame's draw) -> UAV.
             D3D12_RESOURCE_BARRIER barriers[2] = {};
 
             barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
