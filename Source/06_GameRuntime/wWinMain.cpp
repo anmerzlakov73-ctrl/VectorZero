@@ -1405,8 +1405,11 @@ int WINAPI wWinMain(
                     wchar_t compare[128] = {};
                     VZ::u32 compareLength = 0;
                     AppendText(compare, 128, compareLength, L"image: occlusion kept ");
+                    // 64-bit: 740 160 pixels times 10 000 is past 2^32, and the
+                    // first version wrapped there and reported "2041 per 10 000".
                     AppendUnsigned(compare, 128, compareLength,
-                                   static_cast<VZ::u32>((drawn * 10000u) / baselineDrawn));
+                                   static_cast<VZ::u32>((static_cast<VZ::u64>(drawn) * 10000u) /
+                                                        baselineDrawn));
                     AppendText(compare, 128, compareLength,
                                L" per 10 000 pixels of the reference frame");
                     VZ::StartupTrace::Write(compare);
@@ -1415,7 +1418,7 @@ int WINAPI wWinMain(
                     // Anything below 98% means the pyramid rejected geometry that
                     // was on screen. 2% is the tolerance for the camera having moved
                     // a few centimetres between the two frames.
-                    if ((drawn * 100u) < (baselineDrawn * 98u))
+                    if ((static_cast<VZ::u64>(drawn) * 100u) < (static_cast<VZ::u64>(baselineDrawn) * 98u))
                     {
                         VZ::StartupTrace::Write(L"image: occlusion culled visible geometry - "
                                                 L"the two frames disagree\n");
