@@ -17,14 +17,26 @@
 //   2. the two matrices are copied into a fresh ring allocation, whose GPU virtual
 //      address becomes the b1 root CBV - the GPU reads them while executing, which
 //      is exactly why they cannot simply live on the CPU stack;
-//   3. the bindless heap is bound and the vertex buffer is addressed by slot
-//      through ResourceDescriptorHeap[] in the vertex shader;
+//   3. the bindless heap is bound and the vertex buffer is addressed by slot -
+//      either through ResourceDescriptorHeap[] (direct heap indexing, SM 6.6) or
+//      through an unbounded SRV descriptor table (every D3D12 part, tier 2+);
 //   4. DrawInstanced(36, 1, 0, 0): no input layout, no vertex buffer, no index
 //      buffer - the vertex shader pulls everything from SV_VertexID.
 //
 // The cube's 36 vertices live in a default-heap GpuBuffer filled once at
 // initialization through GpuBuffer::UploadSync(); the bindless slot that points
 // at it is handed to the shader as a 32-bit root constant.
+//
+// Bindless has two implementations and the renderer picks one at runtime:
+//
+//   * DirectHeapIndexing - preferred, needs SM 6.6 + resource binding tier 3;
+//   * DescriptorTable    - the portable fallback, needs only tier 2.
+//
+// The preferred path is *attempted*, not assumed: if the root signature or the
+// pipeline state is rejected (an older d3d12.dll refuses the heap-indexing root
+// signature flags, for instance), the renderer logs the validator's message and
+// rebuilds on the fallback. This is what makes the demo run on "any" DX12 GPU
+// instead of on the machines it happened to be written on.
 //
 
 namespace VZ
@@ -74,6 +86,10 @@ namespace VZ
         // b0 holds exactly these four DWORDs (see DrawConstants in Cube.hlsl).
         static constexpr u32 kRootConstantCount = 4;
 
+        // Root parameter index of the unbounded SRV table (descriptor-table mode):
+        // [0] = b0 constants, [1] = b1 CBV, [2] = the table.
+        static constexpr u32 kDescriptorTableRootParameter = 2;
+
         // Vertex layout of the pulled data: position (3 floats) + colour (3 floats).
         static constexpr u32 kVertexStride = 24;
         static constexpr u32 kVertexCount = 36;         // 6 faces * 2 triangles * 3
@@ -109,7 +125,11 @@ namespace VZ
         DemoRenderer& operator=(const DemoRenderer&) = delete;
 
         // Both objects are borrowed and must outlive the renderer.
-        bool Initialize(Rhi::RhiDevice& device, Rhi::RhiSwapChain& swapChain) noexcept;
+        // `forceDescriptorTable` skips the direct-heap path, which is how the
+        // fallback is exercised on hardware that supports both.
+        bool Initialize(Rhi::RhiDevice& device,
+                        Rhi::RhiSwapChain& swapChain,
+                        bool forceDescriptorTable = false) noexcept;
         void Shutdown() noexcept;
 
         bool IsValid() const noexcept { return m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot; }
@@ -122,6 +142,18 @@ namespace VZ
         bool RenderFrame(const f32 clearColor[4], const FrameMatrices& matrices) noexcept;
 
         u32 BindlessSlot() const noexcept { return m_VertexSlot; }
+
+        // The D3D12 validator's own message for the last refused root signature
+        // (empty when there is nothing to report). The caller shows it in the error
+        // dialog: "stage 52" alone never explained anything.
+        const char* LastDiagnostic() const noexcept { return m_RootSignature.LastErrorText(); }
+
+        // Which bindless implementation actually came up.
+        Rhi::RootSignature::BindingMode Binding() const noexcept { return m_RootSignature.Mode(); }
+        bool UsingDescriptorTable() const noexcept
+        {
+            return m_RootSignature.Mode() == Rhi::RootSignature::BindingMode::DescriptorTable;
+        }
         u64 UploadRingCapacity() const noexcept { return m_UploadRing.Capacity(); }
 
     private:
@@ -136,5 +168,13 @@ namespace VZ
 
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
         InitStage m_LastStage = InitStage::Count;
+
+        // Creates the root signature and the PSO for one binding mode, using the
+        // matching shader variant. On failure `stage` says which of the two calls
+        // rejected the description.
+        bool CreatePipeline(Rhi::RhiDevice& device,
+                            Rhi::RhiSwapChain& swapChain,
+                            Rhi::RootSignature::BindingMode mode,
+                            InitStage& stage) noexcept;
     };
 }

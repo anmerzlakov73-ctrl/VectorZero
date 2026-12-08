@@ -22,6 +22,8 @@ namespace
     struct LaunchOptions
     {
         bool SmokeTest = false;         // --smoke: present one frame, then exit 0
+        bool ForceDescriptorTable = false;  // --descriptor-table: portable bindless path
+        bool ForceWarp = false;             // --warp: software rasterizer (driver triage)
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -67,6 +69,12 @@ namespace
     {
         LaunchOptions options;
         options.SmokeTest = HasArgument(commandLine, L"--smoke");
+        // Forces the portable bindless path (unbounded SRV descriptor table): the
+        // way to reproduce a machine without SM 6.6 heap indexing on one that has it.
+        options.ForceDescriptorTable = HasArgument(commandLine, L"--descriptor-table");
+        // WARP is the software rasterizer: the way to tell a driver problem from an
+        // engine problem without a second machine.
+        options.ForceWarp = HasArgument(commandLine, L"--warp");
         return options;
     }
 
@@ -80,6 +88,18 @@ namespace
     {
         if ((buffer == nullptr) || (text == nullptr) || (capacity == 0u)) return;
         for (VZ::u32 i = 0; (text[i] != L'\0') && ((length + 1u) < capacity); ++i) buffer[length++] = text[i];
+        buffer[length] = L'\0';
+    }
+
+    // The D3D12 validator speaks ASCII; the dialog speaks UTF-16.
+    void AppendAscii(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, const char* text) noexcept
+    {
+        if ((buffer == nullptr) || (text == nullptr) || (capacity == 0u)) return;
+        for (VZ::u32 i = 0; (text[i] != '\0') && ((length + 1u) < capacity); ++i)
+        {
+            const unsigned char character = static_cast<unsigned char>(text[i]);
+            buffer[length++] = static_cast<wchar_t>(character < 0x80u ? character : '?');
+        }
         buffer[length] = L'\0';
     }
 
@@ -119,21 +139,35 @@ namespace
 
     // Reports a startup/render failure: always to the debugger, and as a message
     // box in the interactive run.
-    void ReportFatal(const wchar_t* stage, VZ::i32 code, bool showDialog) noexcept
+    void ReportFatal(const wchar_t* stage,
+                     VZ::i32 code,
+                     bool showDialog,
+                     const char* detail = nullptr) noexcept
     {
         VZ::StartupTrace::Write(L"VectorZero: FAILED ");
         VZ::StartupTrace::Write(stage);
         VZ::StartupTrace::Write(L"\n");
+        if ((detail != nullptr) && (detail[0] != '\0'))
+        {
+            VZ::StartupTrace::Write(L"  D3D12: ");
+            VZ::StartupTrace::WriteAscii(detail);
+            VZ::StartupTrace::Write(L"\n");
+        }
 
         if (!showDialog) return;
 
-        wchar_t message[320] = {};
+        wchar_t message[1024] = {};
         VZ::u32 length = 0;
-        AppendText(message, 320, length, L"VectorZero could not start the render loop.\r\n\r\nStage: ");
-        AppendText(message, 320, length, stage);
-        AppendText(message, 320, length, L"\r\nExit code: ");
-        AppendSigned(message, 320, length, code);
-        AppendText(message, 320, length, L"\r\n\r\nThe Output window of the debugger carries the same information.");
+        AppendText(message, 1024, length, L"VectorZero could not start the render loop.\r\n\r\nStage: ");
+        AppendText(message, 1024, length, stage);
+        AppendText(message, 1024, length, L"\r\nExit code: ");
+        AppendSigned(message, 1024, length, code);
+        if ((detail != nullptr) && (detail[0] != '\0'))
+        {
+            AppendText(message, 1024, length, L"\r\n\r\nDirect3D 12 says:\r\n");
+            AppendAscii(message, 1024, length, detail);
+        }
+        AppendText(message, 1024, length, L"\r\n\r\nThe Output window of the debugger carries the same information.");
         (void)MessageBoxW(nullptr, message, L"VectorZero", MB_OK | MB_ICONERROR);
     }
 
@@ -459,7 +493,8 @@ int WINAPI wWinMain(
 
     VZ::StartupTrace::Write(L"VectorZero: creating the D3D12 device\n");
     Rhi::RhiDevice rhiDevice;
-    if (!rhiDevice.Initialize())                   // hardware GPU, else WARP
+    if (options.ForceWarp) VZ::StartupTrace::Write(L"VectorZero: --warp, software rasterizer\n");
+    if (!rhiDevice.Initialize(options.ForceWarp))  // hardware GPU, else WARP
     {
         ReportFatal(L"Direct3D 12 device creation", 41, interactive);
         window.AttachInput(nullptr);
@@ -486,13 +521,14 @@ int WINAPI wWinMain(
 
     VZ::StartupTrace::Write(L"VectorZero: creating the bindless cube pipeline\n");
     VZ::DemoRenderer renderer;
-    if (!renderer.Initialize(rhiDevice, swapChain))
+    if (!renderer.Initialize(rhiDevice, swapChain, options.ForceDescriptorTable))
     {
         const VZ::u32 failureCode = renderer.LastExitCode();     // 50 + InitStage
         ReportFatal(L"cube pipeline creation (50 shaders, 51 heap, 52 root sig, "
                     L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptor)",
                     static_cast<VZ::i32>(failureCode),
-                    interactive);
+                    interactive,
+                    renderer.LastDiagnostic());
         swapChain.WaitForGpu();
         swapChain.Shutdown();
         rhiDevice.Shutdown();

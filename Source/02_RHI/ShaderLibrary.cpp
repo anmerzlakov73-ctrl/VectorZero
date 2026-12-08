@@ -5,6 +5,8 @@
 // $(OutDir)Shaders, which 02_RHI.vcxproj adds to the include path.
 #include "CubeVS.h"
 #include "CubePS.h"
+#include "CubeTableVS.h"
+#include "CubeTablePS.h"
 #endif
 
 //
@@ -28,6 +30,9 @@ namespace VZ
                 // is the single source of truth (no hand-maintained byte counts).
                 constexpr u32 kCubeVsSize = static_cast<u32>(sizeof(g_CubeVS));
                 constexpr u32 kCubePsSize = static_cast<u32>(sizeof(g_CubePS));
+
+                constexpr u32 kCubeTableVsSize = static_cast<u32>(sizeof(g_CubeTableVS));
+                constexpr u32 kCubeTablePsSize = static_cast<u32>(sizeof(g_CubeTablePS));
             }
 
             const void* CubeVertexShader() noexcept { return g_CubeVS; }
@@ -36,7 +41,15 @@ namespace VZ
             const void* CubePixelShader() noexcept { return g_CubePS; }
             u32         CubePixelShaderSize() noexcept { return kCubePsSize; }
 
+            const void* CubeTableVertexShader() noexcept { return g_CubeTableVS; }
+            u32         CubeTableVertexShaderSize() noexcept { return kCubeTableVsSize; }
+
+            const void* CubeTablePixelShader() noexcept { return g_CubeTablePS; }
+            u32         CubeTablePixelShaderSize() noexcept { return kCubeTablePsSize; }
+
             bool IsValid() noexcept { return (kCubeVsSize > 0) && (kCubePsSize > 0); }
+
+            bool IsTableValid() noexcept { return (kCubeTableVsSize > 0) && (kCubeTablePsSize > 0); }
 #else
             const void* CubeVertexShader() noexcept { return nullptr; }
             u32         CubeVertexShaderSize() noexcept { return 0; }
@@ -44,7 +57,15 @@ namespace VZ
             const void* CubePixelShader() noexcept { return nullptr; }
             u32         CubePixelShaderSize() noexcept { return 0; }
 
+            const void* CubeTableVertexShader() noexcept { return nullptr; }
+            u32         CubeTableVertexShaderSize() noexcept { return 0; }
+
+            const void* CubeTablePixelShader() noexcept { return nullptr; }
+            u32         CubeTablePixelShaderSize() noexcept { return 0; }
+
             bool IsValid() noexcept { return false; }
+
+            bool IsTableValid() noexcept { return false; }
 #endif
         }
     }

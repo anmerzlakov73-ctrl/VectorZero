@@ -183,10 +183,14 @@
          generated headers out of the CL item type. -->
     <CustomBuild Include="Shaders\Cube.hlsl">
       <FileType>Document</FileType>
-      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\Cube.hlsl" "$(OutDir)Shaders"</Command>
-      <Outputs>$(OutDir)Shaders\CubeVS.h;$(OutDir)Shaders\CubePS.h</Outputs>
-      <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd</AdditionalInputs>
-      <Message>Compiling Shaders\Cube.hlsl with dxc (Shader Model 6.6, bindless)</Message>
+      <!-- One invocation compiles every shader variant (see Tools\CompileShaders.cmd):
+           MSBuild runs <Command> as a single command line, so a second invocation
+           on a following line never runs and a second CustomBuild item can report
+           success without writing its outputs. -->
+      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders" "$(OutDir)Shaders"</Command>
+      <Outputs>$(OutDir)Shaders\CubeVS.h;$(OutDir)Shaders\CubePS.h;$(OutDir)Shaders\CubeTableVS.h;$(OutDir)Shaders\CubeTablePS.h</Outputs>
+      <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd;$(ProjectDir)Shaders\CubeTable.hlsl</AdditionalInputs>
+      <Message>Compiling shader variants with dxc: Cube.hlsl (SM 6.6 direct heap indexing), CubeTable.hlsl (SM 6.0 unbounded SRV table)</Message>
     </CustomBuild>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

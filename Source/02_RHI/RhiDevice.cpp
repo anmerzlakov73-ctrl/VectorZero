@@ -152,7 +152,81 @@ namespace VZ
             {
                 m_AdapterName[0] = L'\0';
             }
+
+            // Shader model / binding tier decide which bindless path the draw code
+            // takes (see DemoRenderer), so they are queried once, here.
+            QueryCapabilities();
             return true;
+        }
+
+        void RhiDevice::QueryCapabilities() noexcept
+        {
+            // Reset to the D3D12 baseline explicitly, field by field: the CI toolset
+            // rejects the `member = Type{}` form here (C3321), and there is nothing
+            // to gain from arguing with a compiler about aggregate initialisation.
+            m_Capabilities.ShaderModelMajor = 5;
+            m_Capabilities.ShaderModelMinor = 1;
+            m_Capabilities.ResourceBindingTier = 1;
+            m_Capabilities.DirectHeapIndexing = false;
+            m_Capabilities.DescriptorTable = false;
+
+            if (m_Device == nullptr) return;
+
+            // ---- shader model -------------------------------------------------
+            // D3D12_FEATURE_DATA_SHADER_MODEL is in/out: the runtime rejects a value
+            // it does not know (E_INVALIDARG) on older Windows builds, so ask for the
+            // newest model first and step down. Never assume - a Windows 10 1809
+            // runtime refuses 6.6 even on hardware that would support it.
+            //
+            // D3D_SHADER_MODEL values are 0x51 for 5.1 and 0x66 for 6.6, i.e. the
+            // nibbles encode major.minor; the loop walks 6.7 down to 6.0 and stops at
+            // the first model the device accepts.
+            bool shaderModelKnown = false;
+            for (u32 minor = 7u; !shaderModelKnown && (minor <= 7u); --minor)
+            {
+                D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{};
+                shaderModel.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(0x60u + minor);
+
+                if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,
+                                                            &shaderModel,
+                                                            sizeof(shaderModel))))
+                {
+                    // The device answers with the highest model it supports, which may
+                    // be lower than the one asked for.
+                    m_Capabilities.ShaderModelMajor = static_cast<u32>(shaderModel.HighestShaderModel) >> 4u;
+                    m_Capabilities.ShaderModelMinor = static_cast<u32>(shaderModel.HighestShaderModel) & 0xFu;
+                    shaderModelKnown = true;
+                }
+
+                if (minor == 0u) break;         // u32 underflow guard
+            }
+
+            if (!shaderModelKnown)
+            {
+                // No shader model query worked: assume the D3D12 baseline (5.1) so
+                // only the portable path is used.
+                m_Capabilities.ShaderModelMajor = 5;
+                m_Capabilities.ShaderModelMinor = 1;
+            }
+
+            // ---- resource binding tier ---------------------------------------
+            D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+            if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,
+                                                        &options,
+                                                        sizeof(options))))
+            {
+                m_Capabilities.ResourceBindingTier = static_cast<u32>(options.ResourceBindingTier);
+            }
+
+            // Direct heap indexing (ResourceDescriptorHeap[]) needs SM 6.6 *and*
+            // binding tier 3; the unbounded descriptor table needs tier 2.
+            const bool sm66 = (m_Capabilities.ShaderModelMajor > 6u) ||
+                              ((m_Capabilities.ShaderModelMajor == 6u) && (m_Capabilities.ShaderModelMinor >= 6u));
+
+            m_Capabilities.DirectHeapIndexing =
+                sm66 && (m_Capabilities.ResourceBindingTier >= static_cast<u32>(D3D12_RESOURCE_BINDING_TIER_3));
+            m_Capabilities.DescriptorTable =
+                (m_Capabilities.ResourceBindingTier >= static_cast<u32>(D3D12_RESOURCE_BINDING_TIER_2));
         }
 
         void RhiDevice::Shutdown() noexcept

@@ -115,7 +115,9 @@ namespace VZ
 #endif
     }
 
-    bool DemoRenderer::Initialize(Rhi::RhiDevice& device, Rhi::RhiSwapChain& swapChain) noexcept
+    bool DemoRenderer::Initialize(Rhi::RhiDevice& device,
+                                  Rhi::RhiSwapChain& swapChain,
+                                  bool forceDescriptorTable) noexcept
     {
         Shutdown();
 
@@ -138,38 +140,53 @@ namespace VZ
         VZ::StartupTrace::Write(L"  stage 51: bindless descriptor heap\n");
         if (!m_Bindless.Initialize(d3dDevice, 64, L"VectorZero Bindless Heap")) return false;
 
-        // ---- root signature: b0 root constants + b1 root CBV ------------------
+        // ---- root signature + pipeline state ---------------------------------
+        // Which bindless implementation to try first: the device report decides,
+        // and `--descriptor-table` forces the portable one so it can be tested on
+        // hardware that supports both.
+        const Rhi::DeviceCapabilities& caps = device.Capabilities();
+        VZ::StartupTrace::Write(L"  device: shader model ");
+        VZ::StartupTrace::WriteHex(L"", caps.ShaderModelMajor);
+        VZ::StartupTrace::WriteHex(L"  minor=", caps.ShaderModelMinor);
+        VZ::StartupTrace::WriteHex(L"  binding tier=", caps.ResourceBindingTier);
+
+        using BindingMode = Rhi::RootSignature::BindingMode;
+
+        const bool preferDirect = caps.DirectHeapIndexing && !forceDescriptorTable;
+        if (forceDescriptorTable && caps.DirectHeapIndexing)
+        {
+            VZ::StartupTrace::Write(L"  bindless: direct heap indexing forced off (--descriptor-table)\n");
+        }
+
         m_LastStage = InitStage::RootSignature;
         VZ::StartupTrace::Write(L"  stage 52: root signature\n");
-        if (!m_RootSignature.Initialize(d3dDevice, kRootConstantCount, true, L"VectorZero Root Signature"))
+
+        InitStage failedStage = InitStage::RootSignature;
+        bool pipelineReady = CreatePipeline(device, swapChain,
+                                           preferDirect ? BindingMode::DirectHeapIndexing
+                                                        : BindingMode::DescriptorTable,
+                                           failedStage);
+
+        if (!pipelineReady && preferDirect && caps.DescriptorTable)
         {
-            return false;
+            // The preferred path was rejected (old runtime, no tier 3, driver
+            // quirk). Fall back instead of failing the launch: same cube, same
+            // draw call, only the descriptor plumbing differs.
+            VZ::StartupTrace::Write(L"  bindless: falling back to the descriptor table\n");
+            failedStage = InitStage::RootSignature;
+            pipelineReady = CreatePipeline(device, swapChain, BindingMode::DescriptorTable, failedStage);
         }
 
-        // ---- pipeline state: no input layout, no descriptor tables ------------
-        Rhi::PipelineDesc pipelineDesc;
-        pipelineDesc.VertexShaderBytecode = Rhi::ShaderLibrary::CubeVertexShader();
-        pipelineDesc.VertexShaderSize = Rhi::ShaderLibrary::CubeVertexShaderSize();
-        pipelineDesc.PixelShaderBytecode = Rhi::ShaderLibrary::CubePixelShader();
-        pipelineDesc.PixelShaderSize = Rhi::ShaderLibrary::CubePixelShaderSize();
-        pipelineDesc.RenderTargetFormat = swapChain.RenderTargetFormat();
-        pipelineDesc.DepthStencilFormat = swapChain.DepthStencilFormat();
-        // No culling: the cube is convex, so the depth test alone resolves which
-        // face is visible, and the demo cannot be broken by a winding mistake.
-        pipelineDesc.CullMode = D3D12_CULL_MODE_NONE;
-        pipelineDesc.DepthEnable = true;
+        if (!pipelineReady)
+        {
+            m_LastStage = failedStage;
+            return false;
+        }
 
         m_LastStage = InitStage::PipelineState;
-        VZ::StartupTrace::Write(L"  stage 53: graphics pipeline state\n");
-        if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc, L"VectorZero Cube PSO"))
-        {
-            VZ::StartupTrace::WriteHex(L"  CreateGraphicsPipelineState hresult=",
-                                       static_cast<unsigned long>(m_PipelineState.LastResult()));
-#if defined(_MSC_VER) && defined(_DEBUG)
-            DumpDebugLayerMessages(d3dDevice);
-#endif
-            return false;
-        }
+        VZ::StartupTrace::Write(UsingDescriptorTable()
+                                    ? L"  bindless: descriptor table (unbounded SRV array)\n"
+                                    : L"  bindless: direct heap indexing (ResourceDescriptorHeap)\n");
 
         // ---- upload ring: per-frame matrices ---------------------------------
         m_LastStage = InitStage::UploadRing;
@@ -210,6 +227,71 @@ namespace VZ
 
         m_LastStage = InitStage::Count;
         VZ::StartupTrace::Write(L"  pipeline ready\n");
+        return true;
+    }
+
+    bool DemoRenderer::CreatePipeline(Rhi::RhiDevice& device,
+                                      Rhi::RhiSwapChain& swapChain,
+                                      Rhi::RootSignature::BindingMode mode,
+                                      InitStage& stage) noexcept
+    {
+        ID3D12Device* d3dDevice = device.Device();
+        if (d3dDevice == nullptr) return false;
+
+        const bool useTable = (mode == Rhi::RootSignature::BindingMode::DescriptorTable);
+
+        // ---- root signature ---------------------------------------------------
+        stage = InitStage::RootSignature;
+        if (!m_RootSignature.Initialize(d3dDevice, mode, kRootConstantCount, true,
+                                        L"VectorZero Root Signature"))
+        {
+            VZ::StartupTrace::Write(useTable ? L"  root signature (descriptor table) refused\n"
+                                             : L"  root signature (direct heap) refused\n");
+            VZ::StartupTrace::WriteHex(L"  hresult=",
+                                       static_cast<unsigned long>(m_RootSignature.LastResult()));
+            if (m_RootSignature.LastErrorText()[0] != '\0')
+            {
+                // The serialiser's error blob: the validator's own words.
+                VZ::StartupTrace::WriteAscii("  validator: ");
+                VZ::StartupTrace::WriteAscii(m_RootSignature.LastErrorText());
+                VZ::StartupTrace::WriteAscii("\n");
+            }
+            return false;
+        }
+
+        // ---- pipeline state ---------------------------------------------------
+        stage = InitStage::PipelineState;
+
+        Rhi::PipelineDesc pipelineDesc;
+        pipelineDesc.VertexShaderBytecode = useTable ? Rhi::ShaderLibrary::CubeTableVertexShader()
+                                                     : Rhi::ShaderLibrary::CubeVertexShader();
+        pipelineDesc.VertexShaderSize = useTable ? Rhi::ShaderLibrary::CubeTableVertexShaderSize()
+                                                 : Rhi::ShaderLibrary::CubeVertexShaderSize();
+        pipelineDesc.PixelShaderBytecode = useTable ? Rhi::ShaderLibrary::CubeTablePixelShader()
+                                                    : Rhi::ShaderLibrary::CubePixelShader();
+        pipelineDesc.PixelShaderSize = useTable ? Rhi::ShaderLibrary::CubeTablePixelShaderSize()
+                                                : Rhi::ShaderLibrary::CubePixelShaderSize();
+        pipelineDesc.RenderTargetFormat = swapChain.RenderTargetFormat();
+        pipelineDesc.DepthStencilFormat = swapChain.DepthStencilFormat();
+        // No culling: the cube is convex, so the depth test alone resolves which
+        // face is visible, and the demo cannot be broken by a winding mistake.
+        pipelineDesc.CullMode = D3D12_CULL_MODE_NONE;
+        pipelineDesc.DepthEnable = true;
+
+        if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc,
+                                        L"VectorZero Cube PSO"))
+        {
+            VZ::StartupTrace::WriteHex(L"  CreateGraphicsPipelineState hresult=",
+                                       static_cast<unsigned long>(m_PipelineState.LastResult()));
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
+            // Leave no half-configured state behind for the fallback attempt.
+            m_PipelineState.Shutdown();
+            m_RootSignature.Shutdown();
+            return false;
+        }
+
         return true;
     }
 
@@ -256,9 +338,24 @@ namespace VZ
         }
         std::memcpy(constants.Cpu, &matrices, sizeof(FrameMatrices));
 
-        m_Bindless.Bind(commandList);           // ResourceDescriptorHeap[] source
+        m_Bindless.Bind(commandList);           // SetDescriptorHeaps: makes the heap current
+
+        // Order matters: every root argument belongs to the root signature that is
+        // current when it is set. Binding the table before SetGraphicsRootSignature
+        // leaves parameter 2 undefined for the signature that is actually drawn
+        // with - the GPU then reads an unset table and the process dies in Present.
         commandList->SetGraphicsRootSignature(m_RootSignature.Get());
         commandList->SetPipelineState(m_PipelineState.Get());
+
+        // Direct heap indexing reads the heap implicitly; the descriptor-table
+        // variant needs the table bound explicitly, and it spans the whole heap so
+        // the same slot number addresses the same descriptor in both modes.
+        if (UsingDescriptorTable())
+        {
+            commandList->SetGraphicsRootDescriptorTable(kDescriptorTableRootParameter,
+                                                        m_Bindless.TableStart());
+        }
+
         commandList->SetGraphicsRootConstantBufferView(1, constants.Gpu);
 
         DrawConstants draw{};

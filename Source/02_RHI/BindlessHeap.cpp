@@ -97,6 +97,12 @@ namespace VZ
             return handle;
         }
 
+        D3D12_GPU_DESCRIPTOR_HANDLE BindlessHeap::TableStart() const noexcept
+        {
+            if (m_Heap == nullptr) return D3D12_GPU_DESCRIPTOR_HANDLE{ 0 };
+            return m_Heap->GetGPUDescriptorHandleForHeapStart();
+        }
+
         u32 BindlessHeap::CreateRawBufferSrv(const GpuBuffer& buffer) noexcept
         {
             if (!IsValid() || !buffer.IsValid() || (m_Device == nullptr)) return kInvalidSlot;
