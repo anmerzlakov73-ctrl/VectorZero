@@ -2,11 +2,16 @@
 #include "01_Core/Containers/FlatHashMap.h"
 #include "01_Core/Containers/HandleArray.h"
 #include "01_Core/Memory/ArenaAllocator.h"
+#include "01_Core/Math/Matrix.h"
+#include "01_Core/Platform/Input.h"
 #include "01_Core/Platform/Window.h"
 #include "01_Core/Telemetry/Timer.h"
 #include "01_Core/Threading/JobSystem.h"
 #include "02_RHI/RhiDevice.h"
 #include "02_RHI/RhiSwapChain.h"
+
+#include "06_GameRuntime/DemoRenderer.h"
+#include "06_GameRuntime/FlyCamera.h"
 
 namespace
 {
@@ -272,19 +277,33 @@ int WINAPI wWinMain(
     if (!arena.Owns(g_ArenaMemory)) return 5;
 
     // --- Platform window + DirectX 12 render loop -----------------------------
-    // The real runtime: a 1280x720 window whose client area is cleared to black
-    // by a triple-buffered flip-model swap chain until the user closes it.
+    // The real runtime: a 1280x720 window driving a bindless, vertex-pulling
+    // pipeline that draws a spinning cube, with a free-flying camera controlled
+    // by WASD/QE + the mouse (Raw Input). Closes on Escape or the title bar X.
     VZ::WindowDesc windowDesc;
-    windowDesc.Title = L"VectorZero - 01_Core + 02_RHI";
+    windowDesc.Title = L"VectorZero - bindless DX12 cube (WASD/QE + mouse, Esc to quit)";
     windowDesc.Width = 1280;
     windowDesc.Height = 720;
 
     VZ::Window window;
     if (!window.Create(windowDesc)) return 40;
 
+    // Input needs the HWND for Raw Input, and the window forwards every message
+    // to it (keyboard, mouse buttons, WM_INPUT).
+    VZ::Input input;
+    if (!input.Initialize(window.NativeHandle()))
+    {
+        window.Destroy();
+        return 44;
+    }
+    window.AttachInput(&input);
+    input.SetMouseLook(true);          // hide the cursor, keep it on the window
+
     Rhi::RhiDevice rhiDevice;
     if (!rhiDevice.Initialize())                       // hardware GPU, else WARP
     {
+        window.AttachInput(nullptr);
+        input.Shutdown();
         window.Destroy();
         return 41;
     }
@@ -293,11 +312,36 @@ int WINAPI wWinMain(
     if (!swapChain.Initialize(rhiDevice, window.NativeHandle(), window.ClientWidth(), window.ClientHeight()))
     {
         rhiDevice.Shutdown();
+        window.AttachInput(nullptr);
+        input.Shutdown();
         window.Destroy();
         return 42;
     }
 
-    const f32 clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    VZ::DemoRenderer renderer;
+    if (!renderer.Initialize(rhiDevice, swapChain))
+    {
+        swapChain.WaitForGpu();
+        swapChain.Shutdown();
+        rhiDevice.Shutdown();
+        window.AttachInput(nullptr);
+        input.Shutdown();
+        window.Destroy();
+        return 45;
+    }
+
+    VZ::FlyCameraDesc cameraDesc;
+    cameraDesc.Position = VZ::Vec3(0.0f, 0.9f, -4.5f);
+    cameraDesc.MoveSpeed = 4.0f;
+
+    VZ::FlyCamera camera;
+    camera.Initialize(cameraDesc);
+
+    VZ::Timer frameTimer;
+    frameTimer.Start();
+
+    const f32 clearColor[4] = { 0.04f, 0.05f, 0.07f, 1.0f };   // dark blue-grey
+    f32 cubeAngle = 0.0f;
     bool presented = true;
 
     while (window.PumpMessages())
@@ -309,16 +353,42 @@ int WINAPI wWinMain(
             continue;
         }
 
-        if (!swapChain.ClearAndPresent(clearColor))
+        // Clamp the delta: a debugging breakpoint or a window drag must not
+        // teleport the camera across the map.
+        const f32 deltaSeconds = VZ::Math::Clamp(static_cast<f32>(frameTimer.RestartSeconds()), 0.0f, 0.1f);
+
+        camera.Update(input, deltaSeconds);
+
+        const f32 aspect = static_cast<f32>(window.ClientWidth()) / static_cast<f32>(window.ClientHeight());
+        const VZ::Mat4 viewProjection = camera.ViewProjection(aspect);
+
+        cubeAngle += deltaSeconds * 0.6f;              // one revolution per ~10s
+        const VZ::Mat4 world = VZ::Mat4::RotationY(cubeAngle) * VZ::Mat4::RotationX(cubeAngle * 0.35f);
+
+        VZ::DemoRenderer::FrameMatrices matrices{};
+        for (VZ::u32 i = 0; i < 16u; ++i)
+        {
+            matrices.ViewProjection[i] = viewProjection.m[i];
+            matrices.World[i] = world.m[i];
+        }
+
+        if (!renderer.RenderFrame(clearColor, matrices))
         {
             presented = false;
             break;
         }
+
+        // Consume this frame's edges / mouse deltas (see Input.h protocol).
+        input.EndFrame();
     }
 
+    renderer.Shutdown();
     swapChain.WaitForGpu();     // flush before tearing the objects down
     swapChain.Shutdown();
     rhiDevice.Shutdown();
+    input.SetMouseLook(false);
+    window.AttachInput(nullptr);
+    input.Shutdown();
     window.Destroy();
 
     return presented ? 0 : 43;

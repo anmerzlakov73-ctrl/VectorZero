@@ -1,0 +1,143 @@
+#include "02_RHI/BindlessHeap.h"
+#include "02_RHI/GpuBuffer.h"
+
+#if defined(_MSC_VER)
+#include <windows.h>
+#endif
+
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dxguid.lib")
+
+//
+// BindlessHeap.cpp - shader-visible CBV/SRV/UAV heap and its free-slot bitmap.
+//
+// Allocation is first-fit over 64-bit words: FindFreeSlot() scans for a word that
+// is not all ones and then for the lowest zero bit inside it. With the demo's
+// handful of resources that is a couple of instructions, and it keeps the whole
+// allocator allocation-free.
+//
+
+namespace VZ
+{
+    namespace Rhi
+    {
+        bool BindlessHeap::Initialize(ID3D12Device* device, u32 capacity, const wchar_t* debugName) noexcept
+        {
+            Shutdown();
+
+            if (device == nullptr) return false;
+            if ((capacity == 0) || (capacity > kMaxCapacity)) return false;
+
+            D3D12_DESCRIPTOR_HEAP_DESC desc{};
+            desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            desc.NumDescriptors = capacity;
+            // Shader-visible: HLSL reaches it through ResourceDescriptorHeap[].
+            desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            desc.NodeMask = 0;
+
+            if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&m_Heap)))) return false;
+            if (debugName != nullptr) (void)m_Heap->SetName(debugName);
+
+            m_Device = device;
+            m_Capacity = capacity;
+            m_DescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            m_Allocated = 0;
+
+            for (u32 i = 0; i < kWordCount; ++i) m_Occupied[i] = 0;
+            return true;
+        }
+
+        void BindlessHeap::Shutdown() noexcept
+        {
+            if (m_Heap != nullptr)
+            {
+                m_Heap->Release();
+                m_Heap = nullptr;
+            }
+
+            m_Device = nullptr;     // borrowed
+            m_Capacity = 0;
+            m_DescriptorSize = 0;
+            m_Allocated = 0;
+            for (u32 i = 0; i < kWordCount; ++i) m_Occupied[i] = 0;
+        }
+
+        u32 BindlessHeap::FindFreeSlot() const noexcept
+        {
+            for (u32 word = 0; word < kWordCount; ++word)
+            {
+                const u64 bits = m_Occupied[word];
+                if (bits == ~u64(0)) continue;
+
+                // Lowest zero bit = lowest set bit of the inverted word.
+                const u64 freeBits = ~bits;
+                const u64 lowest = freeBits & (~freeBits + u64(1));
+
+                u32 bit = 0;
+                while ((lowest >> bit) != u64(1)) ++bit;
+
+                const u32 slot = word * 64u + bit;
+                return (slot < m_Capacity) ? slot : kInvalidSlot;
+            }
+            return kInvalidSlot;
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE BindlessHeap::CpuHandle(u32 slot) const noexcept
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE handle = m_Heap->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += static_cast<SIZE_T>(slot) * m_DescriptorSize;
+            return handle;
+        }
+
+        D3D12_GPU_DESCRIPTOR_HANDLE BindlessHeap::GpuHandle(u32 slot) const noexcept
+        {
+            D3D12_GPU_DESCRIPTOR_HANDLE handle = m_Heap->GetGPUDescriptorHandleForHeapStart();
+            handle.ptr += static_cast<UINT64>(slot) * m_DescriptorSize;
+            return handle;
+        }
+
+        u32 BindlessHeap::CreateRawBufferSrv(const GpuBuffer& buffer) noexcept
+        {
+            if (!IsValid() || !buffer.IsValid() || (m_Device == nullptr)) return kInvalidSlot;
+
+            const u64 dwordCount = buffer.Size() / 4u;
+            if (dwordCount == 0) return kInvalidSlot;
+
+            const u32 slot = FindFreeSlot();
+            if (slot == kInvalidSlot) return kInvalidSlot;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;              // raw view
+            desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Buffer.FirstElement = 0;
+            desc.Buffer.NumElements = static_cast<UINT>(dwordCount);
+            desc.Buffer.StructureByteStride = 0;
+            desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+            m_Device->CreateShaderResourceView(buffer.Resource(), &desc, CpuHandle(slot));
+
+            m_Occupied[slot >> 6] |= (u64(1) << (slot & 63u));
+            ++m_Allocated;
+            return slot;
+        }
+
+        void BindlessHeap::Release(u32 slot) noexcept
+        {
+            if (slot == kInvalidSlot) return;
+            if ((slot >= m_Capacity) || (m_Occupied[slot >> 6] & (u64(1) << (slot & 63u))) == 0) return;
+
+            m_Occupied[slot >> 6] &= ~(u64(1) << (slot & 63u));
+            --m_Allocated;
+        }
+
+        void BindlessHeap::Bind(ID3D12GraphicsCommandList* commandList) const noexcept
+        {
+            if ((commandList == nullptr) || (m_Heap == nullptr)) return;
+
+            ID3D12DescriptorHeap* heaps[] = { m_Heap };
+            commandList->SetDescriptorHeaps(1, heaps);
+        }
+    }
+}

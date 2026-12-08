@@ -1,0 +1,116 @@
+#pragma once
+
+#include "01_Core/Math/Matrix.h"
+#include "02_RHI/BindlessHeap.h"
+#include "02_RHI/GpuBuffer.h"
+#include "02_RHI/PipelineState.h"
+#include "02_RHI/RootSignature.h"
+#include "02_RHI/UploadRingBuffer.h"
+
+//
+// DemoRenderer.h - the first 3D object: a spinning, flat-shaded cube drawn
+// through a fully bindless, vertex-pulling pipeline.
+//
+// What the frame looks like from the RHI's point of view:
+//
+//   1. UploadRingBuffer::BeginFrame() recycles the segment the GPU finished with;
+//   2. the two matrices are copied into a fresh ring allocation, whose GPU virtual
+//      address becomes the b1 root CBV - the GPU reads them while executing, which
+//      is exactly why they cannot simply live on the CPU stack;
+//   3. the bindless heap is bound and the vertex buffer is addressed by slot
+//      through ResourceDescriptorHeap[] in the vertex shader;
+//   4. DrawInstanced(36, 1, 0, 0): no input layout, no vertex buffer, no index
+//      buffer - the vertex shader pulls everything from SV_VertexID.
+//
+// The cube's 36 vertices live in a default-heap GpuBuffer filled once at
+// initialization through GpuBuffer::UploadSync(); the bindless slot that points
+// at it is handed to the shader as a 32-bit root constant.
+//
+
+namespace VZ
+{
+    // Engine-wide scalar aliases (identical redeclaration is fine, so this
+    // header stays self-contained).
+    using i8  = std::int8_t;
+    using u8  = std::uint8_t;
+    using i16 = std::int16_t;
+    using u16 = std::uint16_t;
+    using i32 = std::int32_t;
+    using u32 = std::uint32_t;
+    using i64 = std::int64_t;
+    using u64 = std::uint64_t;
+    using f32 = float;
+    using f64 = double;
+    using usize = std::size_t;
+
+    namespace Rhi
+    {
+        class RhiDevice;
+        class RhiSwapChain;
+    }
+
+    class DemoRenderer
+    {
+    public:
+        // b0 holds exactly these four DWORDs (see DrawConstants in Cube.hlsl).
+        static constexpr u32 kRootConstantCount = 4;
+
+        // Vertex layout of the pulled data: position (3 floats) + colour (3 floats).
+        static constexpr u32 kVertexStride = 24;
+        static constexpr u32 kVertexCount = 36;         // 6 faces * 2 triangles * 3
+        static constexpr u32 kVertexBufferSize = kVertexCount * kVertexStride;
+
+        // One vertex as the GPU sees it; the layout is mirrored by Cube.hlsl.
+        struct Vertex
+        {
+            f32 Position[3];
+            f32 Color[3];
+        };
+
+        // b1 payload: written into the upload ring every frame.
+        struct FrameMatrices
+        {
+            f32 ViewProjection[16];
+            f32 World[16];
+        };
+
+        // b0 payload: tiny per-draw scalars, copied at record time.
+        struct DrawConstants
+        {
+            u32 VertexHeapSlot = Rhi::BindlessHeap::kInvalidSlot;
+            u32 VertexStride = kVertexStride;
+            u32 VertexCount = kVertexCount;
+            u32 Padding = 0;
+        };
+
+        DemoRenderer() noexcept = default;
+        ~DemoRenderer() noexcept { Shutdown(); }
+
+        DemoRenderer(const DemoRenderer&) = delete;
+        DemoRenderer& operator=(const DemoRenderer&) = delete;
+
+        // Both objects are borrowed and must outlive the renderer.
+        bool Initialize(Rhi::RhiDevice& device, Rhi::RhiSwapChain& swapChain) noexcept;
+        void Shutdown() noexcept;
+
+        bool IsValid() const noexcept { return m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot; }
+
+        // Clears the back buffer, draws the cube and presents.
+        bool RenderFrame(const f32 clearColor[4], const FrameMatrices& matrices) noexcept;
+
+        u32 BindlessSlot() const noexcept { return m_VertexSlot; }
+        u64 UploadRingCapacity() const noexcept { return m_UploadRing.Capacity(); }
+
+    private:
+        Rhi::RhiDevice*     m_Device = nullptr;         // borrowed
+        Rhi::RhiSwapChain*  m_SwapChain = nullptr;      // borrowed
+
+        Rhi::BindlessHeap     m_Bindless;
+        Rhi::UploadRingBuffer m_UploadRing;
+        Rhi::RootSignature    m_RootSignature;
+        Rhi::PipelineState    m_PipelineState;
+        Rhi::GpuBuffer        m_CubeVertices;
+
+        u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
+    };
+}

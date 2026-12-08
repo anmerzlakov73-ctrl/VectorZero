@@ -1,0 +1,207 @@
+#include "02_RHI/GpuBuffer.h"
+
+#if defined(_MSC_VER)
+#include <windows.h>
+#include <wrl/client.h>
+#endif
+
+#include <cstring>
+
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dxguid.lib")
+
+//
+// GpuBuffer.cpp - default-heap buffer plus the synchronous load-time uploader.
+//
+// UploadSync() deliberately does not reuse the frame's upload ring: it runs
+// before the first frame, has no frame context to attach to, and blocking there
+// costs nothing. It creates a small staging resource, maps it, memcpy's the data,
+// records one CopyBufferRegion, submits on the caller's queue and waits on its
+// own fence/event pair.
+//
+
+namespace VZ
+{
+    namespace Rhi
+    {
+        namespace
+        {
+            void SafeRelease(IUnknown*& pointer) noexcept
+            {
+                if (pointer != nullptr)
+                {
+                    pointer->Release();
+                    pointer = nullptr;
+                }
+            }
+        }
+
+        bool GpuBuffer::Initialize(ID3D12Device* device,
+                                   u64 sizeBytes,
+                                   D3D12_RESOURCE_STATES initialState,
+                                   const wchar_t* debugName) noexcept
+        {
+            Shutdown();
+
+            if ((device == nullptr) || (sizeBytes == 0)) return false;
+
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+            heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+            heap.CreationNodeMask = 1;
+            heap.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Alignment = 0;
+            desc.Width = sizeBytes;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_UNKNOWN;
+            desc.SampleDesc.Count = 1;
+            desc.SampleDesc.Quality = 0;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+            if (FAILED(device->CreateCommittedResource(&heap,
+                                                       D3D12_HEAP_FLAG_NONE,
+                                                       &desc,
+                                                       initialState,
+                                                       nullptr,
+                                                       IID_PPV_ARGS(&m_Resource))))
+            {
+                return false;
+            }
+
+            if (debugName != nullptr) (void)m_Resource->SetName(debugName);
+
+            m_GpuAddress = m_Resource->GetGPUVirtualAddress();
+            m_Size = sizeBytes;
+            return true;
+        }
+
+        void GpuBuffer::Shutdown() noexcept
+        {
+            if (m_Resource != nullptr)
+            {
+                m_Resource->Release();
+                m_Resource = nullptr;
+            }
+            m_GpuAddress = 0;
+            m_Size = 0;
+        }
+
+        bool GpuBuffer::UploadSync(ID3D12Device* device,
+                                   ID3D12CommandQueue* queue,
+                                   const void* data,
+                                   u64 sizeBytes,
+                                   D3D12_RESOURCE_STATES finalState) noexcept
+        {
+            if (!IsValid() || (device == nullptr) || (queue == nullptr) || (data == nullptr)) return false;
+            if ((sizeBytes == 0) || (sizeBytes > m_Size)) return false;
+
+#if !defined(_MSC_VER)
+            (void)sizeBytes;
+            (void)finalState;
+            return false;
+#else
+            // ---- staging resource (upload heap, persistently mapped) ----------
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            uploadHeap.CreationNodeMask = 1;
+            uploadHeap.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC stagingDesc{};
+            stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            stagingDesc.Width = sizeBytes;
+            stagingDesc.Height = 1;
+            stagingDesc.DepthOrArraySize = 1;
+            stagingDesc.MipLevels = 1;
+            stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
+            stagingDesc.SampleDesc.Count = 1;
+            stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            ID3D12Resource* staging = nullptr;
+            if (FAILED(device->CreateCommittedResource(&uploadHeap,
+                                                       D3D12_HEAP_FLAG_NONE,
+                                                       &stagingDesc,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                       nullptr,
+                                                       IID_PPV_ARGS(&staging))))
+            {
+                return false;
+            }
+
+            void* mapped = nullptr;
+            const D3D12_RANGE readRange{ 0, 0 };     // CPU never reads this buffer
+            if (FAILED(staging->Map(0, &readRange, &mapped)) || (mapped == nullptr))
+            {
+                SafeRelease(reinterpret_cast<IUnknown*&>(staging));
+                return false;
+            }
+            std::memcpy(mapped, data, static_cast<usize>(sizeBytes));
+            staging->Unmap(0, nullptr);
+
+            // ---- one-shot command list ---------------------------------------
+            bool ok = false;
+            ID3D12CommandAllocator* allocator = nullptr;
+            ID3D12GraphicsCommandList* list = nullptr;
+            ID3D12Fence* fence = nullptr;
+            HANDLE event = nullptr;
+
+            do
+            {
+                if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) break;
+                if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)))) break;
+
+                list->CopyBufferRegion(m_Resource, 0, staging, 0, sizeBytes);
+
+                // Leave the buffer in a state the draw path can read directly; the
+                // resource was created in COPY_DEST for exactly this transition.
+                if ((finalState != D3D12_RESOURCE_STATE_COPY_DEST) &&
+                    (finalState != D3D12_RESOURCE_STATE_COMMON))
+                {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    barrier.Transition.pResource = m_Resource;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    barrier.Transition.StateAfter = finalState;
+                    list->ResourceBarrier(1, &barrier);
+                }
+
+                if (FAILED(list->Close())) break;
+
+                ID3D12CommandList* lists[] = { list };
+                queue->ExecuteCommandLists(1, lists);
+
+                if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) break;
+                event = CreateEventExW(nullptr, nullptr, 0, SYNCHRONIZE);
+                if (event == nullptr) break;
+
+                constexpr u64 kSignalValue = 1;
+                if (FAILED(queue->Signal(fence, kSignalValue))) break;
+                if (fence->GetCompletedValue() < kSignalValue)
+                {
+                    if (FAILED(fence->SetEventOnCompletion(kSignalValue, event))) break;
+                    (void)WaitForSingleObject(event, INFINITE);
+                }
+                ok = true;
+            }
+            while (false);
+
+            if (event != nullptr) (void)CloseHandle(event);
+            SafeRelease(reinterpret_cast<IUnknown*&>(fence));
+            SafeRelease(reinterpret_cast<IUnknown*&>(list));
+            SafeRelease(reinterpret_cast<IUnknown*&>(allocator));
+            SafeRelease(reinterpret_cast<IUnknown*&>(staging));
+
+            return ok;
+#endif
+        }
+    }
+}

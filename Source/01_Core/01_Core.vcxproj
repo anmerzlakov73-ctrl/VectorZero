@@ -139,6 +139,7 @@
     <ClInclude Include="Math\Vector.h" />
     <ClInclude Include="Math\Simd.h" />
     <ClInclude Include="Math\WorldPos.h" />
+    <ClInclude Include="Math\Matrix.h" />
     <ClCompile Include="Math\Math.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -160,6 +161,10 @@
     </ClCompile>
     <ClInclude Include="Platform\Window.h" />
     <ClCompile Include="Platform\Window.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="Platform\Input.h" />
+    <ClCompile Include="Platform\Input.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
   </ItemGroup>

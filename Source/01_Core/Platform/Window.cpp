@@ -1,4 +1,5 @@
 #include "01_Core/Platform/Window.h"
+#include "01_Core/Platform/Input.h"
 
 #if defined(_MSC_VER)
 // The only translation unit in 01_Core that is allowed to see <Windows.h>;
@@ -145,6 +146,19 @@ namespace VZ
 
     bool Window::HandleMessage(void* nativeHandle, u32 message, u64 wParam, i64 lParam, i64& result) noexcept
     {
+        // Input sees the message first: WM_INPUT and the mouse buttons are not
+        // interesting to the window, but the window's own handling (Escape ->
+        // close) must still run afterwards.
+        if (m_Input != nullptr)
+        {
+            i64 inputResult = 0;
+            if (m_Input->HandleMessage(nativeHandle, message, wParam, lParam, inputResult))
+            {
+                result = inputResult;
+                return true;
+            }
+        }
+
         switch (message)
         {
         case WM_NCCREATE:

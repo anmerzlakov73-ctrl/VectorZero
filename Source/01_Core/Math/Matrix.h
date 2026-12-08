@@ -1,0 +1,190 @@
+#pragma once
+
+#include "01_Core/Math/Math.h"
+#include "01_Core/Math/Vector.h"
+
+//
+// Matrix.h - 4x4 matrix used by the renderer and the camera.
+//
+// Layout: row-major storage, column vectors, i.e. a point is transformed as
+// v' = M * v and element (row, column) lives at m[row * 4 + column]. The
+// translation therefore sits in the last *column*: m[3], m[7], m[11] - not in
+// m[12..14], which would be the row-vector convention. This matches HLSL's
+// mul(matrix, vector), which is how the shaders consume the matrices.
+//
+// Handedness: left-handed, z grows *into* the screen, clip depth maps to
+// [0, 1] - the Direct3D convention. The matching HLSL declarations must be
+// marked `row_major`, so the engine can upload this array byte-for-byte.
+//
+// Everything here is header-only and noexcept; the trigonometric builders are
+// `inline` (not constexpr) because std::sin/std::cos only became constexpr in
+// C++26.
+//
+
+namespace VZ
+{
+    struct alignas(16) Mat4
+    {
+        f32 m[16] = {};
+
+        // ---- Element access ---------------------------------------------------
+        constexpr f32  At(u32 row, u32 column) const noexcept { return m[row * 4u + column]; }
+        constexpr f32& At(u32 row, u32 column) noexcept { return m[row * 4u + column]; }
+
+        // ---- Common transforms ------------------------------------------------
+        static constexpr Mat4 Identity() noexcept
+        {
+            Mat4 r;
+            r.m[0] = 1.0f;
+            r.m[5] = 1.0f;
+            r.m[10] = 1.0f;
+            r.m[15] = 1.0f;
+            return r;
+        }
+
+        static constexpr Mat4 Zero() noexcept { return Mat4{}; }
+
+        static constexpr Mat4 Translation(f32 x, f32 y, f32 z) noexcept
+        {
+            Mat4 r = Identity();
+            r.m[3] = x;
+            r.m[7] = y;
+            r.m[11] = z;
+            return r;
+        }
+
+        static constexpr Mat4 Translation(const Vec3& t) noexcept { return Translation(t.x, t.y, t.z); }
+
+        static constexpr Mat4 Scale(f32 uniform) noexcept { return Scale(uniform, uniform, uniform); }
+
+        static constexpr Mat4 Scale(f32 x, f32 y, f32 z) noexcept
+        {
+            Mat4 r;
+            r.m[0] = x;
+            r.m[5] = y;
+            r.m[10] = z;
+            r.m[15] = 1.0f;
+            return r;
+        }
+
+        // Left-handed rotations: a positive angle turns the axis that follows it
+        // cyclically (X -> Y -> Z -> X), so RotationX sends +Y to +Z, RotationY
+        // sends +Z to +X and RotationZ sends +X to +Y. This is the same
+        // convention as DirectXMath's XMMatrixRotation*, expressed for column
+        // vectors.
+        static inline Mat4 RotationX(f32 radians) noexcept
+        {
+            const f32 s = static_cast<f32>(std::sin(radians));
+            const f32 c = static_cast<f32>(std::cos(radians));
+            Mat4 r = Identity();
+            r.m[5] = c;
+            r.m[6] = -s;
+            r.m[9] = s;
+            r.m[10] = c;
+            return r;
+        }
+
+        static inline Mat4 RotationY(f32 radians) noexcept
+        {
+            const f32 s = static_cast<f32>(std::sin(radians));
+            const f32 c = static_cast<f32>(std::cos(radians));
+            Mat4 r = Identity();
+            r.m[0] = c;
+            r.m[2] = s;
+            r.m[8] = -s;
+            r.m[10] = c;
+            return r;
+        }
+
+        static inline Mat4 RotationZ(f32 radians) noexcept
+        {
+            const f32 s = static_cast<f32>(std::sin(radians));
+            const f32 c = static_cast<f32>(std::cos(radians));
+            Mat4 r = Identity();
+            r.m[0] = c;
+            r.m[1] = -s;
+            r.m[4] = s;
+            r.m[5] = c;
+            return r;
+        }
+
+        // ---- Projection / view ------------------------------------------------
+
+        // Left-handed perspective projection, vertical field of view in radians,
+        // depth mapped to [0, farZ]. Aspect = width / height.
+        static inline Mat4 PerspectiveFovLH(f32 fovYRadians, f32 aspect, f32 nearZ, f32 farZ) noexcept
+        {
+            const f32 yScale = 1.0f / static_cast<f32>(std::tan(fovYRadians * 0.5f));
+            const f32 xScale = yScale / aspect;
+
+            // Column-vector layout: row 2 produces clip z, row 3 produces w (= the
+            // view-space depth), so the result is (z * f/(f-n) - nf/(f-n), z) and
+            // the perspective divide maps near -> 0 and far -> 1.
+            const f32 depthScale = farZ / (farZ - nearZ);
+            const f32 depthBias = -(nearZ * farZ) / (farZ - nearZ);
+
+            Mat4 r;
+            r.m[0] = xScale;
+            r.m[5] = yScale;
+            r.m[10] = depthScale;
+            r.m[11] = depthBias;
+            r.m[14] = 1.0f;
+            r.m[15] = 0.0f;
+            return r;
+        }
+
+        // Left-handed look-at view matrix for a camera at `eye` facing `target`.
+        static inline Mat4 LookAtLH(const Vec3& eye, const Vec3& target, const Vec3& up) noexcept
+        {
+            const Vec3 zAxis = (target - eye).Normalized();          // forward
+            const Vec3 xAxis = up.Cross(zAxis).Normalized();         // right
+            const Vec3 yAxis = zAxis.Cross(xAxis);                   // true up
+
+            // Row r holds the r-th basis axis; column 3 holds the translation
+            // that moves the eye to the origin.
+            Mat4 r;
+            r.m[0] = xAxis.x;  r.m[1] = yAxis.x;  r.m[2]  = zAxis.x;  r.m[3]  = -xAxis.Dot(eye);
+            r.m[4] = xAxis.y;  r.m[5] = yAxis.y;  r.m[6]  = zAxis.y;  r.m[7]  = -yAxis.Dot(eye);
+            r.m[8] = xAxis.z;  r.m[9] = yAxis.z;  r.m[10] = zAxis.z;  r.m[11] = -zAxis.Dot(eye);
+            r.m[15] = 1.0f;
+            return r;
+        }
+
+        // ---- Arithmetic -------------------------------------------------------
+        Mat4 operator*(const Mat4& rhs) const noexcept
+        {
+            Mat4 r;
+            for (u32 row = 0; row < 4u; ++row)
+            {
+                for (u32 column = 0; column < 4u; ++column)
+                {
+                    f32 sum = 0.0f;
+                    for (u32 k = 0; k < 4u; ++k)
+                        sum += m[row * 4u + k] * rhs.m[k * 4u + column];
+                    r.m[row * 4u + column] = sum;
+                }
+            }
+            return r;
+        }
+
+        // Applies the matrix to a point (w = 1) and drops w *without* the
+        // perspective divide. Valid for affine matrices (translation, rotation,
+        // scale, view); for a projection use the clip-space variant below.
+        Vec3 TransformPoint(const Vec3& p) const noexcept
+        {
+            return Vec3(
+                m[0] * p.x + m[1] * p.y + m[2]  * p.z + m[3],
+                m[4] * p.x + m[5] * p.y + m[6]  * p.z + m[7],
+                m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
+        }
+
+        // Full homogeneous transform: writes clip x/y/z/w for the point (p, 1).
+        void TransformClip(const Vec3& p, f32 outXyzw[4]) const noexcept
+        {
+            outXyzw[0] = m[0] * p.x + m[1] * p.y + m[2]  * p.z + m[3];
+            outXyzw[1] = m[4] * p.x + m[5] * p.y + m[6]  * p.z + m[7];
+            outXyzw[2] = m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11];
+            outXyzw[3] = m[12] * p.x + m[13] * p.y + m[14] * p.z + m[15];
+        }
+    };
+}

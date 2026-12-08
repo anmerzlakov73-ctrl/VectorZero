@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <d3d12.h>
 
 //
 // RhiSwapChain.h - flip-model swap chain, render targets and frame pacing.
@@ -12,7 +13,8 @@
 //     DXGI_SWAP_EFFECT_FLIP_DISCARD and DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
 //     (only when DXGI reports tearing support);
 //   * one RTV descriptor per back buffer in a non-shader-visible
-//     ID3D12DescriptorHeap;
+//     ID3D12DescriptorHeap, plus a D32_FLOAT depth buffer (with its own DSV heap)
+//     sized to the client area;
 //   * per-frame command allocators + command lists, and an ID3D12Fence paired
 //     with a CreateEventEx event for GPU/CPU synchronisation.
 //
@@ -69,9 +71,22 @@ namespace VZ
             bool Initialize(RhiDevice& device, void* windowHandle, u32 width, u32 height) noexcept;
             void Shutdown() noexcept;
 
-            // Records a clear of the current back buffer (with the required
-            // PRESENT -> RENDER_TARGET -> PRESENT barriers), executes it and
-            // presents. Waits only for the back buffer being reused.
+            // Splits a frame in two halves so the renderer can record arbitrary
+            // work in the middle.
+            //
+            // BeginFrame(): waits only for the back buffer being reused, resets
+            // that frame's allocator/list, transitions PRESENT -> RENDER_TARGET,
+            // binds RTV + DSV with a full-area viewport/scissor and clears both.
+            // Returns nullptr when no frame can be started (already recording,
+            // or the swap chain is invalid).
+            ID3D12GraphicsCommandList* BeginFrame(const f32 clearColor[4]) noexcept;
+
+            // Closes the list opened by BeginFrame(), restores the PRESENT
+            // barrier, executes, presents and signals the frame fence.
+            bool EndFrame() noexcept;
+
+            // BeginFrame() + EndFrame(): clear-only frame, kept for the smoke
+            // test path.
             bool ClearAndPresent(const f32 clearColor[4]) noexcept;
 
             // Flushes the queue and waits until the GPU is idle.
@@ -85,11 +100,23 @@ namespace VZ
 
             IDXGISwapChain4* SwapChain() const noexcept { return m_SwapChain; }
             ID3D12DescriptorHeap* RtvHeap() const noexcept { return m_RtvHeap; }
+            ID3D12Resource* DepthBuffer() const noexcept { return m_DepthBuffer; }
+            DXGI_FORMAT RenderTargetFormat() const noexcept { return DXGI_FORMAT_R8G8B8A8_UNORM; }
+            DXGI_FORMAT DepthStencilFormat() const noexcept { return DXGI_FORMAT_D32_FLOAT; }
+            bool IsRecordingFrame() const noexcept { return m_FrameRecording; }
+
+            // Fence bookkeeping exposed for the upload ring: the value the last
+            // EndFrame() signalled, and what the GPU has already completed.
+            u64 LastSignalledFenceValue() const noexcept;
+            u64 CompletedFenceValue() const noexcept;
 
         private:
             // Blocks until the GPU finished the frame that used back buffer
             // `frameIndex` (no-op when that buffer has no work pending).
             void WaitForFrame(u32 frameIndex) noexcept;
+
+            // Depth buffer + DSV heap for the current client area.
+            bool CreateDepthBuffer(ID3D12Device* device, u32 width, u32 height) noexcept;
 
             // All COM objects below are owned by this class (released in
             // Shutdown()); the device and queue are borrowed from RhiDevice.
@@ -102,6 +129,12 @@ namespace VZ
             ID3D12GraphicsCommandList* m_CommandLists[kBufferCount] = {};
             ID3D12Fence*            m_Fence = nullptr;
             void*                   m_FenceEvent = nullptr;      // HANDLE
+
+            // Depth target, kept in DEPTH_WRITE for the swap chain's lifetime so
+            // no per-frame barrier is needed for it.
+            ID3D12Resource*         m_DepthBuffer = nullptr;
+            ID3D12DescriptorHeap*   m_DsvHeap = nullptr;
+            bool                    m_FrameRecording = false;
 
             u64 m_FenceValues[kBufferCount] = {};   // last signaled value per back buffer
             u64 m_NextFenceValue = 1;

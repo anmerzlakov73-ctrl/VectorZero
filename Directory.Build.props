@@ -27,6 +27,11 @@
 			     намеренно - предупреждение здесь шумит, а не сигнализирует о баге. -->
 			<DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
 
+			<!-- Дополнительные флаги cl из командной строки (CI передаёт /WX).
+			     Метаданные CL-таска нельзя задать глобальным свойством MSBuild,
+			     поэтому прокидываем их через AdditionalOptions. -->
+			<AdditionalOptions>$(VZ_ExtraCompilerOptions) %(AdditionalOptions)</AdditionalOptions>
+
 			<!-- Единый корень инклудов -->
 			<AdditionalIncludeDirectories>$(SolutionDir)Source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 
