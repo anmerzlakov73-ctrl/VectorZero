@@ -338,7 +338,14 @@ namespace VZ
         }
         std::memcpy(constants.Cpu, &matrices, sizeof(FrameMatrices));
 
-        m_Bindless.Bind(commandList);           // makes the heap current
+        m_Bindless.Bind(commandList);           // SetDescriptorHeaps: makes the heap current
+
+        // Order matters: every root argument belongs to the root signature that is
+        // current when it is set. Binding the table before SetGraphicsRootSignature
+        // leaves parameter 2 undefined for the signature that is actually drawn
+        // with - the GPU then reads an unset table and the process dies in Present.
+        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
+        commandList->SetPipelineState(m_PipelineState.Get());
 
         // Direct heap indexing reads the heap implicitly; the descriptor-table
         // variant needs the table bound explicitly, and it spans the whole heap so
@@ -348,8 +355,7 @@ namespace VZ
             commandList->SetGraphicsRootDescriptorTable(kDescriptorTableRootParameter,
                                                         m_Bindless.TableStart());
         }
-        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
-        commandList->SetPipelineState(m_PipelineState.Get());
+
         commandList->SetGraphicsRootConstantBufferView(1, constants.Gpu);
 
         DrawConstants draw{};
