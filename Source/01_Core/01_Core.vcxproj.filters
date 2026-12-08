@@ -19,6 +19,15 @@
     <Filter Include="Threading">
       <UniqueIdentifier>{F1A2B3C4-5D6E-4f70-8A81-9B0C1D2E3F40}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Memory">
+      <UniqueIdentifier>{A7C4E2F1-9B3D-4e58-8C61-5D2E7F809A1B}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Containers">
+      <UniqueIdentifier>{B8D5F302-AC4E-4f69-9D72-6E3F8A91BC2C}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Telemetry">
+      <UniqueIdentifier>{C9E60314-BD5F-4a7b-AE83-7F409B02CD3D}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Math\Math.h">
@@ -50,6 +59,21 @@
     </ClInclude>
     <ClCompile Include="Threading\JobSystem.cpp">
       <Filter>Threading</Filter>
+    </ClCompile>
+    <ClInclude Include="Memory\ArenaAllocator.h">
+      <Filter>Memory</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers\HandleArray.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Containers\FlatHashMap.h">
+      <Filter>Containers</Filter>
+    </ClInclude>
+    <ClInclude Include="Telemetry\Timer.h">
+      <Filter>Telemetry</Filter>
+    </ClInclude>
+    <ClCompile Include="Telemetry\Timer.cpp">
+      <Filter>Telemetry</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

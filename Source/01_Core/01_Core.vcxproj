@@ -151,6 +151,13 @@
     <ClCompile Include="Threading\JobSystem.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClInclude Include="Memory\ArenaAllocator.h" />
+    <ClInclude Include="Containers\HandleArray.h" />
+    <ClInclude Include="Containers\FlatHashMap.h" />
+    <ClInclude Include="Telemetry\Timer.h" />
+    <ClCompile Include="Telemetry\Timer.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
