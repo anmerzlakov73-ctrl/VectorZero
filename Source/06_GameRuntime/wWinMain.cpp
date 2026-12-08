@@ -747,9 +747,11 @@ int WINAPI wWinMain(
             AppendText(line, 224, length, L" ms | ");
             AppendUnsigned(line, 224, length, world->Count());
             AppendText(line, 224, length, L" entities | ");
-            AppendUnsigned(line, 224, length, streamer->ChunksLoaded());
+            // u64 counters: narrowed on purpose for the log line, and 4 billion chunk
+            // transitions is ~40 years of flying at 900 m/s.
+            AppendUnsigned(line, 224, length, static_cast<VZ::u32>(streamer->ChunksLoaded()));
             AppendText(line, 224, length, L" loaded / ");
-            AppendUnsigned(line, 224, length, streamer->ChunksUnloaded());
+            AppendUnsigned(line, 224, length, static_cast<VZ::u32>(streamer->ChunksUnloaded()));
             AppendText(line, 224, length, L" unloaded");
             VZ::StartupTrace::Write(line);
             VZ::StartupTrace::Write(L"\n");
