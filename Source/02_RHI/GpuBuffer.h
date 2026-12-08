@@ -98,6 +98,7 @@ namespace VZ
             u64 Size() const noexcept { return m_Size; }
 
         private:
+            D3D12_RESOURCE_STATES m_InitialState = D3D12_RESOURCE_STATE_COMMON;
             UploadStep m_LastUploadStep = UploadStep::None;
             long       m_LastUploadResult = 0;
 

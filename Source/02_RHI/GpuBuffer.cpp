@@ -82,6 +82,7 @@ namespace VZ
 
             if (debugName != nullptr) (void)m_Resource->SetName(debugName);
 
+            m_InitialState = initialState;
             m_GpuAddress = m_Resource->GetGPUVirtualAddress();
             m_Size = sizeBytes;
             return true;
@@ -175,17 +176,22 @@ namespace VZ
 
                 list->CopyBufferRegion(m_Resource, 0, staging, 0, sizeBytes);
 
-                // Leave the buffer in a state the draw path can read directly; the
-                // resource was created in COPY_DEST for exactly this transition.
-                if ((finalState != D3D12_RESOURCE_STATE_COPY_DEST) &&
-                    (finalState != D3D12_RESOURCE_STATE_COMMON))
+                // Leave the buffer in a state the draw path can read directly. Note
+                // that a buffer is created in COMMON no matter what initial state was
+                // requested (D3D12 says so itself: "Ignoring InitialState
+                // D3D12_RESOURCE_STATE_COPY_DEST. Buffers are effectively created in
+                // state COMMON"), so the barrier has to start from COMMON.
+                const D3D12_RESOURCE_STATES stateBefore =
+                    (m_InitialState == D3D12_RESOURCE_STATE_COPY_DEST) ? D3D12_RESOURCE_STATE_COMMON
+                                                                       : m_InitialState;
+                if (stateBefore != finalState)
                 {
                     D3D12_RESOURCE_BARRIER barrier{};
                     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                     barrier.Transition.pResource = m_Resource;
                     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    barrier.Transition.StateBefore = stateBefore;
                     barrier.Transition.StateAfter = finalState;
                     list->ResourceBarrier(1, &barrier);
                 }
@@ -203,7 +209,10 @@ namespace VZ
                 if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
 
                 m_LastUploadStep = UploadStep::Event;
-                event = CreateEventExW(nullptr, nullptr, 0, SYNCHRONIZE);
+                // EVENT_MODIFY_STATE is mandatory: SetEventOnCompletion() has to be
+                // able to signal the handle and fails with E_ACCESSDENIED when the
+                // event was opened for SYNCHRONIZE only.
+                event = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
                 m_LastUploadResult = (event != nullptr) ? 0 : -1;
                 if (event == nullptr) break;
 

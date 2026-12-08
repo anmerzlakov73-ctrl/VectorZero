@@ -179,7 +179,9 @@ namespace VZ
         // ---- cube vertices: default heap, filled once -------------------------
         m_LastStage = InitStage::VertexBuffer;
         VZ::StartupTrace::Write(L"  stage 55: cube vertex buffer\n");
-        if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Cube Vertices"))
+        // COMMON, not COPY_DEST: a buffer is created in COMMON regardless, and
+        // UploadSync() transitions it to a shader-read state once the copy lands.
+        if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COMMON, L"VectorZero Cube Vertices"))
         {
             return false;
         }
