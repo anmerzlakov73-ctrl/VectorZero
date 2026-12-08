@@ -692,13 +692,18 @@ int WINAPI wWinMain(
     // The camera's starting point is also the world's starting point, so the first
     // streamed square is the one the first frame draws.
     //
-    // 45 m above a 10 km field: high enough to read the settlements, low enough that
-    // the towers still have height. 60 m/s is a comfortable walk; Shift multiplies it
-    // by 15, which is 900 m/s - fast enough to cross a chunk every 0.28 s, i.e. fast
-    // enough to see streaming work instead of reading about it.
+    // 110 m above a 10 km field: above every wall in it (they top out around 90 m
+    // including the terrain under them), so the first frame is a landscape of walls
+    // and settlements instead of the inside of one 60 m slab. The pitch looks down
+    // over the wall rows - which is also the angle at which they hide what stands
+    // behind them, i.e. the angle the Hi-Z test is measured at.
+    //
+    // 60 m/s is a comfortable walk; Shift multiplies it by 15, which is 900 m/s -
+    // fast enough to cross a chunk every 0.28 s, i.e. fast enough to see streaming
+    // work instead of reading about it.
     VZ::RenderCameraDesc cameraDesc;
-    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 45.0, -900.0);
-    cameraDesc.Pitch = -0.12f;                  // angled slightly down at the field
+    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 110.0, -900.0);
+    cameraDesc.Pitch = -0.35f;                  // looking down over the wall rows
     cameraDesc.MoveSpeed = 60.0f;               // metres per second
     cameraDesc.FastMultiplier = 15.0f;          // Shift: 900 m/s, a chunk every 0.28 s
     cameraDesc.FarZ = 12000.0f;

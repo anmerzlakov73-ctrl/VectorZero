@@ -207,9 +207,14 @@ namespace VZ
             {
                 // Wall segment: a slab wide enough that a row of them closes a chunk
                 // edge. Occlusion culling needs something to hide behind, and a
-                // scattered field of 10 m buildings never hides anything at 45 m of
-                // altitude; these do, and the settlements behind them are what the
-                // phase-1/phase-2 split is measured on.
+                // scattered field of 10 m buildings never hides anything from a
+                // camera above them; these do, and the settlements behind them are
+                // what the phase-1/phase-2 split is measured on.
+                //
+                // 44-64 m tall keeps the wall *below* the demo camera (110 m): a
+                // camera that flies inside a slab sees one flat face and the frame
+                // stops being a landscape - which is exactly what the smoke image
+                // check reported before the height was capped.
                 //
                 // Eight slots per row with a 48-80 m half-extent overlap, so the row
                 // reads as a wall and not as a row of separate blocks. Both the slot
@@ -222,7 +227,7 @@ namespace VZ
 
                 x = originX + ((static_cast<f64>(wallSlot) + 0.5) * step);
                 z = originZ + (kChunkSizeMeters * ((wallRow == 0u) ? 0.35 : 0.65));
-                scale = 24.0f + static_cast<f32>(Unit(h2) * 12.0);          // 48-72 m wide
+                scale = 22.0f + static_cast<f32>(Unit(h2) * 10.0);          // 44-64 m wide
                 color = kColorWall;
             }
             else if (roll < 10u)
