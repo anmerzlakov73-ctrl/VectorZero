@@ -72,6 +72,19 @@ namespace VZ
             // or the heap is full.
             u32 CreateRawBufferSrv(const GpuBuffer& buffer) noexcept;
 
+            // Raw SRV over a *range* of a resource: what a per-frame ring
+            // allocation needs, since the data the shader must read lives at an
+            // offset inside one big upload buffer. `byteOffset` must be a multiple
+            // of 4 (the view is expressed in DWORDs, because a buffer SRV cannot
+            // start part way into an element).
+            u32 CreateRawBufferSrv(ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
+
+            // Re-points an existing slot at a new range: one descriptor write, no
+            // allocation, no heap walk. This is how the object array is rebound
+            // every frame; it costs a couple of nanoseconds and keeps the slot
+            // number the shaders already have.
+            void UpdateRawBufferSrv(u32 slot, ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
+
             // Frees a slot. Safe to call with kInvalidSlot (no-op).
             void Release(u32 slot) noexcept;
 
@@ -91,6 +104,8 @@ namespace VZ
             static constexpr u32 kWordCount = kMaxCapacity / 64u;
 
             u32 FindFreeSlot() const noexcept;
+
+            void WriteRawSrv(u32 slot, ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
             D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(u32 slot) const noexcept;
             D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(u32 slot) const noexcept;
 

@@ -1,42 +1,19 @@
 #pragma once
 
-#include "01_Core/Math/Matrix.h"
-#include "02_RHI/BindlessHeap.h"
-#include "02_RHI/GpuBuffer.h"
 #include "02_RHI/PipelineState.h"
-#include "02_RHI/RootSignature.h"
-#include "02_RHI/UploadRingBuffer.h"
+#include "03_Renderer/RenderCamera.h"
+#include "03_Renderer/SceneRenderer.h"
 
 //
-// DemoRenderer.h - the first 3D object: a spinning, flat-shaded cube drawn
-// through a fully bindless, vertex-pulling pipeline.
+// DemoRenderer.h - the runtime's view of a frame.
 //
-// What the frame looks like from the RHI's point of view:
+// 03_Renderer owns everything GPU-driven (culling, the indirect draw, the scene).
+// This class owns what belongs to a *window*: the swap chain frame, the image
+// self-check that proves the frame actually drew something, and the diagnostics
+// the launcher turns into exit codes.
 //
-//   1. UploadRingBuffer::BeginFrame() recycles the segment the GPU finished with;
-//   2. the two matrices are copied into a fresh ring allocation, whose GPU virtual
-//      address becomes the b1 root CBV - the GPU reads them while executing, which
-//      is exactly why they cannot simply live on the CPU stack;
-//   3. the bindless heap is bound and the vertex buffer is addressed by slot -
-//      either through ResourceDescriptorHeap[] (direct heap indexing, SM 6.6) or
-//      through an unbounded SRV descriptor table (every D3D12 part, tier 2+);
-//   4. DrawInstanced(36, 1, 0, 0): no input layout, no vertex buffer, no index
-//      buffer - the vertex shader pulls everything from SV_VertexID.
-//
-// The cube's 36 vertices live in a default-heap GpuBuffer filled once at
-// initialization through GpuBuffer::UploadSync(); the bindless slot that points
-// at it is handed to the shader as a 32-bit root constant.
-//
-// Bindless has two implementations and the renderer picks one at runtime:
-//
-//   * DirectHeapIndexing - preferred, needs SM 6.6 + resource binding tier 3;
-//   * DescriptorTable    - the portable fallback, needs only tier 2.
-//
-// The preferred path is *attempted*, not assumed: if the root signature or the
-// pipeline state is rejected (an older d3d12.dll refuses the heap-indexing root
-// signature flags, for instance), the renderer logs the validator's message and
-// rebuilds on the fallback. This is what makes the demo run on "any" DX12 GPU
-// instead of on the machines it happened to be written on.
+// The split keeps the renderer testable without a window and keeps the window
+// code free of pipeline state.
 //
 
 namespace VZ
@@ -64,59 +41,9 @@ namespace VZ
     class DemoRenderer
     {
     public:
-        // Which initialization step failed. Reported by the caller as exit code
-        // 50 + stage, so a headless run pinpoints the offending DX12 call without
-        // needing a debugger or a log.
-        enum class InitStage : u32
-        {
-            Shaders = 0,        // embedded DXIL missing (dxc build step skipped?)
-            BindlessHeap,       // descriptor heap creation
-            RootSignature,      // D3D12SerializeRootSignature / CreateRootSignature
-            PipelineState,      // CreateGraphicsPipelineState (e.g. unsupported SM 6.6)
-            UploadRing,         // upload-heap ring
-            VertexBuffer,       // committed vertex resource
-            VertexUpload,       // staged copy of the cube
-            Descriptor,         // bindless SRV slot for the vertex buffer
-            Count
-        };
-
-        // First exit code the caller uses for a pipeline failure.
-        static constexpr u32 kInitFailureExitCode = 50;
-
-        // b0 holds exactly these four DWORDs (see DrawConstants in Cube.hlsl).
-        static constexpr u32 kRootConstantCount = 4;
-
-        // Root parameter index of the unbounded SRV table (descriptor-table mode):
-        // [0] = b0 constants, [1] = b1 CBV, [2] = the table.
-        static constexpr u32 kDescriptorTableRootParameter = 2;
-
-        // Vertex layout of the pulled data: position (3 floats) + colour (3 floats).
-        static constexpr u32 kVertexStride = 24;
-        static constexpr u32 kVertexCount = 36;         // 6 faces * 2 triangles * 3
-        static constexpr u32 kVertexBufferSize = kVertexCount * kVertexStride;
-
-        // One vertex as the GPU sees it; the layout is mirrored by Cube.hlsl.
-        struct Vertex
-        {
-            f32 Position[3];
-            f32 Color[3];
-        };
-
-        // b1 payload: written into the upload ring every frame.
-        struct FrameMatrices
-        {
-            f32 ViewProjection[16];
-            f32 World[16];
-        };
-
-        // b0 payload: tiny per-draw scalars, copied at record time.
-        struct DrawConstants
-        {
-            u32 VertexHeapSlot = Rhi::BindlessHeap::kInvalidSlot;
-            u32 VertexStride = kVertexStride;
-            u32 VertexCount = kVertexCount;
-            u32 Padding = 0;
-        };
+        // Pipeline failures use 50 + the SceneRenderer stage (50 shaders, 51 heap,
+        // 52 root signature, 53 PSO, ... see SceneRenderer::InitStage).
+        static constexpr u32 kInitFailureExitCode = SceneRenderer::kInitFailureExitCode;
 
         DemoRenderer() noexcept = default;
         ~DemoRenderer() noexcept { Shutdown(); }
@@ -125,77 +52,62 @@ namespace VZ
         DemoRenderer& operator=(const DemoRenderer&) = delete;
 
         // Both objects are borrowed and must outlive the renderer.
-        // `forceDescriptorTable` skips the direct-heap path, which is how the
-        // fallback is exercised on hardware that supports both.
         bool Initialize(Rhi::RhiDevice& device,
                         Rhi::RhiSwapChain& swapChain,
                         bool forceDescriptorTable = false) noexcept;
         void Shutdown() noexcept;
 
-        bool IsValid() const noexcept { return m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot; }
+        bool IsValid() const noexcept { return m_Scene.IsValid() && (m_SwapChain != nullptr); }
 
-        // Set when Initialize() returns false; Count when everything succeeded.
-        InitStage LastStage() const noexcept { return m_LastStage; }
-        u32 LastExitCode() const noexcept { return kInitFailureExitCode + static_cast<u32>(m_LastStage); }
+        // 50 + stage on a pipeline failure, so a headless run pinpoints the call.
+        u32 LastExitCode() const noexcept
+        {
+            return m_InitFailed ? m_Scene.LastExitCode() : 45u;
+        }
 
-        // Clears the back buffer, draws the cube and presents.
+        // Clears the back buffer, records the GPU-driven frame and presents.
         //
         // `captureImage` additionally copies the finished back buffer into a
         // readback buffer, so the caller can verify after the frame that the draw
-        // actually put pixels on screen (see ImagePixelCount()). That is the only
-        // way to tell a correct winding from one the rasterizer culled away: a
-        // compile-time normal check proves the geometry, not the rasterizer's
-        // interpretation of it.
-        bool RenderFrame(const f32 clearColor[4],
-                         const FrameMatrices& matrices,
-                         bool captureImage = false) noexcept;
+        // put pixels on screen. A compile-time winding check proves the geometry;
+        // only this proves what the rasterizer did with it.
+        bool RenderFrame(const RenderCamera& camera, const f32 clearColor[4], bool captureImage = false) noexcept;
 
-        // Results of the last captured frame. `pixels` is the back buffer size,
-        // `nonClear` the number of pixels that differ from the clear colour.
+        // ---- image self-check results (last captured frame) -------------------
         bool ImageCaptured() const noexcept { return m_ImageCaptured; }
         u32  CapturedPixelCount() const noexcept { return m_CapturedPixels; }
         u32  NonClearPixelCount() const noexcept { return m_NonClearPixels; }
         const char* ImageCheckFailure() const noexcept { return m_ImageCheckFailure; }
 
-        u32 BindlessSlot() const noexcept { return m_VertexSlot; }
+        // ---- telemetry -------------------------------------------------------
+        u32 ObjectCount() const noexcept { return m_Scene.ObjectCount(); }
+        u32 IndirectDrawCount() const noexcept { return m_Scene.IndirectDrawCount(); }
+        u32 VisibleCount() const noexcept { return m_Scene.VisibleCount(); }
+        bool StatsAvailable() const noexcept { return m_Scene.StatsAvailable(); }
 
-        // Plain-ASCII explanation of the last failure - the validator's message for
-        // a refused root signature, or "EndFrame failed at Present, hr=..., device
-        // removed reason=..." for a failed frame. The caller traces it and shows it
-        // in the error dialog: "exit code 43" alone never explained anything.
-        const char* LastDiagnostic() const noexcept { return m_Diagnostic; }
+        // Asks the next frame to copy the visible count back for the title bar.
+        void RequestStats() noexcept { m_Scene.RequestStats(); }
 
-        // True when the last frame failed because the GPU was lost (TDR / driver
-        // reset), which is what GetDeviceRemovedReason answers.
+        // ---- diagnostics -----------------------------------------------------
+        const char* LastDiagnostic() const noexcept;
         bool DeviceWasRemoved() const noexcept { return m_DeviceRemoved; }
 
-        // Which bindless implementation actually came up.
-        Rhi::RootSignature::BindingMode Binding() const noexcept { return m_RootSignature.Mode(); }
-        bool UsingDescriptorTable() const noexcept
-        {
-            return m_RootSignature.Mode() == Rhi::RootSignature::BindingMode::DescriptorTable;
-        }
-        u64 UploadRingCapacity() const noexcept { return m_UploadRing.Capacity(); }
+        Rhi::RootSignature::BindingMode Binding() const noexcept { return m_Scene.Binding(); }
+        bool UsingDescriptorTable() const noexcept { return m_Scene.UsingDescriptorTable(); }
+        u64 UploadRingCapacity() const noexcept { return m_Scene.UploadRingCapacity(); }
 
     private:
-        Rhi::RhiDevice*     m_Device = nullptr;         // borrowed
-        Rhi::RhiSwapChain*  m_SwapChain = nullptr;      // borrowed
-
-        Rhi::BindlessHeap     m_Bindless;
-        Rhi::UploadRingBuffer m_UploadRing;
-        Rhi::RootSignature    m_RootSignature;
-        Rhi::PipelineState    m_PipelineState;
-        Rhi::GpuBuffer        m_CubeVertices;
-
-        u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
-        InitStage m_LastStage = InitStage::Count;
-
-        // ---- image self-check state -----------------------------------------
-        bool CaptureBackBuffer(ID3D12GraphicsCommandList* commandList,
-                               const f32 clearColor[4]) noexcept;
+        bool CaptureBackBuffer(ID3D12GraphicsCommandList* commandList, const f32 clearColor[4]) noexcept;
         bool ResolveCapture() noexcept;
         bool EnsureCaptureResources() noexcept;
 
+        Rhi::RhiDevice*    m_Device = nullptr;      // borrowed
+        Rhi::RhiSwapChain* m_SwapChain = nullptr;   // borrowed
+        SceneRenderer      m_Scene;
+
+        bool m_InitFailed = false;
+
+        // ---- image self-check state -----------------------------------------
         ID3D12Resource* m_CaptureBuffer = nullptr;      // READBACK heap
         u32             m_CapturePitch = 0;
         u32             m_CaptureWidth = 0;
@@ -211,13 +123,5 @@ namespace VZ
         static constexpr u32 kDiagnosticCapacity = 512;
         char m_Diagnostic[kDiagnosticCapacity] = {};
         bool m_DeviceRemoved = false;
-
-        // Creates the root signature and the PSO for one binding mode, using the
-        // matching shader variant. On failure `stage` says which of the two calls
-        // rejected the description.
-        bool CreatePipeline(Rhi::RhiDevice& device,
-                            Rhi::RhiSwapChain& swapChain,
-                            Rhi::RootSignature::BindingMode mode,
-                            InitStage& stage) noexcept;
     };
 }

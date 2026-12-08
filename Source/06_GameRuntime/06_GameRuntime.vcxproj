@@ -25,21 +25,24 @@
     <ProjectReference Include="..\02_RHI\02_RHI.vcxproj">
       <Project>{2a7b9c1d-4e5f-4a6b-9c8d-0e1f2a3b4c5d}</Project>
     </ProjectReference>
+    <ProjectReference Include="..\03_Renderer\03_Renderer.vcxproj">
+      <Project>{3b4c5d6e-7f80-4192-a3b4-c5d6e7f80912}</Project>
+    </ProjectReference>
+    <!-- Build-order dependency only: the Pre-Build Event below runs
+         05_AssetCooker.exe, so it has to exist before this project compiles.
+         ReferenceOutputAssembly=false keeps the console tool out of the link. -->
+    <ProjectReference Include="..\05_AssetCooker\05_AssetCooker.vcxproj">
+      <Project>{6f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="FlyCamera.h" />
     <ClInclude Include="DemoRenderer.h" />
-    <ClInclude Include="StartupTrace.h" />
     <ClCompile Include="wWinMain.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
-    <ClCompile Include="FlyCamera.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
     <ClCompile Include="DemoRenderer.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="StartupTrace.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
   </ItemGroup>
@@ -155,6 +158,25 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
+
+  <!-- Offline shader compilation.
+       Every .hlsl listed in Assets/Shaders/shaders.manifest is compiled to DXIL by
+       05_AssetCooker and written to Assets/Cooked/Shaders. The runtime only reads
+       those blobs: it links against no shader compiler and loads none at run time,
+       and a shader error fails *this* build instead of a launch on a user's machine.
+       One <Command> line on purpose: MSBuild runs the element as a single command
+       line, so a multi-line command silently loses everything after the first. -->
+  <PropertyGroup>
+    <VZ_CookerExe>$(OutDir)05_AssetCooker.exe</VZ_CookerExe>
+    <VZ_ShaderSource>$(VZ_RootDir)Assets\Shaders</VZ_ShaderSource>
+    <VZ_ShaderOutput>$(VZ_RootDir)Assets\Cooked\Shaders</VZ_ShaderOutput>
+  </PropertyGroup>
+  <Target Name="CookShaders" BeforeTargets="ClCompile"
+          Inputs="$(VZ_ShaderSource)\Mesh.hlsl;$(VZ_ShaderSource)\MeshTable.hlsl;$(VZ_ShaderSource)\Cull.hlsl;$(VZ_ShaderSource)\shaders.manifest;$(VZ_CookerExe)"
+          Outputs="$(VZ_ShaderOutput)\Mesh.vs.dxil;$(VZ_ShaderOutput)\Mesh.ps.dxil;$(VZ_ShaderOutput)\MeshTable.vs.dxil;$(VZ_ShaderOutput)\MeshTable.ps.dxil;$(VZ_ShaderOutput)\Cull.cs.dxil;$(VZ_ShaderOutput)\CullArgs.cs.dxil">
+    <Message Importance="high" Text="AssetCooker: compiling $(VZ_ShaderSource)\*.hlsl into $(VZ_ShaderOutput)" />
+    <Exec Command="&quot;$(VZ_CookerExe)&quot; &quot;$(VZ_ShaderSource)&quot; &quot;$(VZ_ShaderOutput)&quot;" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

@@ -1,0 +1,3 @@
+# Cooked shader blobs are build output: 05_AssetCooker regenerates them before every
+# runtime build (Pre-Build Event in 06_GameRuntime.vcxproj).
+*.dxil

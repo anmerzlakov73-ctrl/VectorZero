@@ -11,8 +11,8 @@
 #include "02_RHI/RhiSwapChain.h"
 
 #include "06_GameRuntime/DemoRenderer.h"
-#include "06_GameRuntime/StartupTrace.h"
-#include "06_GameRuntime/FlyCamera.h"
+#include "01_Core/Diagnostics/StartupTrace.h"
+#include "03_Renderer/RenderCamera.h"
 
 namespace
 {
@@ -134,6 +134,83 @@ namespace
         else
         {
             AppendUnsigned(buffer, capacity, length, static_cast<VZ::u32>(value));
+        }
+    }
+
+
+    // Thousands-separated integer ("10,000"), because the object count is the
+    // number the whole architecture is about and 10000 reads as a mistake.
+    void AppendGrouped(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, VZ::u32 value) noexcept
+    {
+        wchar_t digits[16] = {};
+        VZ::u32 count = 0;
+        do
+        {
+            digits[count] = static_cast<wchar_t>(L'0' + static_cast<wchar_t>(value % 10u));
+            ++count;
+            value /= 10u;
+        }
+        while ((value != 0u) && (count < 16u));
+
+        while (count > 0u)
+        {
+            --count;
+            AppendText(buffer, capacity, length, &digits[count]);
+            if ((count > 0u) && ((count % 3u) == 0u)) AppendText(buffer, capacity, length, L",");
+        }
+    }
+
+    // One decimal place without <cstdio>: "0.35".
+    void AppendFixed2(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, VZ::f32 value) noexcept
+    {
+        if (value < 0.0f) value = 0.0f;
+        if (value > 99999.0f) value = 99999.0f;
+
+        const VZ::u32 scaled = static_cast<VZ::u32>(value * 100.0f + 0.5f);
+        AppendUnsigned(buffer, capacity, length, scaled / 100u);
+        AppendText(buffer, capacity, length, L".");
+        const VZ::u32 fraction = scaled % 100u;
+        if (fraction < 10u) AppendText(buffer, capacity, length, L"0");
+        AppendUnsigned(buffer, capacity, length, fraction);
+    }
+
+    // The window title is the telemetry channel: a /SUBSYSTEM:WINDOWS process has
+    // no console, so the frame budget has to be readable in the one place a user
+    // always has - the title bar.
+    //
+    //   VectorZero | 10,000 objects | 1 indirect draw | 0.35 ms | 2857 fps | 1,204 visible
+    void BuildTelemetry(wchar_t* buffer, VZ::u32 capacity,
+                        VZ::f32 frameMilliseconds,
+                        VZ::u32 objectCount,
+                        VZ::u32 drawCount,
+                        VZ::u32 visibleCount,
+                        bool visibleKnown) noexcept
+    {
+        VZ::u32 length = 0;
+        if ((buffer == nullptr) || (capacity == 0u)) return;
+
+        buffer[0] = L'\0';
+        AppendText(buffer, capacity, length, L"VectorZero | ");
+        AppendGrouped(buffer, capacity, length, objectCount);
+        AppendText(buffer, capacity, length, L" objects | ");
+        AppendUnsigned(buffer, capacity, length, drawCount);
+        AppendText(buffer, capacity, length, (drawCount == 1u) ? L" indirect draw | " : L" indirect draws | ");
+        AppendFixed2(buffer, capacity, length, frameMilliseconds);
+        AppendText(buffer, capacity, length, L" ms");
+
+        if (frameMilliseconds > 0.0f)
+        {
+            AppendText(buffer, capacity, length, L" | ");
+            AppendUnsigned(buffer, capacity, length,
+                           static_cast<VZ::u32>((1000.0f / frameMilliseconds) + 0.5f));
+            AppendText(buffer, capacity, length, L" fps");
+        }
+
+        if (visibleKnown)
+        {
+            AppendText(buffer, capacity, length, L" | ");
+            AppendGrouped(buffer, capacity, length, visibleCount);
+            AppendText(buffer, capacity, length, L" visible");
         }
     }
 
@@ -519,13 +596,14 @@ int WINAPI wWinMain(
     // forever: the automated run presents without synchronisation.
     if (!interactive) swapChain.SetVsyncEnabled(false);
 
-    VZ::StartupTrace::Write(L"VectorZero: creating the bindless cube pipeline\n");
+    VZ::StartupTrace::Write(L"VectorZero: building the GPU-driven scene pipeline\n");
     VZ::DemoRenderer renderer;
     if (!renderer.Initialize(rhiDevice, swapChain, options.ForceDescriptorTable))
     {
         const VZ::u32 failureCode = renderer.LastExitCode();     // 50 + InitStage
-        ReportFatal(L"cube pipeline creation (50 shaders, 51 heap, 52 root sig, "
-                    L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptor)",
+        ReportFatal(L"scene pipeline creation (50 shaders, 51 heap, 52 root sig, "
+                    L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptors, "
+                    L"58 scene, 59 culling, 60 indirect arguments)",
                     static_cast<VZ::i32>(failureCode),
                     interactive,
                     renderer.LastDiagnostic());
@@ -538,37 +616,43 @@ int WINAPI wWinMain(
         return static_cast<int>(failureCode);
     }
 
-    VZ::FlyCameraDesc cameraDesc;
-    cameraDesc.Position = VZ::Vec3(0.0f, 0.9f, -4.5f);
-    cameraDesc.MoveSpeed = 4.0f;
+    // The camera holds a 64-bit world position: 20 metres above the middle of a
+    // ten-kilometre field, looking at it. Everything it draws is rebased against
+    // this point in double precision, which is why nothing jitters out here.
+    VZ::RenderCameraDesc cameraDesc;
+    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 45.0, -900.0);
+    cameraDesc.Pitch = -0.12f;                  // angled slightly down at the field
+    cameraDesc.MoveSpeed = 40.0f;               // metres per second (a 10 km world)
+    cameraDesc.FastMultiplier = 10.0f;
+    cameraDesc.FarZ = 12000.0f;
 
-    VZ::FlyCamera camera;
+    VZ::RenderCamera camera;
     camera.Initialize(cameraDesc);
 
     // ---- keyboard self-check (automation path only) --------------------------
     // Posts real WM_KEYDOWN / WM_KEYUP messages, so the whole chain is covered:
-    // window procedure -> Input -> FlyCamera. Mouse look arrives through Raw
+    // window procedure -> Input -> RenderCamera. Mouse look arrives through Raw
     // Input, which cannot be synthesised, so that half is only covered by an
     // interactive run.
     if (!interactive)
     {
         VZ::StartupTrace::Write(L"input: posting W to the window\n");
 
-        const VZ::Vec3 before = camera.Position();
+        const VZ::Vec3d before = camera.WorldPosition();
         HWND hwnd = static_cast<HWND>(window.NativeHandle());
 
         (void)PostMessageW(hwnd, WM_KEYDOWN, static_cast<WPARAM>('W'), 0);
         for (int pump = 0; pump < 4; ++pump) (void)window.PumpMessages();
 
         camera.Update(input, 1.0f / 60.0f);
-        const VZ::Vec3 after = camera.Position();
+        const VZ::Vec3d after = camera.WorldPosition();
 
         (void)PostMessageW(hwnd, WM_KEYUP, static_cast<WPARAM>('W'), 0);
         for (int pump = 0; pump < 4; ++pump) (void)window.PumpMessages();
         input.EndFrame();
 
-        const VZ::Vec3 moved = after - before;
-        if (moved.LengthSq() <= 0.0f)
+        const VZ::Vec3d moved = after - before;
+        if (((moved.x * moved.x) + (moved.y * moved.y) + (moved.z * moved.z)) <= 0.0)
         {
             VZ::StartupTrace::Write(L"input: FAILED - W did not move the camera\n");
             swapChain.WaitForGpu();
@@ -586,10 +670,19 @@ int WINAPI wWinMain(
     VZ::Timer frameTimer;
     frameTimer.Start();
 
+    // Frame-time smoothing: a raw per-frame number flickers too fast to read, and
+    // an average over the whole run hides a stall. An exponential average with a
+    // 1/16 weight is what a profiler overlay would show.
+    VZ::f32 smoothedFrameMs = 0.0f;
+    HWND telemetryWindow = static_cast<HWND>(window.NativeHandle());
+
     const f32 clearColor[4] = { 0.04f, 0.05f, 0.07f, 1.0f };   // dark blue-grey
-    f32 cubeAngle = 0.0f;
     VZ::u32 framesPresented = 0;
     bool presented = true;
+
+    // An automated run asks for the visible count once: it costs a readback and a
+    // GPU wait, which is exactly what an interactive frame must never do.
+    if (options.SmokeTest) renderer.RequestStats();
 
     VZ::StartupTrace::Write(L"VectorZero: entering the render loop\n");
 
@@ -605,32 +698,20 @@ int WINAPI wWinMain(
 
         // Clamp the delta: a debugging breakpoint or a window drag must not
         // teleport the camera across the map.
-        const f32 deltaSeconds = VZ::Math::Clamp(static_cast<f32>(frameTimer.RestartSeconds()), 0.0f, 0.1f);
+        const f32 frameSeconds = static_cast<f32>(frameTimer.RestartSeconds());
+        const f32 deltaSeconds = VZ::Math::Clamp(frameSeconds, 0.0f, 0.1f);
 
         // --- camera: WASD/QE + Raw Input mouse look ---
         camera.Update(input, deltaSeconds);
 
-        const f32 aspect = static_cast<f32>(window.ClientWidth()) / static_cast<f32>(window.ClientHeight());
-        const VZ::Mat4 viewProjection = camera.ViewProjection(aspect);
-
-        // --- spinning cube: one revolution per ~10 s ---
-        cubeAngle += deltaSeconds * 0.6f;
-        const VZ::Mat4 world = VZ::Mat4::RotationY(cubeAngle) * VZ::Mat4::RotationX(cubeAngle * 0.35f);
-
-        VZ::DemoRenderer::FrameMatrices matrices{};
-        for (VZ::u32 i = 0; i < 16u; ++i)
-        {
-            matrices.ViewProjection[i] = viewProjection.m[i];
-            matrices.World[i] = world.m[i];
-        }
-
-        // --- bindless vertex-pulling draw + present ---
+        // --- GPU-driven frame: culling dispatch + one indirect draw ---
         // The automated run captures its frame and inspects it: with back-face
-        // culling enabled, a winding mistake draws nothing at all, and "nothing at
-        // all" looks exactly like a successful launch from the outside.
+        // culling enabled a winding mistake draws nothing at all, and with GPU-side
+        // culling a plane mistake does the same - "nothing at all" looks exactly
+        // like a successful launch from the outside.
         const bool captureThisFrame = options.SmokeTest && (framesPresented == 0u);
 
-        if (!renderer.RenderFrame(clearColor, matrices, captureThisFrame))
+        if (!renderer.RenderFrame(camera, clearColor, captureThisFrame))
         {
             presented = false;
             break;
@@ -639,6 +720,22 @@ int WINAPI wWinMain(
 
         if (captureThisFrame)
         {
+            if (renderer.StatsAvailable())
+            {
+                // The GPU decided this: the CPU never read the draw count to draw.
+                wchar_t cullLine[96] = {};
+                VZ::u32 cullLength = 0;
+                AppendText(cullLine, 96, cullLength, L"cull: ");
+                AppendUnsigned(cullLine, 96, cullLength, renderer.VisibleCount());
+                AppendText(cullLine, 96, cullLength, L" of ");
+                AppendUnsigned(cullLine, 96, cullLength, renderer.ObjectCount());
+                AppendText(cullLine, 96, cullLength, L" objects visible, ");
+                AppendUnsigned(cullLine, 96, cullLength, renderer.IndirectDrawCount());
+                AppendText(cullLine, 96, cullLength, L" indirect draw");
+                VZ::StartupTrace::Write(cullLine);
+                VZ::StartupTrace::Write(L"\n");
+            }
+
             if (!renderer.ImageCaptured())
             {
                 VZ::StartupTrace::Write(L"image: the frame could not be captured for verification\n");
@@ -674,6 +771,41 @@ int WINAPI wWinMain(
                     presented = false;
                     break;
                 }
+            }
+        }
+
+        // --- telemetry: FPS, frame time and what the GPU decided to draw ------
+        // The window title is the telemetry channel of a /SUBSYSTEM:WINDOWS
+        // process: there is no console, so the frame budget has to be readable in
+        // the one place a user always has. It is updated a few times a second
+        // rather than every frame, because SetWindowTextW is a window-manager call
+        // and a title bar that changes 300 times a second is unreadable anyway.
+        {
+            // The delta the simulation just used *is* the frame time; there is no
+            // second clock and no second source of truth.
+            const VZ::f32 frameMilliseconds = frameSeconds * 1000.0f;
+            smoothedFrameMs += (frameMilliseconds - smoothedFrameMs) * (1.0f / 16.0f);
+
+            wchar_t title[192] = {};
+            const bool refreshTitle = (telemetryWindow != nullptr) && ((framesPresented % 8u) == 0u);
+            if (refreshTitle || (framesPresented == 1u))
+            {
+                BuildTelemetry(title, 192, smoothedFrameMs,
+                               renderer.ObjectCount(),
+                               renderer.IndirectDrawCount(),
+                               renderer.VisibleCount(),
+                               renderer.StatsAvailable());
+            }
+
+            if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);
+
+            // The first frame's line goes into the trace as well, so a headless run
+            // reports the same numbers the title bar does.
+            if (framesPresented == 1u)
+            {
+                VZ::StartupTrace::Write(L"telemetry: ");
+                VZ::StartupTrace::Write(title);
+                VZ::StartupTrace::Write(L"\n");
             }
         }
 

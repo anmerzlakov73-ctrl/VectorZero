@@ -146,6 +146,7 @@ namespace VZ
                 allocation.Cpu = m_Mapped + wrappedHead;
                 allocation.Gpu = m_Resource->GetGPUVirtualAddress() + wrappedHead;
                 allocation.Size = sizeBytes;
+                allocation.Offset = wrappedHead;
                 m_Head = wrappedHead + sizeBytes;
                 return allocation;
             }
@@ -153,6 +154,7 @@ namespace VZ
             allocation.Cpu = m_Mapped + alignedHead;
             allocation.Gpu = m_Resource->GetGPUVirtualAddress() + alignedHead;
             allocation.Size = sizeBytes;
+            allocation.Offset = alignedHead;
             m_Head = alignedHead + sizeBytes;
             return allocation;
         }

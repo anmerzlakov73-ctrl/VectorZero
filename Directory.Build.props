@@ -1,8 +1,15 @@
 <Project>
 	<PropertyGroup>
+		<!-- Корень репозитория: $(SolutionDir) при сборке солюшена, иначе
+		     каталог этого файла. Без запасного варианта сборка ОДНОГО проекта
+		     (как в CI собирается 05_AssetCooker) писала бы OutDir относительно
+		     каталога проекта, и рантайм не нашёл бы сайдкар-инструменты. -->
+		<VZ_RootDir Condition="'$(SolutionDir)' != ''">$(SolutionDir)</VZ_RootDir>
+		<VZ_RootDir Condition="'$(VZ_RootDir)' == ''">$(MSBuildThisFileDirectory)</VZ_RootDir>
+
 		<!-- Используем $(MSBuildProjectName), чтобы пути не слипались -->
-		<OutDir>$(SolutionDir)Build\Bin\$(Platform)\$(Configuration)\</OutDir>
-		<IntDir>$(SolutionDir)Build\Obj\$(MSBuildProjectName)\$(Platform)\$(Configuration)\</IntDir>
+		<OutDir>$(VZ_RootDir)Build\Bin\$(Platform)\$(Configuration)\</OutDir>
+		<IntDir>$(VZ_RootDir)Build\Obj\$(MSBuildProjectName)\$(Platform)\$(Configuration)\</IntDir>
 		<CharacterSet>Unicode</CharacterSet>
 	</PropertyGroup>
 
@@ -33,7 +40,7 @@
 			<AdditionalOptions>$(VZ_ExtraCompilerOptions) %(AdditionalOptions)</AdditionalOptions>
 
 			<!-- Единый корень инклудов -->
-			<AdditionalIncludeDirectories>$(SolutionDir)Source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+			<AdditionalIncludeDirectories>$(VZ_RootDir)Source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 
 			<!-- Отключение макросов min/max в Windows.h -->
 			<PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;_HAS_EXCEPTIONS=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>

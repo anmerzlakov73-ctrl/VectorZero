@@ -103,30 +103,56 @@ namespace VZ
             return m_Heap->GetGPUDescriptorHandleForHeapStart();
         }
 
-        u32 BindlessHeap::CreateRawBufferSrv(const GpuBuffer& buffer) noexcept
+        void BindlessHeap::WriteRawSrv(u32 slot, ID3D12Resource* resource,
+                                      u64 byteOffset, u64 sizeBytes) noexcept
         {
-            if (!IsValid() || !buffer.IsValid() || (m_Device == nullptr)) return kInvalidSlot;
+            if ((m_Device == nullptr) || (resource == nullptr) || (slot >= m_Capacity)) return;
 
-            const u64 dwordCount = buffer.Size() / 4u;
-            if (dwordCount == 0) return kInvalidSlot;
-
-            const u32 slot = FindFreeSlot();
-            if (slot == kInvalidSlot) return kInvalidSlot;
+            const u64 dwordCount = sizeBytes / 4u;
+            if (dwordCount == 0) return;
 
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             desc.Format = DXGI_FORMAT_R32_TYPELESS;              // raw view
             desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            desc.Buffer.FirstElement = 0;
+            desc.Buffer.FirstElement = static_cast<UINT>(byteOffset / 4u);
             desc.Buffer.NumElements = static_cast<UINT>(dwordCount);
             desc.Buffer.StructureByteStride = 0;
             desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 
-            m_Device->CreateShaderResourceView(buffer.Resource(), &desc, CpuHandle(slot));
+            m_Device->CreateShaderResourceView(resource, &desc, CpuHandle(slot));
+        }
+
+        u32 BindlessHeap::CreateRawBufferSrv(const GpuBuffer& buffer) noexcept
+        {
+            if (!IsValid() || !buffer.IsValid()) return kInvalidSlot;
+            return CreateRawBufferSrv(buffer.Resource(), 0, buffer.Size());
+        }
+
+        u32 BindlessHeap::CreateRawBufferSrv(ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept
+        {
+            if (!IsValid() || (resource == nullptr)) return kInvalidSlot;
+            if ((sizeBytes / 4u) == 0) return kInvalidSlot;
+            if ((byteOffset % 4u) != 0) return kInvalidSlot;
+
+            const u32 slot = FindFreeSlot();
+            if (slot == kInvalidSlot) return kInvalidSlot;
+
+            WriteRawSrv(slot, resource, byteOffset, sizeBytes);
 
             m_Occupied[slot >> 6] |= (u64(1) << (slot & 63u));
             ++m_Allocated;
             return slot;
+        }
+
+        void BindlessHeap::UpdateRawBufferSrv(u32 slot, ID3D12Resource* resource,
+                                              u64 byteOffset, u64 sizeBytes) noexcept
+        {
+            if (slot == kInvalidSlot) return;
+            if ((slot >= m_Capacity) || (m_Occupied[slot >> 6] & (u64(1) << (slot & 63u))) == 0) return;
+            if ((byteOffset % 4u) != 0) return;
+
+            WriteRawSrv(slot, resource, byteOffset, sizeBytes);
         }
 
         void BindlessHeap::Release(u32 slot) noexcept

@@ -155,7 +155,11 @@
     <ClInclude Include="Memory\ArenaAllocator.h" />
     <ClInclude Include="Containers\HandleArray.h" />
     <ClInclude Include="Containers\FlatHashMap.h" />
+    <ClInclude Include="Diagnostics\StartupTrace.h" />
     <ClInclude Include="Telemetry\Timer.h" />
+    <ClCompile Include="Diagnostics\StartupTrace.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Telemetry\Timer.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
