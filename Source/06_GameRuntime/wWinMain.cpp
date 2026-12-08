@@ -66,6 +66,35 @@ namespace
         return false;
     }
 
+    // Reads the digits after `--frames `; 0 means "not given".
+    VZ::u32 ParseFrameCount(const wchar_t* commandLine, bool smokeAlready) noexcept
+    {
+        if (commandLine == nullptr) return 0u;
+
+        for (const wchar_t* cursor = commandLine; *cursor != L'\0'; ++cursor)
+        {
+            const wchar_t* name = L"--frames";
+            VZ::u32 match = 0;
+            while ((name[match] != L'\0') && (cursor[match] == name[match])) ++match;
+            if (name[match] != L'\0') continue;
+
+            const wchar_t* digits = cursor + match;
+            while ((*digits == L' ') || (*digits == L'=')) ++digits;
+            if ((*digits < L'0') || (*digits > L'9')) continue;
+
+            VZ::u32 value = 0;
+            while ((*digits >= L'0') && (*digits <= L'9'))
+            {
+                value = (value * 10u) + static_cast<VZ::u32>(*digits - L'0');
+                if (value > 100000u) return 100000u;      // a typo must not hang CI
+                ++digits;
+            }
+            return (value == 0u) ? 1u : value;
+        }
+        (void)smokeAlready;
+        return 0u;
+    }
+
     LaunchOptions ParseLaunchOptions(const wchar_t* commandLine) noexcept
     {
         LaunchOptions options;
@@ -76,6 +105,13 @@ namespace
         // WARP is the software rasterizer: the way to tell a driver problem from an
         // engine problem without a second machine.
         options.ForceWarp = HasArgument(commandLine, L"--warp");
+
+        // --frames N: present N frames instead of one and exit. This exists because
+        // a one-frame smoke test cannot see a lifetime bug: the upload ring used to
+        // die on frame 26, and every check in CI passed because it only ever ran
+        // frame 1. Anything that "works at first" needs a run longer than first.
+        options.SmokeFrameCount = ParseFrameCount(commandLine, options.SmokeTest);
+        if (options.SmokeFrameCount > 1u) options.SmokeTest = true;
         return options;
     }
 
@@ -764,12 +800,56 @@ int WINAPI wWinMain(
         // like a successful launch from the outside.
         const bool captureThisFrame = options.SmokeTest && (framesPresented == 0u);
 
+        // Also ask for the numbers on the very last frame of a long run: the scene
+        // disappearing after a while is exactly what a first-frame-only check cannot
+        // see, and a visible count of 0 on frame N is unambiguous.
+        const bool lastSmokeFrame = options.SmokeTest &&
+                                    ((framesPresented + 1u) >= options.SmokeFrameCount);
+        if (lastSmokeFrame && !captureThisFrame) renderer->RequestStats();
+
         if (!renderer->RenderFrame(camera, clearColor, captureThisFrame))
         {
+            // The old code broke out of the loop and said nothing, so "the window
+            // went black after a second" arrived here as a screenshot instead of a
+            // reason. The diagnostic carries the numbers now.
+            {
+                wchar_t frames[32] = {};
+                VZ::u32 framesLength = 0;
+                AppendUnsigned(frames, 32, framesLength, framesPresented);
+
+                VZ::StartupTrace::Write(L"render loop: frame failed after ");
+                VZ::StartupTrace::Write(frames);
+                VZ::StartupTrace::Write(L" presented frame(s): ");
+                VZ::StartupTrace::WriteAscii((renderer->LastDiagnostic()[0] != '\0')
+                                                 ? renderer->LastDiagnostic()
+                                                 : "no diagnostic");
+                VZ::StartupTrace::Write(L"\n");
+            }
             presented = false;
             break;
         }
         ++framesPresented;
+
+        // Periodic, CPU-side-only status: frames, frame time and how much of the
+        // per-frame upload window the frame used. No readback, no stall - but a ring
+        // that starts filling up, or a frame rate that collapses, is visible in the
+        // trace instead of being inferred from a screenshot.
+        if ((framesPresented % 128u) == 0u)
+        {
+            wchar_t status[160] = {};
+            VZ::u32 length = 0;
+            AppendText(status, 160, length, L"status: ");
+            AppendUnsigned(status, 160, length, framesPresented);
+            AppendText(status, 160, length, L" frames | ");
+            AppendFixed2(status, 160, length, smoothedFrameMs);
+            AppendText(status, 160, length, L" ms | ring ");
+            AppendUnsigned(status, 160, length, static_cast<VZ::u32>(renderer->UploadRingFrameUsedBytes()));
+            AppendText(status, 160, length, L" of ");
+            AppendUnsigned(status, 160, length, static_cast<VZ::u32>(renderer->UploadRingFrameWindowBytes()));
+            AppendText(status, 160, length, L" bytes");
+            VZ::StartupTrace::Write(status);
+            VZ::StartupTrace::Write(L"\n");
+        }
 
         if (captureThisFrame)
         {
@@ -874,6 +954,21 @@ int WINAPI wWinMain(
             }
         }
 
+        // The final frame of a --frames run reports what the GPU decided then, not
+        // what it decided on frame one.
+        if (lastSmokeFrame && !captureThisFrame && renderer->StatsAvailable())
+        {
+            wchar_t line[96] = {};
+            VZ::u32 lineLength = 0;
+            AppendText(line, 96, lineLength, L"cull(last): ");
+            AppendUnsigned(line, 96, lineLength, renderer->VisibleCount());
+            AppendText(line, 96, lineLength, L" of ");
+            AppendUnsigned(line, 96, lineLength, renderer->ObjectCount());
+            AppendText(line, 96, lineLength, L" objects visible");
+            VZ::StartupTrace::Write(line);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
         input.EndFrame();
 
@@ -885,7 +980,19 @@ int WINAPI wWinMain(
         // The single legitimate early exit: an automated one-frame run.
         if (options.SmokeTest && (framesPresented >= options.SmokeFrameCount))
         {
-            VZ::StartupTrace::Write(L"VectorZero: --smoke presented its frame, exiting\n");
+            if (options.SmokeFrameCount > 1u)
+            {
+                wchar_t frames[32] = {};
+                VZ::u32 framesLength = 0;
+                AppendUnsigned(frames, 32, framesLength, framesPresented);
+                VZ::StartupTrace::Write(L"VectorZero: --frames presented ");
+                VZ::StartupTrace::Write(frames);
+                VZ::StartupTrace::Write(L" frame(s), exiting\n");
+            }
+            else
+            {
+                VZ::StartupTrace::Write(L"VectorZero: --smoke presented its frame, exiting\n");
+            }
             break;
         }
     }

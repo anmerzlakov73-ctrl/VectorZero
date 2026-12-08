@@ -4,24 +4,28 @@
 #include <cstddef>
 #include <d3d12.h>
 
+#include "02_RHI/UploadRingWindow.h"
+
 //
 // UploadRingBuffer.h - one persistently mapped upload-heap ring for per-frame
 // CPU -> GPU traffic (root constant blocks, dynamic vertices, staging copies).
 //
-// Lifetime model (kFramesInFlight segments, matching the swap chain's triple
+// Lifetime model (kFramesInFlight windows, matching the swap chain's triple
 // buffering):
-//   * BeginFrame(completedFenceValue) rotates to the next segment and, when the
-//     segment about to be reused has been consumed by the GPU, advances the tail
-//     so its space becomes available again;
-//   * Allocate() bumps the head inside the current segment, returning a CPU
-//     pointer and the matching GPU virtual address;
-//   * EndFrame(fenceValue) tags the current segment with the value the frame
-//     signalled, so a later BeginFrame can tell whether the GPU is done with it.
+//   * the ring is split into kFramesInFlight equal windows, one per back buffer;
+//   * BeginFrame(completedFenceValue) rotates to the next window, resets its bump
+//     pointer and records whether the previous user of that window has been
+//     consumed by the GPU (it is the same window the same back buffer's frame
+//     used, so the swap chain's own fence already covers it);
+//   * Allocate() bumps inside the current window only, returning a CPU pointer and
+//     the matching GPU virtual address;
+//   * EndFrame(fenceValue) tags the window with the value this frame signalled.
 //
-// Wrapping is deliberately conservative: the ring only returns to offset 0 when
-// no segment is live. A single frame larger than the ring therefore fails
-// Allocate() (returns a null allocation) instead of silently overwriting data the
-// GPU may still be reading - callers either resize the ring or shrink the frame.
+// A frame that does not fit its window fails Allocate() immediately and sets
+// FrameOverflowed(): the frame is bigger than capacity / kFramesInFlight, which is
+// a configuration error to report, not a slow leak. Nothing is ever overwritten
+// while the GPU may still be reading it - see UploadRingWindow.h for why the old
+// head/tail model was replaced.
 //
 
 namespace VZ
@@ -46,7 +50,7 @@ namespace VZ
         {
         public:
             static constexpr u32 kFramesInFlight = 3;
-            static constexpr u64 kDefaultCapacity = 4ull * 1024ull * 1024ull;   // 4 MiB
+            static constexpr u64 kDefaultCapacity = 8ull * 1024ull * 1024ull;   // 8 MiB => ~2.6 MiB per frame
             static constexpr u64 kDefaultAlignment = 256;                       // D3D12 CB alignment
 
             // CPU pointer + GPU address of one allocation.
@@ -78,35 +82,44 @@ namespace VZ
             // The upload resource itself, so a caller can create a descriptor for a
             // segment of it (see Allocation::Offset).
             ID3D12Resource* Resource() const noexcept { return m_Resource; }
-            u64  UsedBytes() const noexcept { return m_Head - m_Tail; }
+            // Bytes the current frame has bumped inside its window.
+            u64  UsedBytes() const noexcept { return m_SlotUsed; }
 
             void BeginFrame(u64 completedFenceValue) noexcept;
             Allocation Allocate(u64 sizeBytes, u64 alignment = kDefaultAlignment) noexcept;
             void EndFrame(u64 fenceValueForCurrentFrame) noexcept;
 
+            // ---- diagnostics ---------------------------------------------------
+            // Bytes one frame may use. A frame that needs more than this can never
+            // be recorded, so the renderer checks the number at startup instead of
+            // discovering it one second later.
+            u64 FrameWindowBytes() const noexcept { return m_WindowBytes; }
+            u64 FrameUsedBytes() const noexcept { return m_SlotUsed; }
+            bool FrameOverflowed() const noexcept { return m_FrameOverflowed; }
+
+            // True when BeginFrame reused a window whose frame the GPU had not
+            // finished yet: the caller's fencing is wrong and the CPU is about to
+            // overwrite memory still in flight.
+            bool ReusedWindowInFlight() const noexcept { return m_ReusedInFlight; }
+
         private:
-            struct Segment
+            struct Window
             {
-                u64 Begin = 0;
-                u64 End = 0;
-                u64 FenceValue = 0;
+                u64  FenceValue = 0;    // fence value of the frame that used it last
                 bool Live = false;
             };
-
-            static u64 AlignUp(u64 value, u64 alignment) noexcept
-            {
-                return (value + alignment - 1ull) & ~(alignment - 1ull);
-            }
 
             ID3D12Resource* m_Resource = nullptr;
             u8*             m_Mapped = nullptr;
             u64             m_Capacity = 0;
-            u64             m_Head = 0;
-            u64             m_Tail = 0;
+            u64             m_WindowBytes = 0;      // capacity / kFramesInFlight, aligned
+            u64             m_SlotBase = 0;         // m_ActiveWindow * m_WindowBytes
+            u64             m_SlotUsed = 0;         // bytes bumped inside the window
+            bool            m_FrameOverflowed = false;
+            bool            m_ReusedInFlight = false;
 
-            Segment m_Segments[kFramesInFlight] = {};
-            u32     m_ActiveSegment = 0;
-            u32     m_LiveSegments = 0;
+            Window m_Windows[kFramesInFlight] = {};
+            u32    m_ActiveWindow = 0;
         };
     }
 }

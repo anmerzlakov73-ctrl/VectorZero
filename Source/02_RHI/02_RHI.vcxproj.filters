@@ -41,6 +41,9 @@
     <ClInclude Include="DxilInfo.h">
       <Filter>Исходные файлы</Filter>
     </ClInclude>
+    <ClInclude Include="UploadRingWindow.h">
+      <Filter>Исходные файлы</Filter>
+    </ClInclude>
     <ClCompile Include="GpuBuffer.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>

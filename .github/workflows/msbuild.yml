@@ -304,6 +304,88 @@ jobs:
         Write-Host "::notice::$imageLine"
         Write-Host "--smoke OK: one frame presented, exit 0. trace: $trace"
 
+    # Lifetime gate: 240 frames instead of one.
+    #
+    # This step exists because "it works for a second and then the scene disappears"
+    # was a real bug: the upload ring handed out memory from a monotonically
+    # advancing head and could never wrap (a wrap required zero live frames, and a
+    # frame is marked live the moment it starts), so it filled up and every later
+    # frame failed - frame 26 of a 10 000-object scene. A one-frame smoke test
+    # cannot see that, and neither can a screenshot of frame one. 240 frames is
+    # ~10x the old breaking point, and the last frame has to still report a
+    # non-zero visible count.
+    - name: Run lifetime test (--frames 240, scene must still be there)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "frames-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240' -PassThru `
+          -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "frames-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(300000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--frames 240 did not finish within 300 s. trace: $partial"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        $code = $process.ExitCode
+        if ($code -ne 0) {
+          Write-Host "::error::--frames 240 exited with code $code. trace: $trace"
+          exit 1
+        }
+
+        # The startup line says how much room one frame has in the ring; the status
+        # line (every 128 frames) says how much of it the frame actually used. Both
+        # are CPU-side numbers, so neither costs a readback.
+        if ($trace -notmatch 'upload ring: [0-9]+ bytes per frame, frame needs [0-9]+') {
+          Write-Host "::error::the run did not report the upload ring window. trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'status: 128 frames') {
+          Write-Host "::error::the render loop did not report a status line at frame 128 (did it stop early?). trace: $trace"
+          exit 1
+        }
+
+        # The loop must have run all 240 frames and said so.
+        if ($trace -notmatch 'VectorZero: --frames presented 240 frame') {
+          Write-Host "::error::the 240-frame run did not report that it presented 240 frames. trace: $trace"
+          exit 1
+        }
+
+        # And the scene has to still be there on the last frame, as decided by the
+        # GPU: a ring that dies, a counter that overflows or a frustum that goes
+        # non-finite all report zero here.
+        if ($trace -notmatch 'cull[(]last[)]: ([0-9,]+) of ([0-9,]+) objects visible') {
+          Write-Host "::error::the last frame did not report the GPU culling result (the scene disappeared?). trace: $trace"
+          exit 1
+        }
+        if ($Matches[1] -eq '0') {
+          Write-Host "::error::after 240 frames the culling pass rejects every object: the scene vanished. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::lifetime: 240 frames presented, last frame still shows $($Matches[1]) of $($Matches[2]) objects"
+
+        if ($trace -match 'upload ring window cannot hold|upload ring window is too small') {
+          Write-Host "::error::the upload ring could not hold a frame. trace: $trace"
+          exit 1
+        }
+        Write-Host "--frames 240 OK: scene present on the last frame, exit 0"
+
     # The portable bindless path (unbounded SRV descriptor table) is what every
     # D3D12 part can run, so it gets its own one-frame run: a fallback nobody
     # executes is a fallback that does not work.

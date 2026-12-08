@@ -45,6 +45,11 @@ namespace VZ
         // 52 root signature, 53 PSO, ... see SceneRenderer::InitStage).
         static constexpr u32 kInitFailureExitCode = SceneRenderer::kInitFailureExitCode;
 
+        // Forwarded for the render loop's periodic status line (CPU-side only: no
+        // readback, no stall).
+        u64 UploadRingFrameWindowBytes() const noexcept { return m_Scene.UploadRingFrameWindowBytes(); }
+        u64 UploadRingFrameUsedBytes() const noexcept { return m_Scene.UploadRingFrameUsedBytes(); }
+
         DemoRenderer() noexcept = default;
         ~DemoRenderer() noexcept { Shutdown(); }
 
