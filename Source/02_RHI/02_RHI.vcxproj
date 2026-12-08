@@ -183,14 +183,14 @@
          generated headers out of the CL item type. -->
     <CustomBuild Include="Shaders\Cube.hlsl">
       <FileType>Document</FileType>
-      <!-- Both variants are produced by the same item on purpose: 02_RHI needs
-           four headers, and a second CustomBuild item has already proven able to
-           "succeed" without writing its outputs. One command, one checkpoint. -->
-      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\Cube.hlsl" "$(OutDir)Shaders\CubeVS.h" "$(OutDir)Shaders\CubePS.h" g_CubeVS g_CubePS 6_6
-"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\CubeTable.hlsl" "$(OutDir)Shaders\CubeTableVS.h" "$(OutDir)Shaders\CubeTablePS.h" g_CubeTableVS g_CubeTablePS 6_0</Command>
+      <!-- One invocation compiles every shader variant (see Tools\CompileShaders.cmd):
+           MSBuild runs <Command> as a single command line, so a second invocation
+           on a following line never runs and a second CustomBuild item can report
+           success without writing its outputs. -->
+      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders" "$(OutDir)Shaders"</Command>
       <Outputs>$(OutDir)Shaders\CubeVS.h;$(OutDir)Shaders\CubePS.h;$(OutDir)Shaders\CubeTableVS.h;$(OutDir)Shaders\CubeTablePS.h</Outputs>
       <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd;$(ProjectDir)Shaders\CubeTable.hlsl</AdditionalInputs>
-      <Message>Compiling Shaders\Cube.hlsl (SM 6.6, direct heap indexing) and Shaders\CubeTable.hlsl (SM 6.0, unbounded SRV table)</Message>
+      <Message>Compiling shader variants with dxc: Cube.hlsl (SM 6.6 direct heap indexing), CubeTable.hlsl (SM 6.0 unbounded SRV table)</Message>
     </CustomBuild>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
