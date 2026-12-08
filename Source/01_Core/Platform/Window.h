@@ -88,6 +88,11 @@ namespace VZ
         // buttons all arrive here). Pass nullptr to detach.
         void AttachInput(Input* input) noexcept { m_Input = input; }
 
+        // True when Windows considers the window visible. Creation shows the window
+        // explicitly (SW_SHOW, with a SW_SHOWNORMAL fallback), so a launch that
+        // "worked" but stayed hidden can be detected instead of assumed.
+        bool IsVisible() const noexcept;
+
         // Current client area size, kept in sync with WM_SIZE.
         u32 ClientWidth() const noexcept { return m_Width; }
         u32 ClientHeight() const noexcept { return m_Height; }

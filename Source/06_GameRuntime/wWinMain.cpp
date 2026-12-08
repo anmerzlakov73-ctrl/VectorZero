@@ -441,6 +441,10 @@ int WINAPI wWinMain(
         return 40;
     }
 
+    // The whole point of the default launch: a window the user can see. CI asserts
+    // this line, so "it exited without showing anything" cannot come back silently.
+    VZ::StartupTrace::Write(window.IsVisible() ? L"window: visible\n" : L"window: NOT visible\n");
+
     // Input needs the HWND for Raw Input, and the window forwards every message
     // to it (keyboard, mouse buttons, WM_INPUT).
     VZ::Input input;

@@ -140,6 +140,12 @@ namespace VZ
         return true;
     }
 
+    bool Window::IsVisible() const noexcept
+    {
+        if (m_Handle == nullptr) return false;
+        return IsWindowVisible(static_cast<HWND>(m_Handle)) != FALSE;
+    }
+
     void Window::Destroy() noexcept
     {
         if (m_Handle != nullptr)
