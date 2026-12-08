@@ -31,14 +31,21 @@ namespace VZ
 
     void JobCounter::Wait() noexcept
     {
+        // Spin briefly, then hand the CPU back: on a machine with fewer cores than
+        // the pool has workers a pure spin starves the very threads that have to
+        // decrement the counter, and the wait can outlive any sane timeout.
+        u32 spins = 0;
         while (AtomicLoadAcquire(&Count) != 0)
         {
 #if defined(_MSC_VER)
             YieldProcessor();
+            if ((++spins & 0xFFu) == 0u) SwitchToThread();
 #elif defined(__GNUC__) || defined(__clang__)
             __builtin_ia32_pause();
+            ++spins;
 #endif
         }
+        (void)spins;
     }
 
     // ---- Worker ----

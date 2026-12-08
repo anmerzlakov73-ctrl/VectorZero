@@ -365,6 +365,7 @@ int WINAPI wWinMain(
     // Dispatch N jobs, each incrementing a shared atomic counter and releasing a
     // JobCounter. After Wait() the counter must be exactly N with zero lost
     // updates (validates the lock-free queue + worker pool end to end).
+    VZ::StartupTrace::Write(L"selftest: job system\n");
     if (!JobSystem::Initialize())
         return 1;
 
@@ -372,6 +373,13 @@ int WINAPI wWinMain(
     VZ_CACHE_ALIGN i32 sharedSum = 0;
     JobCounter counter;
     counter.Add(kJobCount);
+
+    // The queue is bounded (4096 slots), so a tight submit loop outruns the
+    // workers on a small machine and Submit reports "full". Retrying is the
+    // documented backpressure path - dropping the submission would leave the
+    // counter (already armed with kJobCount) waiting for a job that never runs.
+    constexpr i64 kSubmitSpinBudget = 200000000;
+    i64 submitSpins = 0;
 
     for (i32 i = 0; i < kJobCount; ++i)
     {
@@ -382,7 +390,13 @@ int WINAPI wWinMain(
         };
         job.Data = &sharedSum;
         job.Counter = &counter;
-        JobSystem::Submit(job);
+
+        while (!JobSystem::Submit(job))
+        {
+            if (++submitSpins > kSubmitSpinBudget) return 6;   // pool is not draining
+            YieldProcessor();
+            if ((submitSpins & 0xFF) == 0) SwitchToThread();
+        }
     }
 
     counter.Wait();
@@ -394,6 +408,7 @@ int WINAPI wWinMain(
     // --- Containers + Telemetry smoke test ------------------------------------
     // One arena feeds both containers; it owns no memory itself and is never
     // new/delete'd - the static block above is the whole backing store.
+    VZ::StartupTrace::Write(L"selftest: containers and telemetry\n");
     ArenaAllocator arena(g_ArenaMemory, sizeof(g_ArenaMemory));
     if (!arena.IsInitialized()) return 4;
 
@@ -417,6 +432,7 @@ int WINAPI wWinMain(
     windowDesc.Height = 720;
     windowDesc.Visible = interactive;      // --smoke still needs an HWND, not a visible window
 
+    VZ::StartupTrace::Write(L"selftest: done\n");
     VZ::StartupTrace::Write(L"VectorZero: creating the window\n");
     VZ::Window window;
     if (!window.Create(windowDesc))
