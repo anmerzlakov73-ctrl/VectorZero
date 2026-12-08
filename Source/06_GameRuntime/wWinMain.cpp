@@ -1,4 +1,5 @@
 #include <Windows.h>
+#include <new>          // placement new: the renderer is constructed in arena memory
 #include "01_Core/Containers/FlatHashMap.h"
 #include "01_Core/Containers/HandleArray.h"
 #include "01_Core/Memory/ArenaAllocator.h"
@@ -265,8 +266,12 @@ namespace
     constexpr VZ::i32 kPoolItems = 512;
     constexpr VZ::u32 kMapEntries = 4096;
 
-    // Backing store for every container below: one static block, no new/delete.
-    alignas(64) VZ::u8 g_ArenaMemory[1024 * 1024];
+    // Backing store for every container below *and* for the renderer itself: one
+    // static block, no new/delete, no large stack frames. The renderer is the big
+    // tenant (its scene table alone is 160 KiB, i.e. exactly what C6262 flags), so
+    // the block is sized to hold the container tests plus a whole DemoRenderer with
+    // room to spare.
+    alignas(64) VZ::u8 g_ArenaMemory[2 * 1024 * 1024];
 
     // Generational handles: recycling, staleness and dense storage.
     int RunHandleArrayTest(VZ::ArenaAllocator& arena)
@@ -602,16 +607,51 @@ int WINAPI wWinMain(
     if (!interactive) swapChain.SetVsyncEnabled(false);
 
     VZ::StartupTrace::Write(L"VectorZero: building the GPU-driven scene pipeline\n");
-    VZ::DemoRenderer renderer;
-    if (!renderer.Initialize(rhiDevice, swapChain, options.ForceDescriptorTable))
+
+    // The renderer owns the scene table (10 000 x 16 bytes = 160 KiB) and the mesh
+    // data around it, so it is the one object in this function that must not be a
+    // local: a 167 KiB stack frame is what C6262 reports, and a frame that size is
+    // an overflow waiting for the first deep call chain. The arena hands out the
+    // storage - the block is static, so this is still no heap allocation - and the
+    // placement new only runs the constructor. Destruction is explicit for the same
+    // reason: the storage is not owned by anyone's scope.
+    // alignof, not AllocateArray<u8>: the scene table inside is alignas(64), so the
+    // storage has to be 64-byte aligned even though it is reached through raw bytes.
+    static_assert(alignof(VZ::DemoRenderer) >= 64, "the arena block below is 64-byte aligned for this");
+    constexpr VZ::usize kRendererAlignment = alignof(VZ::DemoRenderer);
+    void* const rendererMemory = arena.Allocate(sizeof(VZ::DemoRenderer), kRendererAlignment);
+    if (rendererMemory == nullptr)
     {
-        const VZ::u32 failureCode = renderer.LastExitCode();     // 50 + InitStage
+        ReportFatal(L"renderer storage from the arena (DemoRenderer does not fit)", 45, interactive);
+        swapChain.WaitForGpu();
+        swapChain.Shutdown();
+        rhiDevice.Shutdown();
+        window.AttachInput(nullptr);
+        input.Shutdown();
+        window.Destroy();
+        return 45;
+    }
+
+    VZ::DemoRenderer* const renderer = new (rendererMemory) VZ::DemoRenderer();
+    VZ::StartupTrace::Write(L"renderer: arena storage, ");
+    VZ::StartupTrace::Write(L"remaining after it is in place: ");
+    {   // one number, so a too-small arena is visible in the trace instead of a crash
+        wchar_t bytes[32] = {};
+        VZ::u32 length = 0;
+        AppendUnsigned(bytes, 32, length, static_cast<VZ::u32>(arena.Remaining()));
+        VZ::StartupTrace::Write(bytes);
+    }
+    VZ::StartupTrace::Write(L" bytes\n");
+
+    if (!renderer->Initialize(rhiDevice, swapChain, options.ForceDescriptorTable))
+    {
+        const VZ::u32 failureCode = renderer->LastExitCode();     // 50 + InitStage
         ReportFatal(L"scene pipeline creation (50 shaders, 51 heap, 52 root sig, "
                     L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptors, "
                     L"58 scene, 59 culling, 60 indirect arguments)",
                     static_cast<VZ::i32>(failureCode),
                     interactive,
-                    renderer.LastDiagnostic());
+                    renderer->LastDiagnostic());
         swapChain.WaitForGpu();
         swapChain.Shutdown();
         rhiDevice.Shutdown();
@@ -687,7 +727,7 @@ int WINAPI wWinMain(
 
     // An automated run asks for the visible count once: it costs a readback and a
     // GPU wait, which is exactly what an interactive frame must never do.
-    if (options.SmokeTest) renderer.RequestStats();
+    if (options.SmokeTest) renderer->RequestStats();
 
     VZ::StartupTrace::Write(L"VectorZero: entering the render loop\n");
 
@@ -716,7 +756,7 @@ int WINAPI wWinMain(
         // like a successful launch from the outside.
         const bool captureThisFrame = options.SmokeTest && (framesPresented == 0u);
 
-        if (!renderer.RenderFrame(camera, clearColor, captureThisFrame))
+        if (!renderer->RenderFrame(camera, clearColor, captureThisFrame))
         {
             presented = false;
             break;
@@ -725,30 +765,30 @@ int WINAPI wWinMain(
 
         if (captureThisFrame)
         {
-            if (renderer.StatsAvailable())
+            if (renderer->StatsAvailable())
             {
                 // The GPU decided this: the CPU never read the draw count to draw.
                 wchar_t cullLine[96] = {};
                 VZ::u32 cullLength = 0;
                 AppendText(cullLine, 96, cullLength, L"cull: ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer.VisibleCount());
+                AppendUnsigned(cullLine, 96, cullLength, renderer->VisibleCount());
                 AppendText(cullLine, 96, cullLength, L" of ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer.ObjectCount());
+                AppendUnsigned(cullLine, 96, cullLength, renderer->ObjectCount());
                 AppendText(cullLine, 96, cullLength, L" objects visible, ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer.IndirectDrawCount());
+                AppendUnsigned(cullLine, 96, cullLength, renderer->IndirectDrawCount());
                 AppendText(cullLine, 96, cullLength, L" indirect draw");
                 VZ::StartupTrace::Write(cullLine);
                 VZ::StartupTrace::Write(L"\n");
             }
 
-            if (!renderer.ImageCaptured())
+            if (!renderer->ImageCaptured())
             {
                 VZ::StartupTrace::Write(L"image: the frame could not be captured for verification\n");
             }
             else
             {
-                const VZ::u32 total = renderer.CapturedPixelCount();
-                const VZ::u32 drawn = renderer.NonClearPixelCount();
+                const VZ::u32 total = renderer->CapturedPixelCount();
+                const VZ::u32 drawn = renderer->NonClearPixelCount();
                 const VZ::u32 percent = (total > 0u) ? ((drawn * 100u) / total) : 0u;
 
                 VZ::StartupTrace::Write(L"image: ");
@@ -808,10 +848,10 @@ int WINAPI wWinMain(
             if (refreshTitle || (framesPresented == 1u))
             {
                 BuildTelemetry(title, 192, smoothedFrameMs,
-                               renderer.ObjectCount(),
-                               renderer.IndirectDrawCount(),
-                               renderer.VisibleCount(),
-                               renderer.StatsAvailable());
+                               renderer->ObjectCount(),
+                               renderer->IndirectDrawCount(),
+                               renderer->VisibleCount(),
+                               renderer->StatsAvailable());
             }
 
             if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);
@@ -844,7 +884,8 @@ int WINAPI wWinMain(
 
     VZ::StartupTrace::Write(L"VectorZero: leaving the render loop\n");
 
-    renderer.Shutdown();
+    renderer->Shutdown();
+    renderer->~DemoRenderer();      // storage belongs to the arena, the object does not
     swapChain.WaitForGpu();     // flush before tearing the objects down
     swapChain.Shutdown();
     rhiDevice.Shutdown();
@@ -857,14 +898,14 @@ int WINAPI wWinMain(
     {
         // A lost device is a different beast from an invalid present call, and the
         // diagnostic text carries the HRESULT either way.
-        const bool deviceLost = renderer.DeviceWasRemoved();
+        const bool deviceLost = renderer->DeviceWasRemoved();
         const VZ::i32 failureCode = deviceLost ? 48 : 43;
         ReportFatal(deviceLost
                         ? L"the graphics device was removed (driver reset / TDR)"
                         : L"frame presentation (Present failed)",
                     failureCode,
                     interactive,
-                    renderer.LastDiagnostic());
+                    renderer->LastDiagnostic());
         return failureCode;
     }
 
