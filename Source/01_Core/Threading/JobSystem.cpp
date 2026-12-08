@@ -1,9 +1,10 @@
 #include "01_Core/Threading/JobSystem.h"
 
 #if defined(_MSC_VER)
-#define WIN32_LEAN_AND_MEAN
+// Win32 API is used only by this translation unit; JobSystem.h stays clean.
+// WIN32_LEAN_AND_MEAN / NOMINMAX come from Directory.Build.props, so they must
+// not be re-defined here (that only triggers C4005).
 #include <windows.h>
-#include <processthreadsapi.h>
 #endif
 
 //
@@ -20,8 +21,8 @@ namespace VZ
     static LockFreeQueue<Job>* s_Queue = nullptr;
     static HANDLE*             s_Threads = nullptr;
     static u32                 s_ThreadCount = 0;
-    static VZ_CACHE_ALIGN i32  s_Initialized = 0;
-    static VZ_CACHE_ALIGN i32  s_Shutdown = 0;
+    VZ_CACHE_ALIGN static i32  s_Initialized = 0;
+    VZ_CACHE_ALIGN static i32  s_Shutdown = 0;
 
     // ---- JobCounter ----
     void JobCounter::Add(i32 n) noexcept        { AtomicFetchAdd(&Count, n); }
@@ -41,7 +42,7 @@ namespace VZ
     }
 
     // ---- Worker ----
-    DWORD WINAPI JobSystem::WorkerProc(LPVOID) noexcept
+    unsigned long __stdcall JobSystem::WorkerProc(void*) noexcept
     {
         Job job;
         for (;;)
@@ -93,7 +94,8 @@ namespace VZ
         s_Threads = new HANDLE[threadCount];
         if (!s_Threads)
         {
-            delete s_Queue; s_Queue = nullptr;
+            delete s_Queue;
+            s_Queue = nullptr;
             return false;
         }
 
@@ -107,8 +109,10 @@ namespace VZ
 
         if (created == 0)
         {
-            delete[] s_Threads; s_Threads = nullptr;
-            delete s_Queue; s_Queue = nullptr;
+            delete[] s_Threads;
+            s_Threads = nullptr;
+            delete s_Queue;
+            s_Queue = nullptr;
             return false;
         }
 

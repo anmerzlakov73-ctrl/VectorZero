@@ -13,6 +13,16 @@
 // Both expose the same small, acquire/release-aware API used by the lock-free
 // structures in this module.
 //
+// MSVC pointer-cast notes:
+//   The generic intrinsics are declared as
+//       long    _InterlockedOr(long volatile*, long);
+//       __int64 _InterlockedOr64(__int64 volatile*, __int64);
+//   so every call site needs a `volatile long*` / `volatile __int64*`.
+//   A single reinterpret_cast cannot drop `const` (that is error C2440), so the
+//   read-only overloads strip it with const_cast FIRST and reinterpret after:
+//       reinterpret_cast<volatile long*>(const_cast<volatile i32*>(p))
+//   The mutable overloads are already non-const and need no const_cast.
+//
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -42,6 +52,13 @@ namespace VZ
     // (queue indices, counters) to eliminate false sharing.
 #ifndef VZ_CACHE_ALIGN
 #define VZ_CACHE_ALIGN alignas(64)
+#endif
+
+#if defined(_MSC_VER)
+    // The MSVC intrinsics below only work through a `volatile long*` /
+    // `volatile __int64*`; assert that the engine aliases map onto them exactly.
+    static_assert(sizeof(i32) == sizeof(long), "MSVC interlocked intrinsics require a 32-bit long");
+    static_assert(sizeof(i64) == sizeof(__int64), "MSVC interlocked intrinsics require a 64-bit __int64");
 #endif
 
     // ---- Memory barriers ----
@@ -88,7 +105,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i32>(_InterlockedOr(
-            const_cast<volatile long*>(reinterpret_cast<volatile long*>(p)), 0));
+            reinterpret_cast<volatile long*>(const_cast<volatile i32*>(p)), 0));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 #endif
@@ -97,7 +114,7 @@ namespace VZ
     inline void AtomicStoreRelease(volatile i32* p, i32 v) noexcept
     {
 #if defined(_MSC_VER)
-        _InterlockedExchange(const_cast<volatile long*>(reinterpret_cast<volatile long*>(p)), v);
+        _InterlockedExchange(reinterpret_cast<volatile long*>(p), v);
 #elif defined(__GNUC__) || defined(__clang__)
         __atomic_store_n(p, v, __ATOMIC_RELEASE);
 #endif
@@ -108,7 +125,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i32>(_InterlockedExchangeAdd(
-            const_cast<volatile long*>(reinterpret_cast<volatile long*>(p)), v));
+            reinterpret_cast<volatile long*>(p), v));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_fetch_add(p, v, __ATOMIC_ACQ_REL);
 #endif
@@ -119,7 +136,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i32>(_InterlockedExchangeAdd(
-            const_cast<volatile long*>(reinterpret_cast<volatile long*>(p)), -v));
+            reinterpret_cast<volatile long*>(p), -v));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_fetch_sub(p, v, __ATOMIC_ACQ_REL);
 #endif
@@ -130,7 +147,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i32>(_InterlockedExchange(
-            const_cast<volatile long*>(reinterpret_cast<volatile long*>(p)), v));
+            reinterpret_cast<volatile long*>(p), v));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
 #endif
@@ -141,8 +158,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         const i32 found = static_cast<i32>(_InterlockedCompareExchange(
-            const_cast<volatile long*>(reinterpret_cast<volatile long*>(p)),
-            desired, *expected));
+            reinterpret_cast<volatile long*>(p), desired, *expected));
         if (found == *expected) return true;
         *expected = found;
         return false;
@@ -157,7 +173,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i64>(_InterlockedOr64(
-            const_cast<volatile long long*>(reinterpret_cast<volatile long long*>(p)), 0));
+            reinterpret_cast<volatile __int64*>(const_cast<volatile i64*>(p)), 0));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 #endif
@@ -166,7 +182,7 @@ namespace VZ
     inline void AtomicStoreRelease(volatile i64* p, i64 v) noexcept
     {
 #if defined(_MSC_VER)
-        _InterlockedExchange64(const_cast<volatile long long*>(reinterpret_cast<volatile long long*>(p)), v);
+        _InterlockedExchange64(reinterpret_cast<volatile __int64*>(p), v);
 #elif defined(__GNUC__) || defined(__clang__)
         __atomic_store_n(p, v, __ATOMIC_RELEASE);
 #endif
@@ -176,7 +192,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i64>(_InterlockedExchangeAdd64(
-            const_cast<volatile long long*>(reinterpret_cast<volatile long long*>(p)), v));
+            reinterpret_cast<volatile __int64*>(p), v));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_fetch_add(p, v, __ATOMIC_ACQ_REL);
 #endif
@@ -186,7 +202,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i64>(_InterlockedExchangeAdd64(
-            const_cast<volatile long long*>(reinterpret_cast<volatile long long*>(p)), -v));
+            reinterpret_cast<volatile __int64*>(p), -v));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_fetch_sub(p, v, __ATOMIC_ACQ_REL);
 #endif
@@ -196,7 +212,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         return static_cast<i64>(_InterlockedExchange64(
-            const_cast<volatile long long*>(reinterpret_cast<volatile long long*>(p)), v));
+            reinterpret_cast<volatile __int64*>(p), v));
 #elif defined(__GNUC__) || defined(__clang__)
         return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
 #endif
@@ -206,8 +222,7 @@ namespace VZ
     {
 #if defined(_MSC_VER)
         const i64 found = static_cast<i64>(_InterlockedCompareExchange64(
-            const_cast<volatile long long*>(reinterpret_cast<volatile long long*>(p)),
-            desired, *expected));
+            reinterpret_cast<volatile __int64*>(p), desired, *expected));
         if (found == *expected) return true;
         *expected = found;
         return false;
