@@ -234,6 +234,23 @@ jobs:
 
         $lines = Get-Content $log
 
+        # ---- shader generation (dxc) -------------------------------------------
+        # A CustomBuild that "succeeds" without writing its outputs is a whole class
+        # of failure, so show what dxc was asked to do and what actually appeared.
+        $shaderLines = @($lines | Select-String -Pattern 'dxc:|compiling \"|shaders compiled into|dxc\.exe was not found' |
+          ForEach-Object { $_.Line.Trim() } | Select-Object -First 12)
+        foreach ($line in $shaderLines) { Write-Host "shader step: $line" }
+
+        $headerDir = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/Shaders"
+        $headers = @()
+        if (Test-Path $headerDir) { $headers = @(Get-ChildItem $headerDir -Filter *.h | ForEach-Object { $_.Name }) }
+        Write-Host "generated shader headers: $($headers -join ', ')"
+        foreach ($expected in @('CubeVS.h','CubePS.h','CubeTableVS.h','CubeTablePS.h')) {
+          if ($headers -notcontains $expected) {
+            Write-Host "::error::shader header '$expected' was not generated (dxc step in 02_RHI.vcxproj): $($shaderLines -join ' || ')"
+          }
+        }
+
         # --- diagnostics surfaced as CI annotations (cl logs are often cut) ---
         $errors = @($lines | Select-String -Pattern 'error (C|LNK|MSB|RC)\d{4}')
         if ($errors.Count -gt 0) {

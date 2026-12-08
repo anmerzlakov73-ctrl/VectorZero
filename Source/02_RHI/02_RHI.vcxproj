@@ -183,21 +183,14 @@
          generated headers out of the CL item type. -->
     <CustomBuild Include="Shaders\Cube.hlsl">
       <FileType>Document</FileType>
-      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\Cube.hlsl" "$(OutDir)Shaders\CubeVS.h" "$(OutDir)Shaders\CubePS.h" g_CubeVS g_CubePS 6_6</Command>
-      <Outputs>$(OutDir)Shaders\CubeVS.h;$(OutDir)Shaders\CubePS.h</Outputs>
-      <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd</AdditionalInputs>
-      <Message>Compiling Shaders\Cube.hlsl with dxc (Shader Model 6.6, direct heap indexing)</Message>
-    </CustomBuild>
-    <!-- Second variant of the same cube: the same vertex pulling, but the buffer
-         is fetched through an unbounded SRV descriptor table instead of
-         ResourceDescriptorHeap[]. Target SM 6.0 so the direct-heap path is not a
-         prerequisite (see RootSignature.h, BindingMode::DescriptorTable). -->
-    <CustomBuild Include="Shaders\CubeTable.hlsl">
-      <FileType>Document</FileType>
-      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\CubeTable.hlsl" "$(OutDir)Shaders\CubeTableVS.h" "$(OutDir)Shaders\CubeTablePS.h" g_CubeTableVS g_CubeTablePS 6_0</Command>
-      <Outputs>$(OutDir)Shaders\CubeTableVS.h;$(OutDir)Shaders\CubeTablePS.h</Outputs>
-      <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd</AdditionalInputs>
-      <Message>Compiling Shaders\CubeTable.hlsl with dxc (Shader Model 6.0, unbounded SRV table)</Message>
+      <!-- Both variants are produced by the same item on purpose: 02_RHI needs
+           four headers, and a second CustomBuild item has already proven able to
+           "succeed" without writing its outputs. One command, one checkpoint. -->
+      <Command>"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\Cube.hlsl" "$(OutDir)Shaders\CubeVS.h" "$(OutDir)Shaders\CubePS.h" g_CubeVS g_CubePS 6_6
+"$(SolutionDir)Tools\CompileShaders.cmd" "$(ProjectDir)Shaders\CubeTable.hlsl" "$(OutDir)Shaders\CubeTableVS.h" "$(OutDir)Shaders\CubeTablePS.h" g_CubeTableVS g_CubeTablePS 6_0</Command>
+      <Outputs>$(OutDir)Shaders\CubeVS.h;$(OutDir)Shaders\CubePS.h;$(OutDir)Shaders\CubeTableVS.h;$(OutDir)Shaders\CubeTablePS.h</Outputs>
+      <AdditionalInputs>$(SolutionDir)Tools\CompileShaders.cmd;$(ProjectDir)Shaders\CubeTable.hlsl</AdditionalInputs>
+      <Message>Compiling Shaders\Cube.hlsl (SM 6.6, direct heap indexing) and Shaders\CubeTable.hlsl (SM 6.0, unbounded SRV table)</Message>
     </CustomBuild>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -161,7 +161,15 @@ namespace VZ
 
         void RhiDevice::QueryCapabilities() noexcept
         {
-            m_Capabilities = DeviceCapabilities{};
+            // Reset to the D3D12 baseline explicitly, field by field: the CI toolset
+            // rejects the `member = Type{}` form here (C3321), and there is nothing
+            // to gain from arguing with a compiler about aggregate initialisation.
+            m_Capabilities.ShaderModelMajor = 5;
+            m_Capabilities.ShaderModelMinor = 1;
+            m_Capabilities.ResourceBindingTier = 1;
+            m_Capabilities.DirectHeapIndexing = false;
+            m_Capabilities.DescriptorTable = false;
+
             if (m_Device == nullptr) return;
 
             // ---- shader model -------------------------------------------------
@@ -176,7 +184,7 @@ namespace VZ
             bool shaderModelKnown = false;
             for (u32 minor = 7u; !shaderModelKnown && (minor <= 7u); --minor)
             {
-                D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {};
+                D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{};
                 shaderModel.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(0x60u + minor);
 
                 if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,
