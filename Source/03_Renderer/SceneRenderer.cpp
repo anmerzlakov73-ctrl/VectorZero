@@ -471,32 +471,32 @@ namespace VZ
         if (!m_VisibleList.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
                                       L"VectorZero Visible List"))
         {
-            return WriteDiagnostic("visible index buffer creation failed", nullptr);
+            return FailIndirect(device, "visible index buffer creation failed");
         }
 
         // The vertex shader reads the compacted list through this slot.
         m_VisibleSlot = m_Bindless.CreateRawBufferSrv(m_VisibleList);
         if (m_VisibleSlot == Rhi::BindlessHeap::kInvalidSlot)
         {
-            return WriteDiagnostic("bindless SRV for the visible list failed", nullptr);
+            return FailIndirect(device, "bindless SRV for the visible list failed");
         }
 
         if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COMMON,
                                   L"VectorZero Cull Counter"))
         {
-            return WriteDiagnostic("cull counter creation failed", nullptr);
+            return FailIndirect(device, "cull counter creation failed");
         }
 
         m_CounterUavSlot = m_Bindless.CreateRawBufferUav(m_Counter);
         if (m_CounterUavSlot == Rhi::BindlessHeap::kInvalidSlot)
         {
-            return WriteDiagnostic("bindless UAV for the cull counter failed", nullptr);
+            return FailIndirect(device, "bindless UAV for the cull counter failed");
         }
 
         if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
                                    L"VectorZero Draw Arguments"))
         {
-            return WriteDiagnostic("indirect argument buffer creation failed", nullptr);
+            return FailIndirect(device, "indirect argument buffer creation failed");
         }
 
         // A DRAW command signature: one argument, D3D12_DRAW_ARGUMENTS (16 bytes).
@@ -514,7 +514,7 @@ namespace VZ
             (m_CommandSignature == nullptr))
         {
             m_CommandSignature = nullptr;
-            return WriteDiagnostic("CreateCommandSignature(DRAW) failed", nullptr);
+            return FailIndirect(device, "CreateCommandSignature(DRAW) failed");
         }
         (void)m_CommandSignature->SetName(L"VectorZero Draw Signature");
 
@@ -542,7 +542,7 @@ namespace VZ
             (m_StatsBuffer == nullptr))
         {
             m_StatsBuffer = nullptr;
-            return WriteDiagnostic("telemetry readback buffer creation failed", nullptr);
+            return FailIndirect(device, "telemetry readback buffer creation failed");
         }
 
         return true;
@@ -592,6 +592,19 @@ namespace VZ
         m_LastStage = InitStage::Count;
         m_Diagnostic[0] = '\0';
         m_Device = nullptr;
+    }
+
+    // Failure path for the indirect-resource creation: the D3D12 debug layer
+    // usually knows exactly what was refused, and "creation failed" never explained
+    // anything.
+    bool SceneRenderer::FailIndirect(Rhi::RhiDevice& device, const char* message) noexcept
+    {
+#if defined(_MSC_VER) && defined(_DEBUG)
+        DumpDebugLayerMessages(device.Device());
+#else
+        (void)device;
+#endif
+        return WriteDiagnostic(message, nullptr);
     }
 
     bool SceneRenderer::ClearIndirectData(ID3D12GraphicsCommandList* commandList) noexcept

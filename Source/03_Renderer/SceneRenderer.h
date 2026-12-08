@@ -216,6 +216,9 @@ namespace VZ
         // list, no fence.
         bool ClearIndirectData(ID3D12GraphicsCommandList* commandList) noexcept;
 
+        // Writes the diagnostic and, in a debug build, dumps the debug layer.
+        bool FailIndirect(Rhi::RhiDevice& device, const char* message) noexcept;
+
         bool WriteDiagnostic(const char* prefix, const char* detail) noexcept;
 
         Rhi::RhiDevice* m_Device = nullptr;         // borrowed
