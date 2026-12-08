@@ -214,12 +214,14 @@ namespace VZ
                 // Eight slots per row with a 48-80 m half-extent overlap, so the row
                 // reads as a wall and not as a row of separate blocks. Both the slot
                 // and the row come straight from the hash: no state, no ordering.
-                const u32 slot = static_cast<u32>((h1 >> 24) % 8u);
-                const u32 row = static_cast<u32>((h1 >> 16) % 2u);
+                // Named wallSlot, not slot: this function already has a `Slot& slot`,
+                // and shadowing it is a /W4 warning in a module that builds with /WX.
+                const u32 wallSlot = static_cast<u32>((h1 >> 24) % 8u);
+                const u32 wallRow = static_cast<u32>((h1 >> 16) % 2u);
                 const f64 step = kChunkSizeMeters / 8.0;
 
-                x = originX + ((static_cast<f64>(slot) + 0.5) * step);
-                z = originZ + (kChunkSizeMeters * ((row == 0u) ? 0.35 : 0.65));
+                x = originX + ((static_cast<f64>(wallSlot) + 0.5) * step);
+                z = originZ + (kChunkSizeMeters * ((wallRow == 0u) ? 0.35 : 0.65));
                 scale = 24.0f + static_cast<f32>(Unit(h2) * 12.0);          // 48-72 m wide
                 color = kColorWall;
             }

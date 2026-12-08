@@ -81,7 +81,7 @@ namespace VZ
         // The build reads the level below through a typed UAV load, which is an
         // optional D3D12 capability (WARP and every desktop part of the last decade
         // have it). Checking it here turns a device removal into one sentence.
-        D3D12_FEATURE_DATA_FORMAT_INFO formatInfo{};
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT formatInfo{};
         formatInfo.Format = DXGI_FORMAT_R32_FLOAT;
         if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &formatInfo,
                                                   sizeof(formatInfo))) &&
