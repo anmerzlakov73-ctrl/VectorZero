@@ -2,8 +2,11 @@
 #include "01_Core/Containers/FlatHashMap.h"
 #include "01_Core/Containers/HandleArray.h"
 #include "01_Core/Memory/ArenaAllocator.h"
+#include "01_Core/Platform/Window.h"
 #include "01_Core/Telemetry/Timer.h"
 #include "01_Core/Threading/JobSystem.h"
+#include "02_RHI/RhiDevice.h"
+#include "02_RHI/RhiSwapChain.h"
 
 namespace
 {
@@ -268,5 +271,55 @@ int WINAPI wWinMain(
 
     if (!arena.Owns(g_ArenaMemory)) return 5;
 
-    return 0;
+    // --- Platform window + DirectX 12 render loop -----------------------------
+    // The real runtime: a 1280x720 window whose client area is cleared to black
+    // by a triple-buffered flip-model swap chain until the user closes it.
+    VZ::WindowDesc windowDesc;
+    windowDesc.Title = L"VectorZero - 01_Core + 02_RHI";
+    windowDesc.Width = 1280;
+    windowDesc.Height = 720;
+
+    VZ::Window window;
+    if (!window.Create(windowDesc)) return 40;
+
+    Rhi::RhiDevice rhiDevice;
+    if (!rhiDevice.Initialize())                       // hardware GPU, else WARP
+    {
+        window.Destroy();
+        return 41;
+    }
+
+    Rhi::RhiSwapChain swapChain;
+    if (!swapChain.Initialize(rhiDevice, window.NativeHandle(), window.ClientWidth(), window.ClientHeight()))
+    {
+        rhiDevice.Shutdown();
+        window.Destroy();
+        return 42;
+    }
+
+    const f32 clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    bool presented = true;
+
+    while (window.PumpMessages())
+    {
+        // Minimised or zero-sized client area: nothing to present, do not spin.
+        if (window.IsMinimized() || (window.ClientWidth() == 0u) || (window.ClientHeight() == 0u))
+        {
+            Sleep(16);
+            continue;
+        }
+
+        if (!swapChain.ClearAndPresent(clearColor))
+        {
+            presented = false;
+            break;
+        }
+    }
+
+    swapChain.WaitForGpu();     // flush before tearing the objects down
+    swapChain.Shutdown();
+    rhiDevice.Shutdown();
+    window.Destroy();
+
+    return presented ? 0 : 43;
 }
