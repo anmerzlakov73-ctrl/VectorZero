@@ -60,18 +60,26 @@ jobs:
           exit 1
         }
 
-        & $cooker (Join-Path $env:GITHUB_WORKSPACE "Assets/Shaders") (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") 2>&1 |
-          ForEach-Object { Write-Host $_ }
-        if ($LASTEXITCODE -ne 0) {
+        $cookerOutput = & $cooker (Join-Path $env:GITHUB_WORKSPACE "Assets/Shaders") (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") 2>&1
+        $cookerCode = $LASTEXITCODE
+        $cookerLines = @($cookerOutput | ForEach-Object { "$_" })
+        foreach ($line in $cookerLines) { Write-Host $line }
+
+        if ($cookerCode -ne 0) {
+          # Re-emit the tool's own diagnostics as annotations: the job log is not
+          # always reachable, and "exit 3" alone never explained a shader error.
+          foreach ($line in ($cookerLines | Select-Object -First 10)) { Write-Host "::error::$line" }
+        }
+        if ($cookerCode -ne 0) {
           # 1 usage, 2 dxcompiler.dll not found, 3 compile failure, 4 file system
-          $reason = switch ($LASTEXITCODE) {
+          $reason = switch ($cookerCode) {
             1 { 'usage' }
             2 { 'dxcompiler.dll could not be found or loaded' }
             3 { 'a shader failed to compile - the compiler output is above' }
             4 { 'file system failure' }
             default { 'unknown' }
           }
-          Write-Host "::error::AssetCooker failed with $LASTEXITCODE ($reason)"
+          Write-Host "::error::AssetCooker failed with $cookerCode ($reason)"
           exit 1
         }
 

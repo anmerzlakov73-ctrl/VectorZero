@@ -282,8 +282,14 @@ namespace
     }
 
     // Creates every missing component of the path, like `mkdir -p`.
+    //
+    // Windows needs this one component at a time, and the drive letter is not a
+    // directory: `CreateDirectoryW(L"D:")` fails with ACCESS_DENIED, which is why
+    // the colon is skipped rather than passed to the API.
     bool EnsureDirectory(const wchar_t* path) noexcept
     {
+        if ((path == nullptr) || (path[0] == L'\0')) return false;
+
         wchar_t partial[kMaxPath] = {};
         i32 length = 0;
 
@@ -292,9 +298,11 @@ namespace
             partial[length++] = path[i];
             partial[length] = L'\0';
 
-            const bool isSeparator = (path[i] == L'\\') || (path[i] == L'/');
-            const bool isDriveColon = (path[i] == L':');
-            if (!isSeparator && !isDriveColon && (path[i + 1] != L'\0')) continue;
+            if (path[i] == L':') continue;                              // drive letter
+            if ((path[i] != L'\\') && (path[i] != L'/')) continue;      // inside a component
+
+            // "D:\\" is the root of a drive: there is nothing to create.
+            if (length <= 3) continue;
 
             if (CreateDirectoryW(partial, nullptr) == FALSE)
             {
@@ -302,7 +310,16 @@ namespace
                 if ((error != ERROR_ALREADY_EXISTS) && (error != ERROR_PATH_NOT_FOUND)) return false;
             }
         }
-        return true;
+
+        // The leaf itself (the loop above only fires on separators).
+        while ((length > 0) && ((partial[length - 1] == L'\\') || (partial[length - 1] == L'/')))
+        {
+            partial[--length] = L'\0';
+        }
+        if (length == 0) return true;
+
+        if (CreateDirectoryW(partial, nullptr) != FALSE) return true;
+        return GetLastError() == ERROR_ALREADY_EXISTS;
     }
 
     // ---- text helpers --------------------------------------------------------
@@ -600,7 +617,7 @@ int main(int argc, char** argv)
     u64 manifestSize = 0;
     if (!ReadWholeFile(manifestPath, manifestText, manifestSize))
     {
-        Fail("cannot read the shader manifest", manifestPath);
+        Fail("cannot read the shader manifest (missing, or empty)", manifestPath);
         includeHandler->Release();
         compiler->Release();
         utils->Release();
