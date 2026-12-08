@@ -18,7 +18,15 @@
 // mesh pass.
 //
 // Both entry points are compiled from this file by 05_AssetCooker into
-// Assets/Cooked/Shaders/Cull.cs.dxil and CullArgs.cs.dxil.
+// Assets/Cooked/Shaders/Cull.cs.dxil and CullArgs.cs.dxil, both as cs_6_0.
+//
+// Why 6.0 and not 6.6: nothing in this file needs more. Root descriptors and root
+// constants are a D3D12 feature, not a shader-model one, there are no wave
+// intrinsics and no ResourceDescriptorHeap[] access. Targeting 6.0 keeps the blob
+// acceptable to every D3D12 runtime; a cs_6_6 blob is refused outright by a
+// device (or OS) that tops out lower, and the refusal is E_INVALIDARG - the same
+// code as a genuinely broken pipeline, which is a bad diagnostic to leave lying
+// around for a pass that gains nothing from it.
 //
 // Layouts are mirrored by 03_Renderer/GpuScene.h and 03_Renderer/CullPipeline.h;
 // keep them in sync.

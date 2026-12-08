@@ -23,7 +23,14 @@
 //
 // The two entry points are compiled from one HLSL file by 05_AssetCooker
 // (Cull.cs.dxil, CullArgs.cs.dxil), so a change to the culling rule cannot drift
-// between them.
+// between them. Both are cs_6_0 on purpose: root descriptors need no shader model
+// 6.6, and a lower target is accepted by more runtimes.
+//
+// Failure text is worth as much as the code here. CreateComputePipelineState
+// returns E_INVALIDARG for an unsupported blob, a mismatched blob and a driver
+// quirk alike, so Initialize() first reads the blob's own header (02_RHI/DxilInfo),
+// compares it with the device's shader model, and on refusal appends the debug
+// layer's explanation in a debug build.
 //
 
 namespace VZ
@@ -64,7 +71,9 @@ namespace VZ
 
         static constexpr u32 kRootConstantCount = 28;
 
-        static constexpr u32 kMaxErrorText = 512;
+        // 1 KiB: the failure text carries the HRESULT, the blob's shader model, the
+        // device's shader model and, in a debug build, the debug layer's own words.
+        static constexpr u32 kMaxErrorText = 1024;
 
         CullPipeline() noexcept = default;
         ~CullPipeline() noexcept { Shutdown(); }

@@ -30,7 +30,7 @@ msbuild ApexCore.sln /p:Configuration=Release /p:Platform=x64
 Build\Bin\Release\AssetCooker.exe Assets\Shaders Assets\Cooked\Shaders
 ```
 
-Инструмент компилирует каждый `.hlsl` в двух вариантах (Shader Model 6.6 и 6.0), пишет манифест и печатает `cooked N shader(s), M failed`. Шесть блобов — `Mesh.vs/ps`, `MeshTable.vs/ps`, `Cull.cs`, `CullArgs.cs` — обязательны: `06_GameRuntime` собирает их Pre-Build-событием (`CookShaders`), инкрементально, по списку `Inputs`/`Outputs`.
+Инструмент компилирует каждый `.hlsl` в профиле, указанном в манифесте, пишет манифест и печатает `cooked N shader(s), M failed`. Профили выбраны по минимуму: `Mesh.vs/ps` — SM 6.6 (нужен `ResourceDescriptorHeap`), `MeshTable.vs/ps` — SM 6.0 (переносимый вариант), `Cull.cs` и `CullArgs.cs` — **cs_6_0**, потому что отсечение живёт на root-дескрипторах и root-константах и ничего из 6.6 не использует, а `cs_6_0` (DXIL 1.0) принимает любой D3D12-runtime, тогда как `cs_6_6` более старые устройства отвергают с тем же `E_INVALIDARG`, что и настоящее повреждение пайплайна. Шесть блобов — `Mesh.vs/ps`, `MeshTable.vs/ps`, `Cull.cs`, `CullArgs.cs` — обязательны: `06_GameRuntime` собирает их Pre-Build-событием (`CookShaders`), инкрементально, по списку `Inputs`/`Outputs`.
 
 Поиск блобов в рантайме: переменная окружения `VZ_SHADER_DIR` → каталог exe → `<exe>\Shaders` → поиск вверх до `Assets\Cooked\Shaders` → текущий каталог.
 
@@ -70,7 +70,7 @@ VectorZero | 10,000 objects | 1 indirect draw | 0.35 ms | 2857 fps | 1,204 visib
 | 59 | корневая подпись и compute-PSO отсечения |
 | 60 | indirect-аргументы (visible list, counter, command signature) |
 
-Трасса старта печатается всегда (и в релизе) через `StartupTrace`, поэтому упавший прогон сам объясняет, где он остановился.
+Трасса старта печатается всегда (и в релизе) через `StartupTrace`, поэтому упавший прогон сам объясняет, где он остановился. Каждый загруженный DXIL-блоб объявляет себя строкой `blob Cull.cs.dxil: cs_6_0, 5504 bytes`, а отказ `CreateComputePipelineState` печатает HRESULT, модель шейдера самого блоба, модель шейдера устройства и — в `_DEBUG` — сообщения D3D12 Debug Layer (см. `02_RHI/DxilInfo.h`).
 
 ## CI
 
