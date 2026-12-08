@@ -70,8 +70,12 @@ namespace VZ
             bool IsValid() const noexcept { return m_PipelineState != nullptr; }
             ID3D12PipelineState* Get() const noexcept { return m_PipelineState; }
 
+            // HRESULT of the last CreateGraphicsPipelineState call (S_OK on success).
+            long LastResult() const noexcept { return m_LastResult; }
+
         private:
             ID3D12PipelineState* m_PipelineState = nullptr;
+            long                 m_LastResult = 0;
         };
     }
 }

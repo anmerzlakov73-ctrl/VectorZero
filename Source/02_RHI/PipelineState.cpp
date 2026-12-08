@@ -96,7 +96,8 @@ namespace VZ
                 pso.RTVFormats[0] = desc.RenderTargetFormat;
             }
 
-            if (FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_PipelineState))))
+            m_LastResult = static_cast<long>(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&m_PipelineState)));
+            if (FAILED(static_cast<HRESULT>(m_LastResult)))
             {
                 m_PipelineState = nullptr;
                 return false;

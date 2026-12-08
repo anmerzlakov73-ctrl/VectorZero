@@ -3,6 +3,12 @@
 #include "02_RHI/RhiDevice.h"
 #include "02_RHI/RhiSwapChain.h"
 #include "02_RHI/ShaderLibrary.h"
+#include "06_GameRuntime/StartupTrace.h"
+
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <windows.h>
+#include <d3d12sdklayers.h>
+#endif
 
 #include <cstring>
 
@@ -63,6 +69,50 @@ namespace VZ
 
         static_assert(sizeof(DemoRenderer::Vertex) == DemoRenderer::kVertexStride,
                       "Vertex struct must stay tightly packed at 24 bytes");
+
+#if defined(_MSC_VER) && defined(_DEBUG)
+        // Pulls the last few D3D12 debug-layer messages into the trace. Without it
+        // a failed CreateGraphicsPipelineState is just E_INVALIDARG and the reason
+        // ("shader model not supported", "root signature mismatch", ...) is lost.
+        void DumpDebugLayerMessages(ID3D12Device* device) noexcept
+        {
+            if (device == nullptr) return;
+
+            ID3D12InfoQueue* infoQueue = nullptr;
+            if (FAILED(device->QueryInterface(IID_PPV_ARGS(&infoQueue))) || (infoQueue == nullptr))
+            {
+                VZ::StartupTrace::Write(L"  (no D3D12 info queue: debug layer not enabled)\n");
+                return;
+            }
+
+            const UINT64 stored = infoQueue->GetNumStoredMessages();
+            VZ::StartupTrace::Write(L"  D3D12 debug layer messages:\n");
+
+            constexpr UINT64 kDumpLimit = 10;
+            const UINT64 first = (stored > kDumpLimit) ? (stored - kDumpLimit) : 0ull;
+
+            // Fixed buffer: messages are a few hundred bytes and the engine does not
+            // allocate on startup diagnostics.
+            alignas(16) static unsigned char messageBuffer[4096];
+
+            for (UINT64 index = first; index < stored; ++index)
+            {
+                SIZE_T size = 0;
+                if (FAILED(infoQueue->GetMessage(index, nullptr, &size)) || (size == 0)) continue;
+                if (size > sizeof(messageBuffer)) size = sizeof(messageBuffer);
+
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(messageBuffer);
+                if (FAILED(infoQueue->GetMessage(index, message, &size))) continue;
+                if (message->pDescription == nullptr) continue;
+
+                VZ::StartupTrace::WriteAscii("    ");
+                VZ::StartupTrace::WriteAscii(message->pDescription);
+                VZ::StartupTrace::WriteAscii("\n");
+            }
+
+            infoQueue->Release();
+        }
+#endif
     }
 
     bool DemoRenderer::Initialize(Rhi::RhiDevice& device, Rhi::RhiSwapChain& swapChain) noexcept
@@ -70,6 +120,11 @@ namespace VZ
         Shutdown();
 
         if (!device.IsValid() || !swapChain.IsValid()) return false;
+
+        // Every early return below records why, so the headless smoke run reports
+        // 50 + stage instead of a single opaque 45.
+        m_LastStage = InitStage::Shaders;
+        VZ::StartupTrace::Write(L"  stage 50: embedded DXIL\n");
         if (!Rhi::ShaderLibrary::IsValid()) return false;      // dxc build step did not run
 
         m_Device = &device;
@@ -79,9 +134,13 @@ namespace VZ
         if (d3dDevice == nullptr) return false;
 
         // ---- bindless heap: the only descriptor heap the draw path touches ----
+        m_LastStage = InitStage::BindlessHeap;
+        VZ::StartupTrace::Write(L"  stage 51: bindless descriptor heap\n");
         if (!m_Bindless.Initialize(d3dDevice, 64, L"VectorZero Bindless Heap")) return false;
 
         // ---- root signature: b0 root constants + b1 root CBV ------------------
+        m_LastStage = InitStage::RootSignature;
+        VZ::StartupTrace::Write(L"  stage 52: root signature\n");
         if (!m_RootSignature.Initialize(d3dDevice, kRootConstantCount, true, L"VectorZero Root Signature"))
         {
             return false;
@@ -100,31 +159,58 @@ namespace VZ
         pipelineDesc.CullMode = D3D12_CULL_MODE_NONE;
         pipelineDesc.DepthEnable = true;
 
+        m_LastStage = InitStage::PipelineState;
+        VZ::StartupTrace::Write(L"  stage 53: graphics pipeline state\n");
         if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc, L"VectorZero Cube PSO"))
         {
+            VZ::StartupTrace::WriteHex(L"  CreateGraphicsPipelineState hresult=",
+                                       static_cast<unsigned long>(m_PipelineState.LastResult()));
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
             return false;
         }
 
         // ---- upload ring: per-frame matrices ---------------------------------
+        m_LastStage = InitStage::UploadRing;
+        VZ::StartupTrace::Write(L"  stage 54: upload ring\n");
         if (!m_UploadRing.Initialize(d3dDevice, 1ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
 
         // ---- cube vertices: default heap, filled once -------------------------
-        if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Cube Vertices"))
+        m_LastStage = InitStage::VertexBuffer;
+        VZ::StartupTrace::Write(L"  stage 55: cube vertex buffer\n");
+        // COMMON, not COPY_DEST: a buffer is created in COMMON regardless, and
+        // UploadSync() transitions it to a shader-read state once the copy lands.
+        if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COMMON, L"VectorZero Cube Vertices"))
         {
             return false;
         }
+        m_LastStage = InitStage::VertexUpload;
+        VZ::StartupTrace::Write(L"  stage 56: cube vertex upload (blocking copy)\n");
         if (!m_CubeVertices.UploadSync(d3dDevice,
                                        device.CommandQueue(),
                                        kCubeVertices,
                                        kVertexBufferSize,
                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
         {
+            VZ::StartupTrace::Write(L"  vertex upload failed at step ");
+            VZ::StartupTrace::WriteHex(L"", static_cast<unsigned long>(m_CubeVertices.LastUploadStep()));
+            VZ::StartupTrace::WriteHex(L"  detail=", static_cast<unsigned long>(m_CubeVertices.LastUploadResult()));
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
             return false;
         }
 
         // ---- bindless slot for the vertex buffer ------------------------------
+        m_LastStage = InitStage::Descriptor;
+        VZ::StartupTrace::Write(L"  stage 57: bindless SRV for the vertex buffer\n");
         m_VertexSlot = m_Bindless.CreateRawBufferSrv(m_CubeVertices);
-        return IsValid();
+        if (!IsValid()) return false;
+
+        m_LastStage = InitStage::Count;
+        VZ::StartupTrace::Write(L"  pipeline ready\n");
+        return true;
     }
 
     void DemoRenderer::Shutdown() noexcept
@@ -154,6 +240,7 @@ namespace VZ
         // Recycle the oldest ring segment (its frame is done) before writing.
         m_UploadRing.BeginFrame(m_SwapChain->CompletedFenceValue());
 
+        VZ::StartupTrace::Write(L"  frame: begin\n");
         ID3D12GraphicsCommandList* commandList = m_SwapChain->BeginFrame(clearColor);
         if (commandList == nullptr) return false;
 
@@ -182,7 +269,9 @@ namespace VZ
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         commandList->DrawInstanced(kVertexCount, 1, 0, 0);
 
+        VZ::StartupTrace::Write(L"  frame: draw recorded, presenting\n");
         const bool presented = m_SwapChain->EndFrame();
+        VZ::StartupTrace::Write(presented ? L"  frame: presented\n" : L"  frame: present FAILED\n");
         m_UploadRing.EndFrame(m_SwapChain->LastSignalledFenceValue());
         return presented;
     }

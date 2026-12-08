@@ -11,10 +11,132 @@
 #include "02_RHI/RhiSwapChain.h"
 
 #include "06_GameRuntime/DemoRenderer.h"
+#include "06_GameRuntime/StartupTrace.h"
 #include "06_GameRuntime/FlyCamera.h"
 
 namespace
 {
+    // ---- Launch options ------------------------------------------------------
+    // The default launch has to be a playable application: a visible window that
+    // renders until the user closes it. Anything that exits earlier is opt-in.
+    struct LaunchOptions
+    {
+        bool SmokeTest = false;         // --smoke: present one frame, then exit 0
+        VZ::u32 SmokeFrameCount = 1;
+    };
+
+    // Case-insensitive comparison of a fixed number of wide characters. Avoids
+    // <cwchar>/_wcsicmp so nothing platform-specific leaks into the entry point.
+    bool EqualsNoCase(const wchar_t* left, const wchar_t* right, VZ::usize count) noexcept
+    {
+        for (VZ::usize i = 0; i < count; ++i)
+        {
+            wchar_t a = left[i];
+            wchar_t b = right[i];
+            if ((a >= L'A') && (a <= L'Z')) a = static_cast<wchar_t>(a - L'A' + L'a');
+            if ((b >= L'A') && (b <= L'Z')) b = static_cast<wchar_t>(b - L'A' + L'a');
+            if (a != b) return false;
+        }
+        return true;
+    }
+
+    // True when `commandLine` contains `argument` as a whole token.
+    bool HasArgument(const wchar_t* commandLine, const wchar_t* argument) noexcept
+    {
+        if ((commandLine == nullptr) || (argument == nullptr) || (*argument == L'\0')) return false;
+
+        VZ::usize argumentLength = 0;
+        while (argument[argumentLength] != L'\0') ++argumentLength;
+
+        for (VZ::usize i = 0; commandLine[i] != L'\0'; ++i)
+        {
+            const bool atBoundary = (i == 0)
+                || (commandLine[i - 1] == L' ')
+                || (commandLine[i - 1] == L'\t')
+                || (commandLine[i - 1] == L'"');
+            if (!atBoundary) continue;
+            if (!EqualsNoCase(&commandLine[i], argument, argumentLength)) continue;
+
+            const wchar_t next = commandLine[i + argumentLength];
+            if ((next == L'\0') || (next == L' ') || (next == L'\t') || (next == L'"')) return true;
+        }
+        return false;
+    }
+
+    LaunchOptions ParseLaunchOptions(const wchar_t* commandLine) noexcept
+    {
+        LaunchOptions options;
+        options.SmokeTest = HasArgument(commandLine, L"--smoke");
+        return options;
+    }
+
+    // ---- Startup diagnostics ------------------------------------------------
+    // A /SUBSYSTEM:WINDOWS process has no console, so a failure would otherwise be
+    // a silent non-zero exit. These helpers make the reason visible: an error box
+    // for the interactive run and OutputDebugString for everyone (the VS Output
+    // window shows it). The dialog is suppressed for --smoke, where a modal box
+    // would hang an automated run.
+    void AppendText(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, const wchar_t* text) noexcept
+    {
+        if ((buffer == nullptr) || (text == nullptr) || (capacity == 0u)) return;
+        for (VZ::u32 i = 0; (text[i] != L'\0') && ((length + 1u) < capacity); ++i) buffer[length++] = text[i];
+        buffer[length] = L'\0';
+    }
+
+    void AppendUnsigned(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, VZ::u32 value) noexcept
+    {
+        wchar_t digits[10] = {};
+        VZ::u32 count = 0;
+        do
+        {
+            digits[count] = static_cast<wchar_t>(L'0' + static_cast<wchar_t>(value % 10u));
+            ++count;
+            value /= 10u;
+        }
+        while ((value != 0u) && (count < 10u));
+
+        while ((count > 0u) && ((length + 1u) < capacity))
+        {
+            --count;
+            buffer[length] = digits[count];
+            ++length;
+        }
+        buffer[length] = L'\0';
+    }
+
+    void AppendSigned(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, VZ::i32 value) noexcept
+    {
+        if (value < 0)
+        {
+            AppendText(buffer, capacity, length, L"-");
+            AppendUnsigned(buffer, capacity, length, static_cast<VZ::u32>(-static_cast<VZ::i64>(value)));
+        }
+        else
+        {
+            AppendUnsigned(buffer, capacity, length, static_cast<VZ::u32>(value));
+        }
+    }
+
+    // Reports a startup/render failure: always to the debugger, and as a message
+    // box in the interactive run.
+    void ReportFatal(const wchar_t* stage, VZ::i32 code, bool showDialog) noexcept
+    {
+        VZ::StartupTrace::Write(L"VectorZero: FAILED ");
+        VZ::StartupTrace::Write(stage);
+        VZ::StartupTrace::Write(L"\n");
+
+        if (!showDialog) return;
+
+        wchar_t message[320] = {};
+        VZ::u32 length = 0;
+        AppendText(message, 320, length, L"VectorZero could not start the render loop.\r\n\r\nStage: ");
+        AppendText(message, 320, length, stage);
+        AppendText(message, 320, length, L"\r\nExit code: ");
+        AppendSigned(message, 320, length, code);
+        AppendText(message, 320, length, L"\r\n\r\nThe Output window of the debugger carries the same information.");
+        (void)MessageBoxW(nullptr, message, L"VectorZero", MB_OK | MB_ICONERROR);
+    }
+
     // ---- 01_Core smoke tests (return 0 on success, non-zero error code) ----
 
     // Payload of the HandleArray test.
@@ -227,6 +349,11 @@ int WINAPI wWinMain(
     _In_ PWSTR pCmdLine,
     _In_ int nCmdShow)
 {
+    // Installed before anything else: the trace file and the crash filter are
+    // what make a headless launch diagnosable at all.
+    VZ::StartupTrace::SetLogFileFromEnvironment();
+    VZ::StartupTrace::InstallCrashHandler();
+    VZ::StartupTrace::Write(L"VectorZero: winmain entered\n");
     (void)hInstance;
     (void)hPrevInstance;
     (void)pCmdLine;
@@ -238,6 +365,7 @@ int WINAPI wWinMain(
     // Dispatch N jobs, each incrementing a shared atomic counter and releasing a
     // JobCounter. After Wait() the counter must be exactly N with zero lost
     // updates (validates the lock-free queue + worker pool end to end).
+    VZ::StartupTrace::Write(L"selftest: job system\n");
     if (!JobSystem::Initialize())
         return 1;
 
@@ -245,6 +373,13 @@ int WINAPI wWinMain(
     VZ_CACHE_ALIGN i32 sharedSum = 0;
     JobCounter counter;
     counter.Add(kJobCount);
+
+    // The queue is bounded (4096 slots), so a tight submit loop outruns the
+    // workers on a small machine and Submit reports "full". Retrying is the
+    // documented backpressure path - dropping the submission would leave the
+    // counter (already armed with kJobCount) waiting for a job that never runs.
+    constexpr i64 kSubmitSpinBudget = 200000000;
+    i64 submitSpins = 0;
 
     for (i32 i = 0; i < kJobCount; ++i)
     {
@@ -255,7 +390,13 @@ int WINAPI wWinMain(
         };
         job.Data = &sharedSum;
         job.Counter = &counter;
-        JobSystem::Submit(job);
+
+        while (!JobSystem::Submit(job))
+        {
+            if (++submitSpins > kSubmitSpinBudget) return 6;   // pool is not draining
+            YieldProcessor();
+            if ((submitSpins & 0xFF) == 0) SwitchToThread();
+        }
     }
 
     counter.Wait();
@@ -267,6 +408,7 @@ int WINAPI wWinMain(
     // --- Containers + Telemetry smoke test ------------------------------------
     // One arena feeds both containers; it owns no memory itself and is never
     // new/delete'd - the static block above is the whole backing store.
+    VZ::StartupTrace::Write(L"selftest: containers and telemetry\n");
     ArenaAllocator arena(g_ArenaMemory, sizeof(g_ArenaMemory));
     if (!arena.IsInitialized()) return 4;
 
@@ -276,41 +418,61 @@ int WINAPI wWinMain(
 
     if (!arena.Owns(g_ArenaMemory)) return 5;
 
+    // --- Launch options -------------------------------------------------------
+    // No arguments: a visible window running the bindless vertex-pulling cube
+    // until the user closes it. `--smoke`: one frame, no window on screen, exit 0
+    // - the automation path (and the only way to leave the loop early).
+    const LaunchOptions options = ParseLaunchOptions(pCmdLine);
+    const bool interactive = !options.SmokeTest;
+
     // --- Platform window + DirectX 12 render loop -----------------------------
-    // The real runtime: a 1280x720 window driving a bindless, vertex-pulling
-    // pipeline that draws a spinning cube, with a free-flying camera controlled
-    // by WASD/QE + the mouse (Raw Input). Closes on Escape or the title bar X.
     VZ::WindowDesc windowDesc;
     windowDesc.Title = L"VectorZero - bindless DX12 cube (WASD/QE + mouse, Esc to quit)";
     windowDesc.Width = 1280;
     windowDesc.Height = 720;
+    windowDesc.Visible = interactive;      // --smoke still needs an HWND, not a visible window
 
+    VZ::StartupTrace::Write(L"selftest: done\n");
+    VZ::StartupTrace::Write(L"VectorZero: creating the window\n");
     VZ::Window window;
-    if (!window.Create(windowDesc)) return 40;
+    if (!window.Create(windowDesc))
+    {
+        ReportFatal(L"window creation (RegisterClassExW / CreateWindowExW)", 40, interactive);
+        return 40;
+    }
+
+    // The whole point of the default launch: a window the user can see. CI asserts
+    // this line, so "it exited without showing anything" cannot come back silently.
+    VZ::StartupTrace::Write(window.IsVisible() ? L"window: visible\n" : L"window: NOT visible\n");
 
     // Input needs the HWND for Raw Input, and the window forwards every message
     // to it (keyboard, mouse buttons, WM_INPUT).
     VZ::Input input;
     if (!input.Initialize(window.NativeHandle()))
     {
+        ReportFatal(L"input initialisation (Raw Input registration)", 44, interactive);
         window.Destroy();
         return 44;
     }
     window.AttachInput(&input);
-    input.SetMouseLook(true);          // hide the cursor, keep it on the window
+    if (interactive) input.SetMouseLook(true);     // hide the cursor, keep it on the window
 
+    VZ::StartupTrace::Write(L"VectorZero: creating the D3D12 device\n");
     Rhi::RhiDevice rhiDevice;
-    if (!rhiDevice.Initialize())                       // hardware GPU, else WARP
+    if (!rhiDevice.Initialize())                   // hardware GPU, else WARP
     {
+        ReportFatal(L"Direct3D 12 device creation", 41, interactive);
         window.AttachInput(nullptr);
         input.Shutdown();
         window.Destroy();
         return 41;
     }
 
+    VZ::StartupTrace::Write(L"VectorZero: creating the swap chain\n");
     Rhi::RhiSwapChain swapChain;
     if (!swapChain.Initialize(rhiDevice, window.NativeHandle(), window.ClientWidth(), window.ClientHeight()))
     {
+        ReportFatal(L"swap chain creation", 42, interactive);
         rhiDevice.Shutdown();
         window.AttachInput(nullptr);
         input.Shutdown();
@@ -318,16 +480,26 @@ int WINAPI wWinMain(
         return 42;
     }
 
+    // A hidden window is never composited, so waiting for a vblank could block
+    // forever: the automated run presents without synchronisation.
+    if (!interactive) swapChain.SetVsyncEnabled(false);
+
+    VZ::StartupTrace::Write(L"VectorZero: creating the bindless cube pipeline\n");
     VZ::DemoRenderer renderer;
     if (!renderer.Initialize(rhiDevice, swapChain))
     {
+        const VZ::u32 failureCode = renderer.LastExitCode();     // 50 + InitStage
+        ReportFatal(L"cube pipeline creation (50 shaders, 51 heap, 52 root sig, "
+                    L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptor)",
+                    static_cast<VZ::i32>(failureCode),
+                    interactive);
         swapChain.WaitForGpu();
         swapChain.Shutdown();
         rhiDevice.Shutdown();
         window.AttachInput(nullptr);
         input.Shutdown();
         window.Destroy();
-        return 45;
+        return static_cast<int>(failureCode);
     }
 
     VZ::FlyCameraDesc cameraDesc;
@@ -337,18 +509,60 @@ int WINAPI wWinMain(
     VZ::FlyCamera camera;
     camera.Initialize(cameraDesc);
 
+    // ---- keyboard self-check (automation path only) --------------------------
+    // Posts real WM_KEYDOWN / WM_KEYUP messages, so the whole chain is covered:
+    // window procedure -> Input -> FlyCamera. Mouse look arrives through Raw
+    // Input, which cannot be synthesised, so that half is only covered by an
+    // interactive run.
+    if (!interactive)
+    {
+        VZ::StartupTrace::Write(L"input: posting W to the window\n");
+
+        const VZ::Vec3 before = camera.Position();
+        HWND hwnd = static_cast<HWND>(window.NativeHandle());
+
+        (void)PostMessageW(hwnd, WM_KEYDOWN, static_cast<WPARAM>('W'), 0);
+        for (int pump = 0; pump < 4; ++pump) (void)window.PumpMessages();
+
+        camera.Update(input, 1.0f / 60.0f);
+        const VZ::Vec3 after = camera.Position();
+
+        (void)PostMessageW(hwnd, WM_KEYUP, static_cast<WPARAM>('W'), 0);
+        for (int pump = 0; pump < 4; ++pump) (void)window.PumpMessages();
+        input.EndFrame();
+
+        const VZ::Vec3 moved = after - before;
+        if (moved.LengthSq() <= 0.0f)
+        {
+            VZ::StartupTrace::Write(L"input: FAILED - W did not move the camera\n");
+            swapChain.WaitForGpu();
+            swapChain.Shutdown();
+            rhiDevice.Shutdown();
+            window.AttachInput(nullptr);
+            input.Shutdown();
+            window.Destroy();
+            return 47;
+        }
+
+        VZ::StartupTrace::Write(L"input: keyboard W moved the camera forward\n");
+    }
+
     VZ::Timer frameTimer;
     frameTimer.Start();
 
     const f32 clearColor[4] = { 0.04f, 0.05f, 0.07f, 1.0f };   // dark blue-grey
     f32 cubeAngle = 0.0f;
+    VZ::u32 framesPresented = 0;
     bool presented = true;
+
+    VZ::StartupTrace::Write(L"VectorZero: entering the render loop\n");
 
     while (window.PumpMessages())
     {
         // Minimised or zero-sized client area: nothing to present, do not spin.
         if (window.IsMinimized() || (window.ClientWidth() == 0u) || (window.ClientHeight() == 0u))
         {
+            input.EndFrame();          // drop this frame's edges/deltas
             Sleep(16);
             continue;
         }
@@ -357,12 +571,14 @@ int WINAPI wWinMain(
         // teleport the camera across the map.
         const f32 deltaSeconds = VZ::Math::Clamp(static_cast<f32>(frameTimer.RestartSeconds()), 0.0f, 0.1f);
 
+        // --- camera: WASD/QE + Raw Input mouse look ---
         camera.Update(input, deltaSeconds);
 
         const f32 aspect = static_cast<f32>(window.ClientWidth()) / static_cast<f32>(window.ClientHeight());
         const VZ::Mat4 viewProjection = camera.ViewProjection(aspect);
 
-        cubeAngle += deltaSeconds * 0.6f;              // one revolution per ~10s
+        // --- spinning cube: one revolution per ~10 s ---
+        cubeAngle += deltaSeconds * 0.6f;
         const VZ::Mat4 world = VZ::Mat4::RotationY(cubeAngle) * VZ::Mat4::RotationX(cubeAngle * 0.35f);
 
         VZ::DemoRenderer::FrameMatrices matrices{};
@@ -372,15 +588,26 @@ int WINAPI wWinMain(
             matrices.World[i] = world.m[i];
         }
 
+        // --- bindless vertex-pulling draw + present ---
         if (!renderer.RenderFrame(clearColor, matrices))
         {
             presented = false;
             break;
         }
+        ++framesPresented;
 
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
         input.EndFrame();
+
+        // The single legitimate early exit: an automated one-frame run.
+        if (options.SmokeTest && (framesPresented >= options.SmokeFrameCount))
+        {
+            VZ::StartupTrace::Write(L"VectorZero: --smoke presented its frame, exiting\n");
+            break;
+        }
     }
+
+    VZ::StartupTrace::Write(L"VectorZero: leaving the render loop\n");
 
     renderer.Shutdown();
     swapChain.WaitForGpu();     // flush before tearing the objects down
@@ -391,5 +618,19 @@ int WINAPI wWinMain(
     input.Shutdown();
     window.Destroy();
 
-    return presented ? 0 : 43;
+    if (!presented)
+    {
+        ReportFatal(L"frame presentation (Present failed)", 43, interactive);
+        return 43;
+    }
+
+    // Exit code 0 must mean "the user closed a working window" (or --smoke ran).
+    // Anything else is a bug worth surfacing instead of a silent success.
+    if (interactive && (framesPresented == 0u))
+    {
+        ReportFatal(L"the message loop exited before the first frame was presented", 46, interactive);
+        return 46;
+    }
+
+    return 0;
 }

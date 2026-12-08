@@ -50,6 +50,133 @@ jobs:
         & msbuild @msbuildArgs 2>&1 | Tee-Object -FilePath $log
         exit $LASTEXITCODE
 
+    # Runtime check: the engine is not only compiled but actually started. The
+    # window stays off-screen (--smoke) and the process has to present exactly one
+    # bindless cube frame on whatever adapter is available (WARP on a runner) and
+    # exit 0. A timeout guards against a hung message loop.
+    - name: Run smoke test (--smoke, one frame)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        if (-not (Test-Path $exe)) {
+          Write-Host "::error::expected executable not found: $exe"
+          exit 1
+        }
+
+        $stdout = "smoke-${{ matrix.configuration }}-stdout.txt"
+        $stderr = "smoke-${{ matrix.configuration }}-stderr.txt"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "smoke-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke' -PassThru `
+          -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+
+        if (-not $process.WaitForExit(120000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke did not finish within 120 s (hung render loop?). trace: $partial"
+          exit 1
+        }
+
+        # The engine traces its startup stages to stderr, which is the only channel
+        # a /SUBSYSTEM:WINDOWS process has when nothing is visible.
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        } elseif (Test-Path $stderr) {
+          $trace = ((Get-Content $stderr) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+        }
+
+        $code = $process.ExitCode
+        if ($code -ne 0) {
+          $hint = switch ($code) {
+            40 { 'window creation' }
+            41 { 'D3D12 device creation' }
+            42 { 'swap chain creation' }
+            43 { 'present' }
+            44 { 'input initialisation' }
+            50 { 'embedded DXIL missing (dxc step)' }
+            51 { 'bindless descriptor heap' }
+            52 { 'root signature' }
+            53 { 'graphics pipeline state (SM 6.6 / bindless support?)' }
+            54 { 'upload ring' }
+            55 { 'vertex buffer' }
+            56 { 'vertex upload' }
+            57 { 'bindless SRV' }
+            46 { 'message loop exited before the first frame' }
+            47 { 'keyboard self-check (W did not move the camera)' }
+            default { 'unknown stage' }
+          }
+          Write-Host "::error::--smoke exited with code $code ($hint). trace: $trace"
+          exit 1
+        }
+        Write-Host "--smoke OK: one frame presented, exit 0. trace: $trace"
+
+    # The default launch is the actual product: no arguments must mean a visible
+    # window running the loop until the user closes it. That cannot be asserted by
+    # waiting for an exit code - the process is supposed to keep running - so the
+    # step watches it for a few seconds and then reads the trace it wrote.
+    - name: Run interactive loop (no arguments, must stay alive)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "interactive-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -PassThru `
+          -RedirectStandardOutput "interactive-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "interactive-${{ matrix.configuration }}-stderr.txt"
+
+        # Long enough for the self-test, device creation and a few hundred frames.
+        Start-Sleep -Seconds 10
+
+        $exitedOnItsOwn = $process.HasExited
+        $exitCode = if ($exitedOnItsOwn) { $process.ExitCode } else { $null }
+        if (-not $exitedOnItsOwn) {
+          Stop-Process -Id $process.Id -Force
+          $process.WaitForExit()
+        }
+
+        $lines = @()
+        if (Test-Path $traceFile) {
+          $lines = @(Get-Content $traceFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        }
+        $trace = $lines -join ' || '
+
+        # The loop writes three lines per frame, so only the head (startup stages)
+        # and the tail (what it was doing when it stopped) are worth annotating.
+        $head = ($lines | Select-Object -First 30) -join ' || '
+        $tail = ($lines | Select-Object -Last 6) -join ' || '
+        $summary = "start: $head ... end: $tail"
+
+        $failures = @()
+        if ($exitedOnItsOwn) {
+          $failures += "the default launch exited by itself after < 10 s (code $exitCode) instead of running until the window is closed"
+        }
+        if ($trace -notmatch 'window: visible') {
+          $failures += 'the window was not visible (expected the trace line "window: visible")'
+        }
+        $presented = ([regex]::Matches($trace, 'frame: presented')).Count
+        if ($presented -lt 2) {
+          $failures += "only $presented frame(s) were presented in 10 s (expected a running render loop)"
+        }
+
+        if ($failures.Count -ne 0) {
+          foreach ($failure in $failures) { Write-Host "::error::$failure" }
+          Write-Host "::error::interactive run trace: $summary"
+          exit 1
+        }
+
+        Write-Host "interactive run OK: window visible, $presented frames presented, still running after 10 s"
+        Write-Host "trace end: $tail"
+
     # Belt and braces: even if a future edit loses /WX, any "warning C<nnnn>" in
     # the build log fails the job. Diagnostics are re-emitted as ::error::
     # annotations, so a red run is diagnosable from the API/PR page alone.

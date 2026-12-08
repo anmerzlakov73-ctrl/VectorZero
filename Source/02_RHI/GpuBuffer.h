@@ -64,6 +64,28 @@ namespace VZ
             // The buffer must have been created in D3D12_RESOURCE_STATE_COPY_DEST
             // (that is what Initialize() is for); after the copy a barrier moves it
             // to `finalState` so the first draw finds it in a shader-read state.
+            // Which step of UploadSync() failed. The RHI has no logger of its own,
+            // so it reports the step and the HRESULT and lets the caller trace them
+            // - an upload that fails for an unknown reason is untraceable otherwise.
+            enum class UploadStep : u32
+            {
+                None = 0,
+                StagingResource,
+                Map,
+                CommandAllocator,
+                CommandList,
+                Close,
+                Fence,
+                Event,
+                Signal,
+                SetEventOnCompletion,
+                Wait,          // the copy was submitted but the GPU never finished it
+                Ok
+            };
+
+            UploadStep LastUploadStep() const noexcept { return m_LastUploadStep; }
+            long       LastUploadResult() const noexcept { return m_LastUploadResult; }
+
             bool UploadSync(ID3D12Device* device,
                             ID3D12CommandQueue* queue,
                             const void* data,
@@ -76,6 +98,10 @@ namespace VZ
             u64 Size() const noexcept { return m_Size; }
 
         private:
+            D3D12_RESOURCE_STATES m_InitialState = D3D12_RESOURCE_STATE_COMMON;
+            UploadStep m_LastUploadStep = UploadStep::None;
+            long       m_LastUploadResult = 0;
+
             ID3D12Resource*         m_Resource = nullptr;
             D3D12_GPU_VIRTUAL_ADDRESS m_GpuAddress = 0;
             u64                     m_Size = 0;
