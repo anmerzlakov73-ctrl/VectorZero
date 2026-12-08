@@ -101,8 +101,14 @@ namespace VZ
         static constexpr u32 kVertexCount = 36;         // 6 faces * 2 triangles * 3
         static constexpr u32 kVertexBufferSize = kVertexCount * kVertexStride;
 
+        // Ceiling on what one frame may submit. 04_World streams 49 chunks of
+        // 200-400 entities, i.e. at most 19 600, so the buffers are sized for
+        // 20 000 and the frame loop hands over whatever is alive right now.
+        // Capacity, not a count: the count changes every time a chunk loads.
+        static constexpr u32 kMaxFrameObjects = 20000;
+
         // The visible list is one 32-bit index per object.
-        static constexpr u32 kVisibleBufferBytes = GpuScene::kObjectCount * 4u;
+        static constexpr u32 kVisibleBufferBytes = kMaxFrameObjects * 4u;
 
         // Two 32-bit counters: [0] = last frame's visible count (telemetry),
         // [1] = the atomic append index, reset by the argument builder.
@@ -168,8 +174,45 @@ namespace VZ
         // Called once EndFrame() signalled: tells the ring which segment is live.
         void EndFrame(u64 fenceValueForCurrentFrame) noexcept;
 
+        // ---- the objects of this frame --------------------------------------
+        //
+        // 04_World fills a camera-relative array itself and hands it over here; the
+        // renderer then only copies it into the upload ring. The records must have
+        // exactly the layout of GpuObject (32 bytes, 16-byte aligned) - the frame
+        // loop pins that with static_asserts where the two types meet.
+        //
+        // `count > kMaxFrameObjects` is refused (returns false) instead of clipped:
+        // a truncated array is a silently wrong world, not a slow one.
+        //
+        // Passing a null array restores the built-in GpuScene, which is what the
+        // world-less paths (and the shader tests) use.
+        bool SetFrameObjects(const GpuObject* objects, u32 count) noexcept
+        {
+            if ((objects == nullptr) || (count == 0u) || (count > kMaxFrameObjects))
+            {
+                m_FrameObjects = nullptr;
+                m_FrameObjectCount = 0;
+                return false;
+            }
+            m_FrameObjects = objects;
+            m_FrameObjectCount = count;
+            return true;
+        }
+
+        // What the last RecordFrame() submitted: the world's live count when an
+        // external array is set, the built-in scene otherwise.
+        u32 ObjectCount() const noexcept
+        {
+            return (m_FrameObjects != nullptr) ? m_FrameObjectCount : GpuScene::kObjectCount;
+        }
+
+        // Bytes one frame's object array needs, at the current ceiling.
+        static constexpr u64 FrameObjectBufferBytes() noexcept
+        {
+            return static_cast<u64>(kMaxFrameObjects) * static_cast<u64>(sizeof(GpuObject));
+        }
+
         // ---- telemetry -------------------------------------------------------
-        u32 ObjectCount() const noexcept { return GpuScene::kObjectCount; }
         u32 IndirectDrawCount() const noexcept { return 1; }
 
         // Visible count of the last frame that was read back (0 until a capture
@@ -264,6 +307,11 @@ namespace VZ
 
         // Camera-relative object records are rebuilt every frame; this is the
         // scratch the ring is written through, so no allocation happens per frame.
-        static constexpr u32 kObjectsPerBatch = GpuScene::kObjectCount;
+        static constexpr u32 kObjectsPerBatch = kMaxFrameObjects;
+
+        // External object array for the next frame (04_World), or null for the
+        // built-in scene. Borrowed, not owned: it lives in the runtime's arena.
+        const GpuObject* m_FrameObjects = nullptr;
+        u32 m_FrameObjectCount = 0;
     };
 }

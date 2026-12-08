@@ -1,5 +1,7 @@
 #include "03_Renderer/SceneRenderer.h"
 
+#include <cstring>
+
 #include "02_RHI/DxilInfo.h"
 
 #include "02_RHI/RhiDevice.h"
@@ -330,17 +332,17 @@ namespace VZ
         // ---- upload ring ------------------------------------------------------
         m_LastStage = InitStage::UploadRing;
         VZ::StartupTrace::Write(L"  stage 54: upload ring\n");
-        // 8 MiB: one frame writes 10 000 * 32 B of camera-relative objects plus the
-        // matrices, and three frames can be in flight.
+        // 8 MiB: one frame writes up to 20 000 * 32 B of camera-relative objects
+        // plus the matrices, and three frames can be in flight.
         if (!m_UploadRing.Initialize(d3dDevice, 8ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
 
-        // One frame writes the constants and the 10 000-object array into its own
-        // window of the ring. If a window cannot hold that, every frame after the
+        // One frame writes the constants and the whole object array (the streaming
+        // world's live entities) into its own window of the ring. If a window cannot hold that, every frame after the
         // first few would fail - which is exactly how the previous head/tail ring
         // died a second into a run (it filled up and never wrapped). Say it at
         // startup instead, with both numbers.
         {
-            const u64 frameBytes = GpuScene::RelativeBufferBytes() + (4ull * 1024ull);
+            const u64 frameBytes = FrameObjectBufferBytes() + (4ull * 1024ull);
             if (m_UploadRing.FrameWindowBytes() < frameBytes)
             {
                 return FailIndirect(device, "upload ring window is too small for one frame "
@@ -408,7 +410,7 @@ namespace VZ
 
         // The object array lives in the upload ring and moves every frame, so its
         // slot is created empty here and re-pointed in RecordFrame().
-        m_ObjectSlot = m_Bindless.CreateRawBufferSrv(m_UploadRing.Resource(), 0, GpuScene::RelativeBufferBytes());
+        m_ObjectSlot = m_Bindless.CreateRawBufferSrv(m_UploadRing.Resource(), 0, FrameObjectBufferBytes());
         if (m_ObjectSlot == Rhi::BindlessHeap::kInvalidSlot)
         {
             return WriteDiagnostic("bindless SRV for the object array failed", nullptr);
@@ -783,16 +785,21 @@ namespace VZ
         for (u32 index = 0; index < 16u; ++index) frame->ViewProjection[index] = viewProjection.m[index];
 
         // ---- camera-relative object array ------------------------------------
-        // The double-precision rebasing pass: the only per-object CPU work in a
-        // frame, and it produces the array the GPU culls.
+        // The array the GPU culls. With a world attached it is already rebased
+        // (04_World subtracted in double); otherwise GpuScene does the rebasing
+        // pass here. Either way the ring only sees this frame's real size, so a
+        // 200-entity world after a jump does not write 640 KiB.
+        const u32 frameObjectCount = (m_FrameObjects != nullptr) ? m_FrameObjectCount : GpuScene::kObjectCount;
+        const u64 frameObjectBytes = static_cast<u64>(frameObjectCount) * static_cast<u64>(sizeof(GpuObject));
+
         const Rhi::UploadRingBuffer::Allocation objects =
-            m_UploadRing.Allocate(GpuScene::RelativeBufferBytes(), Rhi::UploadRingBuffer::kDefaultAlignment);
+            m_UploadRing.Allocate(frameObjectBytes, Rhi::UploadRingBuffer::kDefaultAlignment);
         if (!objects.IsValid())
         {
             char text[192] = {};
             char* end = text + sizeof(text) - 1;
             char* out = AppendText(text, end, "upload ring window cannot hold the object array: needs ");
-            out = AppendNumber(out, end, GpuScene::RelativeBufferBytes());
+            out = AppendNumber(out, end, FrameObjectBufferBytes());
             out = AppendText(out, end, " more than the ");
             out = AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
             return WriteDiagnostic(out, nullptr);
@@ -805,9 +812,26 @@ namespace VZ
             VZ::StartupTrace::Write(L"  upload ring: window reused while still in flight\n");
         }
 
-        const u32 written = m_Scene.WriteRelativeObjects(camera.WorldPosition(),
-                                                         static_cast<GpuObject*>(objects.Cpu),
-                                                         kObjectsPerBatch);
+        // Where the frame's objects come from: 04_World supplies records that are
+        // already camera-relative (it subtracted in double), so the copy is a plain
+        // memcpy; without a world the built-in GpuScene rebases here instead.
+        u32 written = 0;
+        if (m_FrameObjects != nullptr)
+        {
+            const u64 bytes = static_cast<u64>(m_FrameObjectCount) * static_cast<u64>(sizeof(GpuObject));
+            if (bytes > objects.Size)
+            {
+                return WriteDiagnostic("frame object array is larger than its ring window", nullptr);
+            }
+            std::memcpy(objects.Cpu, m_FrameObjects, static_cast<usize>(bytes));
+            written = m_FrameObjectCount;
+        }
+        else
+        {
+            written = m_Scene.WriteRelativeObjects(camera.WorldPosition(),
+                                                   static_cast<GpuObject*>(objects.Cpu),
+                                                   kObjectsPerBatch);
+        }
         if (written == 0u) return WriteDiagnostic("scene rejected the object buffer", nullptr);
 
         // Re-point the bindless slot at this frame's segment: one descriptor
@@ -870,9 +894,13 @@ namespace VZ
                 return WriteDiagnostic("camera produced a non-finite frustum plane", nullptr);
             }
         }
-        cull.ObjectCount = GpuScene::kObjectCount;
+        // The dispatch, the append cap and the visible list all follow the number of
+        // entities that are actually alive this frame - which is what makes the
+        // streaming world (19 600 objects at the horizon, or 200 after a jump) cost
+        // only what it holds.
+        cull.ObjectCount = written;
         cull.VertexCount = kVertexCount;
-        cull.VisibleCapacity = GpuScene::kObjectCount;
+        cull.VisibleCapacity = kMaxFrameObjects;
 
         m_CullPipeline.Dispatch(commandList, cull,
                                 objects.Gpu,

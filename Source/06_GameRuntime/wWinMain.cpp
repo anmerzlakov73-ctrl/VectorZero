@@ -1,5 +1,7 @@
 #include <Windows.h>
+#include <cstddef>      // offsetof: the world/renderer instance layouts are pinned together
 #include <new>          // placement new: the renderer is constructed in arena memory
+#include <type_traits>  // is_trivially_copyable: the instance array is memcpy'd
 #include "01_Core/Containers/FlatHashMap.h"
 #include "01_Core/Containers/HandleArray.h"
 #include "01_Core/Memory/ArenaAllocator.h"
@@ -15,6 +17,10 @@
 #include "01_Core/Diagnostics/StartupTrace.h"
 #include "03_Renderer/RenderCamera.h"
 
+#include "04_World/ECS/WorldStorage.h"
+#include "04_World/Streaming/ChunkStreamer.h"
+#include "04_World/Streaming/RenderExtraction.h"
+
 namespace
 {
     // ---- Launch options ------------------------------------------------------
@@ -25,6 +31,7 @@ namespace
         bool SmokeTest = false;         // --smoke: present one frame, then exit 0
         bool ForceDescriptorTable = false;  // --descriptor-table: portable bindless path
         bool ForceWarp = false;             // --warp: software rasterizer (driver triage)
+        bool StreamTest = false;            // --stream-test: headless streaming determinism run
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -105,6 +112,10 @@ namespace
         // WARP is the software rasterizer: the way to tell a driver problem from an
         // engine problem without a second machine.
         options.ForceWarp = HasArgument(commandLine, L"--warp");
+        // --stream-test: no window and no device. It streams the world across a grid
+        // walk, returns to the starting chunk and compares checksums, so the
+        // determinism promise is verified by the shipped code on every CI run.
+        options.StreamTest = HasArgument(commandLine, L"--stream-test");
 
         // --frames N: present N frames instead of one and exit. This exists because
         // a one-frame smoke test cannot see a lifetime bug: the upload ring used to
@@ -220,10 +231,18 @@ namespace
     // no console, so the frame budget has to be readable in the one place a user
     // always has - the title bar.
     //
-    //   VectorZero | 10,000 objects | 1 indirect draw | 0.35 ms | 2857 fps | 1,204 visible
+    //   VectorZero | 14,380 entities | 49 chunks | chunk (0, -4) | 1 indirect draw |
+    //   0.35 ms | 2857 fps | 2,801 visible
+    //
+    // The chunk fields are the streaming state: where the player is on the infinite
+    // grid, how many chunks are live around them, and how many entities that adds up
+    // to. A world that stopped streaming shows up here as a frozen chunk coordinate.
     void BuildTelemetry(wchar_t* buffer, VZ::u32 capacity,
                         VZ::f32 frameMilliseconds,
-                        VZ::u32 objectCount,
+                        VZ::u32 entityCount,
+                        VZ::u32 activeChunks,
+                        VZ::i32 chunkX,
+                        VZ::i32 chunkZ,
                         VZ::u32 drawCount,
                         VZ::u32 visibleCount,
                         bool visibleKnown) noexcept
@@ -233,8 +252,14 @@ namespace
 
         buffer[0] = L'\0';
         AppendText(buffer, capacity, length, L"VectorZero | ");
-        AppendGrouped(buffer, capacity, length, objectCount);
-        AppendText(buffer, capacity, length, L" objects | ");
+        AppendGrouped(buffer, capacity, length, entityCount);
+        AppendText(buffer, capacity, length, L" entities | ");
+        AppendUnsigned(buffer, capacity, length, activeChunks);
+        AppendText(buffer, capacity, length, L" chunks | chunk (");
+        AppendSigned(buffer, capacity, length, chunkX);
+        AppendText(buffer, capacity, length, L", ");
+        AppendSigned(buffer, capacity, length, chunkZ);
+        AppendText(buffer, capacity, length, L") | ");
         AppendUnsigned(buffer, capacity, length, drawCount);
         AppendText(buffer, capacity, length, (drawCount == 1u) ? L" indirect draw | " : L" indirect draws | ");
         AppendFixed2(buffer, capacity, length, frameMilliseconds);
@@ -307,7 +332,10 @@ namespace
     // tenant (its scene table alone is 160 KiB, i.e. exactly what C6262 flags), so
     // the block is sized to hold the container tests plus a whole DemoRenderer with
     // room to spare.
-    alignas(64) VZ::u8 g_ArenaMemory[2 * 1024 * 1024];
+    // 8 MiB: the renderer's scene tables, the entity store (1 MiB of SoA rows), the
+    // streamer's per-chunk handle table (157 KiB) and the camera-relative instance
+    // buffer (640 KiB) all come from here. Still a static block - no heap.
+    alignas(64) VZ::u8 g_ArenaMemory[8 * 1024 * 1024];
 
     // Generational handles: recycling, staleness and dense storage.
     int RunHandleArrayTest(VZ::ArenaAllocator& arena)
@@ -582,6 +610,169 @@ int WINAPI wWinMain(
     const LaunchOptions options = ParseLaunchOptions(pCmdLine);
     const bool interactive = !options.SmokeTest;
 
+    // --- The world: SoA entity store + deterministic chunk streaming ----------
+    //
+    // Everything the world owns comes from the same arena as the renderer: the
+    // entity rows (1 MiB of f64/i32 arrays), the streamer's per-chunk handle table
+    // (157 KiB) and the camera-relative instance buffer. Both objects are megabytes,
+    // so they are constructed in arena memory rather than on the entry point's
+    // stack - and construction is the only thing that ever "allocates".
+    constexpr VZ::usize kWorldAlignment =
+        (alignof(VZ::WorldStorage) > 64u) ? static_cast<VZ::usize>(alignof(VZ::WorldStorage))
+                                          : static_cast<VZ::usize>(64u);
+
+    void* const worldMemory = arena.Allocate(sizeof(VZ::WorldStorage), kWorldAlignment);
+    if (worldMemory == nullptr)
+    {
+        ReportFatal(L"world storage from the arena (the entity store does not fit)", 61, interactive);
+        return 61;
+    }
+
+    VZ::WorldStorage* const world = new (worldMemory) VZ::WorldStorage();
+    world->Initialize();                      // 20 000 entities, the streaming ceiling
+
+    void* const streamerMemory = arena.Allocate(sizeof(VZ::ChunkStreamer), 64);
+    if (streamerMemory == nullptr)
+    {
+        ReportFatal(L"streamer storage from the arena (the chunk table does not fit)", 61, interactive);
+        return 61;
+    }
+
+    VZ::ChunkStreamer* const streamer = new (streamerMemory) VZ::ChunkStreamer();
+    if (!streamer->Initialize(world))
+    {
+        ReportFatal(L"chunk streamer initialisation", 61, interactive);
+        return 61;
+    }
+
+    // The camera's starting point is also the world's starting point, so the first
+    // streamed square is the one the first frame draws.
+    //
+    // 45 m above a 10 km field: high enough to read the settlements, low enough that
+    // the towers still have height. 60 m/s is a comfortable walk; Shift multiplies it
+    // by 15, which is 900 m/s - fast enough to cross a chunk every 0.28 s, i.e. fast
+    // enough to see streaming work instead of reading about it.
+    VZ::RenderCameraDesc cameraDesc;
+    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 45.0, -900.0);
+    cameraDesc.Pitch = -0.12f;                  // angled slightly down at the field
+    cameraDesc.MoveSpeed = 60.0f;               // metres per second
+    cameraDesc.FastMultiplier = 15.0f;          // Shift: 900 m/s, a chunk every 0.28 s
+    cameraDesc.FarZ = 12000.0f;
+
+    streamer->Update(cameraDesc.WorldPosition);
+    {
+        wchar_t line[192] = {};
+        const VZ::ChunkStreamer::ChunkCoord centre = streamer->CenterChunk();
+        VZ::u32 length = 0;
+        AppendText(line, 192, length, L"world: ");
+        AppendUnsigned(line, 192, length, world->Count());
+        AppendText(line, 192, length, L" entities in ");
+        AppendUnsigned(line, 192, length, streamer->ActiveChunkCount());
+        AppendText(line, 192, length, L" chunks around (");
+        AppendSigned(line, 192, length, centre.X);
+        AppendText(line, 192, length, L", ");
+        AppendSigned(line, 192, length, centre.Z);
+        AppendText(line, 192, length, L"), first stream ");
+        AppendFixed2(line, 192, length, static_cast<VZ::f32>(streamer->LastStreamMilliseconds()));
+        AppendText(line, 192, length, L" ms");
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+    }
+
+    if (streamer->DroppedEntities() != 0u)
+    {
+        // A chunk needed more entities than the per-chunk budget allows: the world is
+        // silently smaller than it should be, which is a bug, not a tuning choice.
+        ReportFatal(L"the per-chunk entity budget was exceeded", 61, interactive);
+        return 61;
+    }
+
+    // ---- --stream-test: determinism without a window or a device --------------
+    //
+    // Fly a grid walk that leaves the starting square and comes back, then compare
+    // the world checksum with the one taken before the walk. Every step goes through
+    // the same StreamToChunk() the render loop uses, so this is the shipped streaming
+    // path, not a test-only one.
+    if (options.StreamTest)
+    {
+        VZ::StartupTrace::Write(L"stream-test: walking the chunk grid\n");
+
+        const VZ::u64 before = world->Checksum();
+        const VZ::u32 beforeCount = world->Count();
+        const VZ::ChunkStreamer::ChunkCoord startCentre = streamer->CenterChunk();
+
+        // A ring of moves that never revisits the start until the last step: +x, +z,
+        // -x, -z, each 4 chunks, which unloads and reloads the square several times.
+        constexpr VZ::i32 kStep = 4;
+        const VZ::i32 walk[][2] = {
+            { kStep, 0 }, { kStep, kStep }, { 0, kStep }, { -kStep, kStep },
+            { -kStep, 0 }, { -kStep, -kStep }, { 0, -kStep }, { kStep, -kStep },
+        };
+
+        VZ::ChunkStreamer::ChunkCoord centre = streamer->CenterChunk();
+        VZ::f64 worstStepMs = 0.0;
+        VZ::u32 steps = 0;
+
+        for (const VZ::i32 (&delta)[2] : walk)
+        {
+            // Sub-stepped so a "jump" is a series of real boundary crossings, which is
+            // what the frame loop does when the camera flies.
+            for (VZ::i32 sub = 0; sub < kStep; ++sub)
+            {
+                centre.X += (delta[0] != 0) ? ((delta[0] > 0) ? 1 : -1) : 0;
+                centre.Z += (delta[1] != 0) ? ((delta[1] > 0) ? 1 : -1) : 0;
+                streamer->StreamToChunk(centre.X, centre.Z);
+                ++steps;
+                if (streamer->LastStreamMilliseconds() > worstStepMs)
+                {
+                    worstStepMs = streamer->LastStreamMilliseconds();
+                }
+            }
+        }
+
+        // Back to the start: the square must regenerate bit for bit. The start chunk was
+        // read back before the walk rather than written out here, so changing the
+        // camera's spawn point cannot quietly turn this into a comparison of two
+        // different places.
+        streamer->StreamToChunk(startCentre.X, startCentre.Z);
+        const VZ::u64 after = world->Checksum();
+
+        {
+            wchar_t line[224] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 224, length, L"stream-test: ");
+            AppendUnsigned(line, 224, length, steps);
+            AppendText(line, 224, length, L" crossings | worst ");
+            AppendFixed2(line, 224, length, static_cast<VZ::f32>(worstStepMs));
+            AppendText(line, 224, length, L" ms | ");
+            AppendUnsigned(line, 224, length, world->Count());
+            AppendText(line, 224, length, L" entities | ");
+            AppendUnsigned(line, 224, length, streamer->ChunksLoaded());
+            AppendText(line, 224, length, L" loaded / ");
+            AppendUnsigned(line, 224, length, streamer->ChunksUnloaded());
+            AppendText(line, 224, length, L" unloaded");
+            VZ::StartupTrace::Write(line);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
+        const bool deterministic = (after == before) && (world->Count() == beforeCount) &&
+                                   (streamer->ActiveChunkCount() == VZ::ChunkStreamer::kChunkSlots) &&
+                                   (world->Count() == streamer->EntitiesInActiveChunks());
+        if (!deterministic)
+        {
+            VZ::StartupTrace::Write(L"stream-test: FAILED - the world is not reproducible\n");
+            return 62;
+        }
+
+        VZ::StartupTrace::Write(world->IsConsistent()
+                                    ? L"stream-test: the store stayed packed and consistent\n"
+                                    : L"stream-test: FAILED - the store is inconsistent\n");
+        if (!world->IsConsistent()) return 63;
+
+        VZ::StartupTrace::Write(L"stream-test: OK - the same chunk regenerated bit for bit\n");
+        return 0;
+    }
+
     // --- Platform window + DirectX 12 render loop -----------------------------
     VZ::WindowDesc windowDesc;
     windowDesc.Title = L"VectorZero - bindless DX12 cube (WASD/QE + mouse, Esc to quit)";
@@ -705,18 +896,60 @@ int WINAPI wWinMain(
         return static_cast<int>(failureCode);
     }
 
-    // The camera holds a 64-bit world position: 20 metres above the middle of a
-    // ten-kilometre field, looking at it. Everything it draws is rebased against
-    // this point in double precision, which is why nothing jitters out here.
-    VZ::RenderCameraDesc cameraDesc;
-    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 45.0, -900.0);
-    cameraDesc.Pitch = -0.12f;                  // angled slightly down at the field
-    cameraDesc.MoveSpeed = 40.0f;               // metres per second (a 10 km world)
-    cameraDesc.FastMultiplier = 10.0f;
-    cameraDesc.FarZ = 12000.0f;
-
+    // The camera itself is cheap (a position and two angles) and was described
+    // above, next to the world it starts in.
     VZ::RenderCamera camera;
     camera.Initialize(cameraDesc);
+
+    // ---- camera-relative instance buffer -------------------------------------
+    //
+    // One record per live entity, written by 04_World every frame and handed to the
+    // renderer as-is. 20 000 * 32 B = 640 KiB, arena-owned, allocated once: the frame
+    // loop never allocates, and a chunk loading does not resize anything.
+    //
+    // The renderer reads instances as GpuObject. The two types are different on
+    // purpose - the renderer must not depend on the world module - so the layout is
+    // pinned here instead of being assumed: same size, same alignment, same member
+    // offsets. If either side ever changes, this does not compile.
+    static_assert(sizeof(VZ::WorldRenderInstance) == sizeof(VZ::GpuObject),
+                  "the world's instance record and the renderer's GpuObject must stay the same size");
+    static_assert(alignof(VZ::WorldRenderInstance) == alignof(VZ::GpuObject),
+                  "both records are read as two aligned float4s");
+    static_assert(offsetof(VZ::WorldRenderInstance, Center) == offsetof(VZ::GpuObject, Center), "Center");
+    static_assert(offsetof(VZ::WorldRenderInstance, Radius) == offsetof(VZ::GpuObject, Radius), "Radius");
+    static_assert(offsetof(VZ::WorldRenderInstance, Color) == offsetof(VZ::GpuObject, Color), "Color");
+    static_assert(offsetof(VZ::WorldRenderInstance, Scale) == offsetof(VZ::GpuObject, Scale), "Scale");
+    static_assert(std::is_trivially_copyable_v<VZ::WorldRenderInstance>,
+                  "the array is handed over by pointer and copied with memcpy");
+
+    VZ::WorldRenderInstance* const instances = static_cast<VZ::WorldRenderInstance*>(
+        arena.Allocate(sizeof(VZ::WorldRenderInstance) * VZ::SceneRenderer::kMaxFrameObjects,
+                       alignof(VZ::WorldRenderInstance)));
+    if (instances == nullptr)
+    {
+        ReportFatal(L"instance buffer from the arena (the frame record array does not fit)", 45, interactive);
+        renderer->Shutdown();
+        renderer->~DemoRenderer();
+        swapChain.WaitForGpu();
+        swapChain.Shutdown();
+        rhiDevice.Shutdown();
+        window.AttachInput(nullptr);
+        input.Shutdown();
+        window.Destroy();
+        return 45;
+    }
+
+    // The extraction pass splits its range across these workers (Extract falls back to
+    // one thread when the pool is not running), so a failure to start is reported but
+    // not fatal.
+    if (!VZ::JobSystem::Initialize())
+    {
+        VZ::StartupTrace::Write(L"world: the job system did not start, extraction stays serial\n");
+    }
+    else
+    {
+        VZ::StartupTrace::Write(L"world: job system running for parallel extraction\n");
+    }
 
     // ---- keyboard self-check (automation path only) --------------------------
     // Posts real WM_KEYDOWN / WM_KEYUP messages, so the whole chain is covered:
@@ -792,6 +1025,44 @@ int WINAPI wWinMain(
 
         // --- camera: WASD/QE + Raw Input mouse look ---
         camera.Update(input, deltaSeconds);
+
+        // --- world: stream the square, then rebase the live entities -----------
+        //
+        // Update() is two integer comparisons while the camera stays inside a chunk,
+        // which is the steady state. On a boundary crossing it unloads the chunks that
+        // left and generates the ones that arrived - all through swap-and-pop, all from
+        // the arena, so no frame ever waits for an allocation or a file.
+        const VZ::ChunkStreamer::ChunkCoord previousChunk = streamer->CenterChunk();
+        streamer->Update(camera.WorldPosition());
+        const VZ::ChunkStreamer::ChunkCoord currentChunk = streamer->CenterChunk();
+
+        if ((currentChunk.X != previousChunk.X) || (currentChunk.Z != previousChunk.Z))
+        {
+            wchar_t line[192] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 192, length, L"stream: chunk (");
+            AppendSigned(line, 192, length, currentChunk.X);
+            AppendText(line, 192, length, L", ");
+            AppendSigned(line, 192, length, currentChunk.Z);
+            AppendText(line, 192, length, L") | ");
+            AppendUnsigned(line, 192, length, streamer->ActiveChunkCount());
+            AppendText(line, 192, length, L" chunks | ");
+            AppendUnsigned(line, 192, length, world->Count());
+            AppendText(line, 192, length, L" entities | ");
+            AppendFixed2(line, 192, length, static_cast<VZ::f32>(streamer->LastStreamMilliseconds()));
+            AppendText(line, 192, length, L" ms");
+            VZ::StartupTrace::Write(line);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
+        const VZ::u32 instanceCount = VZ::RenderExtraction::Extract(
+            *world, camera.WorldPosition(), instances, VZ::SceneRenderer::kMaxFrameObjects);
+        if (!renderer->SetFrameObjects(reinterpret_cast<const VZ::GpuObject*>(instances), instanceCount))
+        {
+            VZ::StartupTrace::Write(L"world: the frame's instance array was rejected\n");
+            presented = false;
+            break;
+        }
 
         // --- GPU-driven frame: culling dispatch + one indirect draw ---
         // The automated run captures its frame and inspects it: with back-face
@@ -931,12 +1202,16 @@ int WINAPI wWinMain(
                 smoothedFrameMs += (frameMilliseconds - smoothedFrameMs) * (1.0f / 16.0f);
             }
 
-            wchar_t title[192] = {};
+            wchar_t title[256] = {};
+            const VZ::ChunkStreamer::ChunkCoord displayedChunk = streamer->CenterChunk();
             const bool refreshTitle = (telemetryWindow != nullptr) && ((framesPresented % 8u) == 0u);
             if (refreshTitle || (framesPresented == 1u))
             {
-                BuildTelemetry(title, 192, smoothedFrameMs,
-                               renderer->ObjectCount(),
+                BuildTelemetry(title, 256, smoothedFrameMs,
+                               world->Count(),
+                               streamer->ActiveChunkCount(),
+                               displayedChunk.X,
+                               displayedChunk.Z,
                                renderer->IndirectDrawCount(),
                                renderer->VisibleCount(),
                                renderer->StatsAvailable());
@@ -998,6 +1273,10 @@ int WINAPI wWinMain(
     }
 
     VZ::StartupTrace::Write(L"VectorZero: leaving the render loop\n");
+
+    // The pool was started for the world's extraction pass and lives exactly as long
+    // as the render loop does.
+    VZ::JobSystem::Shutdown();
 
     renderer->Shutdown();
     renderer->~DemoRenderer();      // storage belongs to the arena, the object does not
