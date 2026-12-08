@@ -21,6 +21,13 @@ namespace VZ
 {
     namespace Rhi
     {
+        namespace
+        {
+            // Every window starts on a 256-byte boundary: that is the D3D12 constant
+            // buffer alignment, and the largest alignment any per-frame traffic uses.
+            constexpr u64 uploadAlignmentBytes = UploadRingBuffer::kDefaultAlignment;
+        }
+
         bool UploadRingBuffer::Initialize(ID3D12Device* device, u64 capacityBytes, const wchar_t* debugName) noexcept
         {
             Shutdown();
@@ -66,11 +73,14 @@ namespace VZ
 
             m_Mapped = static_cast<u8*>(mapped);
             m_Capacity = capacityBytes;
-            m_Head = 0;
-            m_Tail = 0;
-            m_ActiveSegment = 0;
-            m_LiveSegments = 0;
-            for (u32 i = 0; i < kFramesInFlight; ++i) m_Segments[i] = Segment{};
+            m_WindowBytes = UploadRingWindow::WindowBytes(capacityBytes, kFramesInFlight,
+                                                          uploadAlignmentBytes);
+            m_SlotBase = 0;
+            m_SlotUsed = 0;
+            m_FrameOverflowed = false;
+            m_ReusedInFlight = false;
+            m_ActiveWindow = 0;
+            for (u32 i = 0; i < kFramesInFlight; ++i) m_Windows[i] = Window{};
             return true;
         }
 
@@ -85,77 +95,59 @@ namespace VZ
 
             m_Mapped = nullptr;
             m_Capacity = 0;
-            m_Head = 0;
-            m_Tail = 0;
-            m_ActiveSegment = 0;
-            m_LiveSegments = 0;
-            for (u32 i = 0; i < kFramesInFlight; ++i) m_Segments[i] = Segment{};
+            m_WindowBytes = 0;
+            m_SlotBase = 0;
+            m_SlotUsed = 0;
+            m_FrameOverflowed = false;
+            m_ReusedInFlight = false;
+            m_ActiveWindow = 0;
+            for (u32 i = 0; i < kFramesInFlight; ++i) m_Windows[i] = Window{};
         }
 
         void UploadRingBuffer::BeginFrame(u64 completedFenceValue) noexcept
         {
             if (m_Mapped == nullptr) return;
 
-            // The segment we are about to write into is the oldest live one; its
-            // space can only be recycled once the GPU finished that frame.
-            const u32 nextSegment = (m_ActiveSegment + 1u) % kFramesInFlight;
-            Segment& target = m_Segments[nextSegment];
+            // One window per back buffer, rotating in lockstep with the swap chain:
+            // the window we are about to write is the one the same back buffer used
+            // kFramesInFlight frames ago, so its GPU work is done exactly when the
+            // swap chain's own wait says so.
+            m_ActiveWindow = (m_ActiveWindow + 1u) % kFramesInFlight;
+            m_SlotBase = static_cast<u64>(m_ActiveWindow) * m_WindowBytes;
+            m_SlotUsed = 0;
+            m_FrameOverflowed = false;
 
-            if (target.Live && (target.FenceValue != 0) && (completedFenceValue >= target.FenceValue))
-            {
-                // Retire every completed segment, in submission order.
-                for (u32 i = 0; i < kFramesInFlight; ++i)
-                {
-                    Segment& segment = m_Segments[i];
-                    if (!segment.Live) continue;
-                    if ((segment.FenceValue == 0) || (completedFenceValue < segment.FenceValue)) continue;
-                    segment.Live = false;
-                    if (segment.End > m_Tail) m_Tail = segment.End;
-                    if (m_LiveSegments > 0) --m_LiveSegments;
-                }
-            }
+            Window& window = m_Windows[m_ActiveWindow];
+            m_ReusedInFlight = window.Live && (window.FenceValue != 0ull) &&
+                               (completedFenceValue < window.FenceValue);
 
-            m_ActiveSegment = nextSegment;
-            target.Begin = m_Head;
-            target.End = m_Head;
-            target.FenceValue = 0;
-            target.Live = true;
-            ++m_LiveSegments;
+            window.FenceValue = 0;      // EndFrame() tags it with this frame's value
+            window.Live = true;
         }
 
         UploadRingBuffer::Allocation UploadRingBuffer::Allocate(u64 sizeBytes, u64 alignment) noexcept
         {
             Allocation allocation{};
 
-            if ((m_Mapped == nullptr) || (sizeBytes == 0)) return allocation;
-            if ((alignment == 0) || (alignment > m_Capacity)) return allocation;
+            if (m_Mapped == nullptr) return allocation;
 
-            const u64 alignedHead = AlignUp(m_Head, alignment);
-
-            if (alignedHead + sizeBytes > m_Capacity)
+            const u64 offsetInWindow = UploadRingWindow::Reserve(m_WindowBytes, m_SlotUsed,
+                                                                sizeBytes, alignment);
+            if (offsetInWindow == UploadRingWindow::kInvalidOffset)
             {
-                // Only safe to wrap when nothing is in flight any more.
-                if (m_LiveSegments != 0) return allocation;
-                m_Head = 0;
-                m_Tail = 0;
-                for (u32 i = 0; i < kFramesInFlight; ++i) m_Segments[i] = Segment{};
-
-                const u64 wrappedHead = AlignUp(m_Head, alignment);
-                if (wrappedHead + sizeBytes > m_Capacity) return allocation;
-
-                allocation.Cpu = m_Mapped + wrappedHead;
-                allocation.Gpu = m_Resource->GetGPUVirtualAddress() + wrappedHead;
-                allocation.Size = sizeBytes;
-                allocation.Offset = wrappedHead;
-                m_Head = wrappedHead + sizeBytes;
+                // The frame is larger than capacity / kFramesInFlight. Say so once,
+                // through FrameOverflowed(), instead of degrading over time.
+                m_FrameOverflowed = true;
                 return allocation;
             }
 
-            allocation.Cpu = m_Mapped + alignedHead;
-            allocation.Gpu = m_Resource->GetGPUVirtualAddress() + alignedHead;
+            const u64 offset = m_SlotBase + offsetInWindow;
+            allocation.Cpu = m_Mapped + offset;
+            allocation.Gpu = m_Resource->GetGPUVirtualAddress() + offset;
             allocation.Size = sizeBytes;
-            allocation.Offset = alignedHead;
-            m_Head = alignedHead + sizeBytes;
+            allocation.Offset = offset;
+
+            m_SlotUsed = offsetInWindow + sizeBytes;
             return allocation;
         }
 
@@ -163,9 +155,8 @@ namespace VZ
         {
             if (m_Mapped == nullptr) return;
 
-            Segment& segment = m_Segments[m_ActiveSegment];
-            segment.End = m_Head;
-            segment.FenceValue = fenceValueForCurrentFrame;
+            Window& window = m_Windows[m_ActiveWindow];
+            window.FenceValue = fenceValueForCurrentFrame;
         }
     }
 }

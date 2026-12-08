@@ -49,6 +49,28 @@ namespace VZ
             VZ::StartupTrace::WriteAscii(text);
         }
 
+        // Unsigned decimal into a diagnostic buffer.
+        char* AppendNumber(char* out, char* end, u64 value) noexcept
+        {
+            char digits[21] = {};
+            u32 count = 0;
+            do
+            {
+                digits[count] = static_cast<char>('0' + (value % 10u));
+                ++count;
+                value /= 10u;
+            }
+            while ((value != 0u) && (count < 20u));
+
+            while ((count > 0u) && (out < end))
+            {
+                --count;
+                *out++ = digits[count];
+            }
+            *out = '\0';
+            return out;
+        }
+
         // 36 vertices, position + flat per-face colour, 24 bytes each.
         constexpr SceneRenderer::Vertex kCubeVertices[SceneRenderer::kVertexCount] =
         {
@@ -311,6 +333,25 @@ namespace VZ
         // 8 MiB: one frame writes 10 000 * 32 B of camera-relative objects plus the
         // matrices, and three frames can be in flight.
         if (!m_UploadRing.Initialize(d3dDevice, 8ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
+
+        // One frame writes the constants and the 10 000-object array into its own
+        // window of the ring. If a window cannot hold that, every frame after the
+        // first few would fail - which is exactly how the previous head/tail ring
+        // died a second into a run (it filled up and never wrapped). Say it at
+        // startup instead, with both numbers.
+        {
+            const u64 frameBytes = GpuScene::RelativeBufferBytes() + (4ull * 1024ull);
+            if (m_UploadRing.FrameWindowBytes() < frameBytes)
+            {
+                return FailIndirect(device, "upload ring window is too small for one frame "
+                                           "(capacity / kFramesInFlight must exceed the object array)");
+            }
+            VZ::StartupTrace::Write(L"  upload ring: ");
+            WriteDecimal(m_UploadRing.FrameWindowBytes());
+            VZ::StartupTrace::Write(L" bytes per frame, frame needs ");
+            WriteDecimal(frameBytes);
+            VZ::StartupTrace::Write(L"\n");
+        }
 
         // ---- mesh pipeline (with the portable fallback) ----------------------
         const Rhi::DeviceCapabilities& caps = device.Capabilities();
@@ -663,7 +704,7 @@ namespace VZ
         return WriteDiagnostic(message, nullptr);
     }
 
-    bool SceneRenderer::ClearIndirectData(ID3D12GraphicsCommandList* commandList) noexcept
+    bool SceneRenderer::InitializeIndirectStates(ID3D12GraphicsCommandList* commandList) noexcept
     {
         if ((commandList == nullptr) || !m_Counter.IsValid() || !m_Arguments.IsValid() ||
             !m_VisibleList.IsValid())
@@ -685,20 +726,31 @@ namespace VZ
 
         commandList->ResourceBarrier(3, barriers);
 
-        // counter[1] is the atomic append index and must start at zero; counter[0],
-        // the telemetry copy of the last visible count, is written by BuildArguments
-        // before anything reads it. Clearing on the GPU needs the bindless heap bound:
-        // the clear takes the view's GPU handle from it.
+        m_IndirectReady = true;
+        VZ::StartupTrace::Write(L"  indirect buffers: states established\n");
+        return true;
+    }
+
+    bool SceneRenderer::ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept
+    {
+        if ((commandList == nullptr) || !m_Counter.IsValid() ||
+            (m_CounterUavSlot == Rhi::BindlessHeap::kInvalidSlot))
+        {
+            return WriteDiagnostic("cull counter cannot be cleared", nullptr);
+        }
+
+        // The clear takes the view's GPU handle out of the shader-visible heap, so
+        // the heap has to be bound on this command list first.
         m_Bindless.Bind(commandList);
 
+        // counter[0] = last frame's visible count (telemetry, rewritten by
+        // BuildArguments before anything reads it), counter[1] = the atomic append
+        // index, which must be zero before the culling dispatch of every frame.
         const UINT zeroes[4] = { 0u, 0u, 0u, 0u };
         commandList->ClearUnorderedAccessViewUint(m_Bindless.GpuHandleFor(m_CounterUavSlot),
                                                   m_Bindless.CpuHandleFor(m_CounterUavSlot),
                                                   m_Counter.Resource(),
                                                   zeroes, 0, nullptr);
-
-        m_IndirectReady = true;
-        VZ::StartupTrace::Write(L"  indirect buffers: cleared on the GPU, states established\n");
         return true;
     }
 
@@ -715,7 +767,16 @@ namespace VZ
         // ---- per-frame constants ---------------------------------------------
         const Rhi::UploadRingBuffer::Allocation constants =
             m_UploadRing.Allocate(sizeof(FrameConstants), Rhi::UploadRingBuffer::kDefaultAlignment);
-        if (!constants.IsValid()) return WriteDiagnostic("upload ring is full (frame constants)", nullptr);
+        if (!constants.IsValid())
+        {
+            char text[160] = {};
+            char* end = text + sizeof(text) - 1;
+            char* out = AppendText(text, end, "upload ring window is too small (frame constants): window ");
+            out = AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
+            out = AppendText(out, end, " bytes, this frame already used ");
+            (void)AppendNumber(out, end, m_UploadRing.FrameUsedBytes());
+            return WriteDiagnostic(text, nullptr);
+        }
 
         const Mat4 viewProjection = camera.ViewProjection(aspect);
         FrameConstants* frame = static_cast<FrameConstants*>(constants.Cpu);
@@ -726,7 +787,23 @@ namespace VZ
         // frame, and it produces the array the GPU culls.
         const Rhi::UploadRingBuffer::Allocation objects =
             m_UploadRing.Allocate(GpuScene::RelativeBufferBytes(), Rhi::UploadRingBuffer::kDefaultAlignment);
-        if (!objects.IsValid()) return WriteDiagnostic("upload ring is full (object array)", nullptr);
+        if (!objects.IsValid())
+        {
+            char text[192] = {};
+            char* end = text + sizeof(text) - 1;
+            char* out = AppendText(text, end, "upload ring window cannot hold the object array: needs ");
+            out = AppendNumber(out, end, GpuScene::RelativeBufferBytes());
+            out = AppendText(out, end, " more than the ");
+            out = AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
+            return WriteDiagnostic(out, nullptr);
+        }
+
+        // The window this frame writes into was still in flight: the caller's fence
+        // bookkeeping is wrong, and continuing would hand the GPU half-written data.
+        if (m_UploadRing.ReusedWindowInFlight())
+        {
+            VZ::StartupTrace::Write(L"  upload ring: window reused while still in flight\n");
+        }
 
         const u32 written = m_Scene.WriteRelativeObjects(camera.WorldPosition(),
                                                          static_cast<GpuObject*>(objects.Cpu),
@@ -740,9 +817,8 @@ namespace VZ
         // ---- resource states for the culling pass ----------------------------
         if (!m_IndirectReady)
         {
-            // First frame: bring the three indirect buffers up from COMMON and clear
-            // the append index on the GPU.
-            if (!ClearIndirectData(commandList)) return false;
+            // First frame: bring the three indirect buffers up from COMMON.
+            if (!InitializeIndirectStates(commandList)) return false;
         }
         else
         {
@@ -765,9 +841,35 @@ namespace VZ
             commandList->ResourceBarrier(2, barriers);
         }
 
+        // The append index is cleared on the GPU every frame, not only on the first
+        // one: BuildArguments already resets it at the end of each frame, but that
+        // makes the culling pass depend on the argument builder having run. A clear
+        // here is two counters' worth of bandwidth and removes the failure mode in
+        // which one missing dispatch turns the scene into an empty frame.
+        if (!ClearCounter(commandList)) return false;
+
         // ---- cull ------------------------------------------------------------
         CullConstants cull{};
         RenderCamera::ExtractFrustumPlanes(viewProjection, cull.Planes);
+
+        // A NaN anywhere in the matrix turns every "inside the frustum" test false
+        // and the frame goes black while everything else keeps running: the failure
+        // looks like a rendering bug and is actually a camera bug. Refuse the frame
+        // and say which of the two went non-finite.
+        for (u32 index = 0; index < 16u; ++index)
+        {
+            if (!Math::IsFinite(viewProjection.m[index]))
+            {
+                return WriteDiagnostic("camera produced a non-finite view-projection matrix", nullptr);
+            }
+        }
+        for (u32 index = 0; index < 24u; ++index)
+        {
+            if (!Math::IsFinite(cull.Planes[index]))
+            {
+                return WriteDiagnostic("camera produced a non-finite frustum plane", nullptr);
+            }
+        }
         cull.ObjectCount = GpuScene::kObjectCount;
         cull.VertexCount = kVertexCount;
         cull.VisibleCapacity = GpuScene::kObjectCount;

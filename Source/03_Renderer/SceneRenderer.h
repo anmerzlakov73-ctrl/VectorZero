@@ -193,6 +193,12 @@ namespace VZ
             return m_RootSignature.Mode() == Rhi::RootSignature::BindingMode::DescriptorTable;
         }
         u64 UploadRingCapacity() const noexcept { return m_UploadRing.Capacity(); }
+
+        // Per-frame ring window and how much of it the last frame used. The previous
+        // ring died by filling up silently; these two numbers make the next one
+        // obvious in the log instead of in a bug report.
+        u64 UploadRingFrameWindowBytes() const noexcept { return m_UploadRing.FrameWindowBytes(); }
+        u64 UploadRingFrameUsedBytes() const noexcept { return m_UploadRing.FrameUsedBytes(); }
         const ShaderCache& Shaders() const noexcept { return m_Shaders; }
         const GpuScene& Scene() const noexcept { return m_Scene; }
 
@@ -211,10 +217,14 @@ namespace VZ
         bool CreateCullPipeline(Rhi::RhiDevice& device, InitStage& stage) noexcept;
         bool CreateIndirectResources(Rhi::RhiDevice& device, InitStage& stage) noexcept;
 
-        // First-frame setup of the three indirect buffers: COMMON -> UNORDERED_ACCESS
-        // and a GPU-side clear of the append index. No CPU copy, no second command
-        // list, no fence.
-        bool ClearIndirectData(ID3D12GraphicsCommandList* commandList) noexcept;
+        // First-frame setup of the three indirect buffers: COMMON -> UNORDERED_ACCESS.
+        // No CPU copy, no second command list, no fence.
+        bool InitializeIndirectStates(ID3D12GraphicsCommandList* commandList) noexcept;
+
+        // Clears the counter pair on the GPU. Called every frame, before the culling
+        // dispatch, so the append index never depends on the argument builder having
+        // run in the previous frame.
+        bool ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept;
 
         // Writes the diagnostic and, in a debug build, dumps the debug layer.
         bool FailIndirect(Rhi::RhiDevice& device, const char* message) noexcept;

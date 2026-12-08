@@ -148,6 +148,7 @@
     <ClInclude Include="RootSignature.h" />
     <ClInclude Include="PipelineState.h" />
     <ClInclude Include="DxilInfo.h" />
+    <ClInclude Include="UploadRingWindow.h" />
     <ClCompile Include="RhiDevice.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
