@@ -13,6 +13,7 @@ jobs:
   build:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
         configuration: [Debug, Release]
         platform: [x64]
@@ -24,5 +25,47 @@ jobs:
     - name: Setup MSBuild
       uses: microsoft/setup-msbuild@v2
 
-    - name: Build Solution
-      run: msbuild ${{ env.SOLUTION_FILE }} /m /p:Configuration=${{ matrix.configuration }} /p:Platform=${{ matrix.platform }} /p:TreatWarningsAsErrors=true
+    # /WX is passed as an explicit compiler flag, not as /p:TreatWarningAsErrors:
+    # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
+    # ClCompile (<TreatWarningAsErrors>), and a *property* of similar name never
+    # reaches the CL task. Directory.Build.props folds $(VZ_ExtraCompilerOptions)
+    # into <AdditionalOptions>, so /WX provably lands on the cl.exe command line.
+    - name: Build Solution (x64 ${{ matrix.configuration }}, /W4 /WX)
+      run: >-
+        msbuild ${{ env.SOLUTION_FILE }} /m /nologo
+        /p:Configuration=${{ matrix.configuration }}
+        /p:Platform=${{ matrix.platform }}
+        /p:VZ_ExtraCompilerOptions=/WX
+        /flp:LogFile=build-${{ matrix.configuration }}.log;Verbosity=detailed
+
+    # Belt and braces: even if a future edit loses /WX, any "warning C<nnnn>" in
+    # the build log fails the job. Both checks read the detailed file log, which
+    # keeps the console output readable.
+    - name: Fail on any compiler warning
+      if: always()
+      shell: pwsh
+      run: |
+        $log = "build-${{ matrix.configuration }}.log"
+        if (-not (Test-Path $log)) {
+          Write-Host "::error::build log '$log' was not produced - the build did not run"
+          exit 1
+        }
+
+        $cmdlines = Select-String -Path $log -Pattern 'cl\.exe' -SimpleMatch
+        if ($cmdlines.Count -eq 0) {
+          Write-Host "::error::no cl.exe invocation found in the log"
+          exit 1
+        }
+        if (-not ($cmdlines | Select-String -Pattern '/WX' -SimpleMatch -Quiet)) {
+          Write-Host "::error::the /WX flag never reached cl.exe - the warning gate is not active"
+          exit 1
+        }
+
+        $warnings = Get-Content $log | Select-String -Pattern 'warning (C|LNK|MSB)\d{4}'
+        if ($warnings.Count -gt 0) {
+          Write-Host "::error::$($warnings.Count) diagnostic warning(s) - /W4 must stay clean"
+          $warnings | Select-Object -First 60 | ForEach-Object { Write-Host $_.Line }
+          exit 1
+        }
+
+        Write-Host "Warning gate OK: /WX active, 0 warnings."
