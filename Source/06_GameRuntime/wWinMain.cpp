@@ -1066,6 +1066,8 @@ int WINAPI wWinMain(
 
     const f32 clearColor[4] = { 0.04f, 0.05f, 0.07f, 1.0f };   // dark blue-grey
     VZ::u32 framesPresented = 0;
+    VZ::u32 baselineDrawn = 0;      // coverage of the first frame (occlusion off)
+    VZ::u32 baselineTotal = 0;
     bool presented = true;
 
     // An automated run asks for the visible count once: it costs a readback and a
@@ -1206,7 +1208,16 @@ int WINAPI wWinMain(
                                     ((framesPresented + 1u) >= options.SmokeFrameCount);
         if (lastSmokeFrame && !captureThisFrame) renderer->RequestStats();
 
-        if (!renderer->RenderFrame(camera, clearColor, captureThisFrame))
+        // The last frame of a multi-frame run is captured too, and that capture is
+        // the proof that the occlusion pass is *conservative*: frame one is drawn
+        // with occlusion off (no pyramid exists yet), the last one with it on, and
+        // correct culling removes geometry nobody can see - so the two pictures must
+        // cover the same pixels. A drop means the Hi-Z test rejected something that
+        // was visible, which is the one failure mode a visible-count cannot show.
+        const bool captureLastFrame = options.SmokeTest && lastSmokeFrame && !captureThisFrame;
+        const bool captureAnyFrame = captureThisFrame || captureLastFrame;
+
+        if (!renderer->RenderFrame(camera, clearColor, captureAnyFrame))
         {
             // The old code broke out of the loop and said nothing, so "the window
             // went black after a second" arrived here as a screenshot instead of a
@@ -1250,14 +1261,14 @@ int WINAPI wWinMain(
             VZ::StartupTrace::Write(L"\n");
         }
 
-        if (captureThisFrame)
+        if (captureAnyFrame)
         {
             // The GPU decided this: the CPU never read the draw count to draw. The
             // four numbers are the story of the frame - how many objects survived the
             // frustum, how many of those the *previous* frame's pyramid proved hidden,
             // how many of those phase 2 had to rescue once this frame's depth existed,
             // and how many indirect draws the two lists became.
-            if (renderer->StatsAvailable())
+            if (captureThisFrame && renderer->StatsAvailable())
             {
                 WriteCullLine(*renderer, L"cull: ");
 
@@ -1321,7 +1332,7 @@ int WINAPI wWinMain(
                 const VZ::u32 drawn = renderer->NonClearPixelCount();
                 const VZ::u32 percent = (total > 0u) ? ((drawn * 100u) / total) : 0u;
 
-                VZ::StartupTrace::Write(L"image: ");
+                VZ::StartupTrace::Write(captureThisFrame ? L"image: " : L"image(last): ");
                 {
                     wchar_t numbers[64] = {};
                     VZ::u32 length = 0;
@@ -1380,6 +1391,37 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"image: nothing was drawn - everything was culled\n");
                     presented = false;
                     break;
+                }
+
+                // Frame one is the reference: it was drawn with occlusion off, so its
+                // coverage is what the frame looks like when nothing is culled.
+                if (captureThisFrame)
+                {
+                    baselineDrawn = drawn;
+                    baselineTotal = total;
+                }
+                else if ((baselineDrawn > 0u) && (baselineTotal > 0u))
+                {
+                    wchar_t compare[128] = {};
+                    VZ::u32 compareLength = 0;
+                    AppendText(compare, 128, compareLength, L"image: occlusion kept ");
+                    AppendUnsigned(compare, 128, compareLength,
+                                   static_cast<VZ::u32>((drawn * 10000u) / baselineDrawn));
+                    AppendText(compare, 128, compareLength,
+                               L" per 10 000 pixels of the reference frame");
+                    VZ::StartupTrace::Write(compare);
+                    VZ::StartupTrace::Write(L"\n");
+
+                    // Anything below 98% means the pyramid rejected geometry that
+                    // was on screen. 2% is the tolerance for the camera having moved
+                    // a few centimetres between the two frames.
+                    if ((drawn * 100u) < (baselineDrawn * 98u))
+                    {
+                        VZ::StartupTrace::Write(L"image: occlusion culled visible geometry - "
+                                                L"the two frames disagree\n");
+                        presented = false;
+                        break;
+                    }
                 }
 
                 if (shades < 3u)

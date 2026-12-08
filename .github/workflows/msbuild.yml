@@ -564,6 +564,20 @@ jobs:
         }
         Write-Host "::notice::two-phase culling (last frame): $frustum passed the frustum, $occluded occluded by Hi-Z, $rescued rescued by phase 2, $visible drawn by phase 1"
 
+        # Conservative-culling gate: the last frame is captured too, and its picture
+        # must cover the same pixels as frame one (which was drawn with occlusion
+        # off). A visible-count cannot see over-culling; the pixels can.
+        if ($trace -notmatch 'image: occlusion kept ([0-9]+) per 10 000 pixels') {
+          Write-Host "::error::the run did not compare the occlusion-on frame against the reference frame. trace: $trace"
+          exit 1
+        }
+        $kept = [int]$Matches[1]
+        if ($kept -lt 9800) {
+          Write-Host "::error::Hi-Z culled geometry that was on screen: the occlusion-on frame kept only $kept per 10 000 pixels of the reference frame. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::occlusion kept $kept of every 10 000 pixels of the reference frame"
+
 
         # The telemetry string is what the interactive build puts in the title bar;
         # checking it here keeps the two from drifting apart. The object count is the
