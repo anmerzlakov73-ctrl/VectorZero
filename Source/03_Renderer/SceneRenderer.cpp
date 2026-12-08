@@ -808,6 +808,81 @@ namespace VZ
         return WriteDiagnostic(message, nullptr);
     }
 
+    bool SceneRenderer::ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept
+    {
+        if ((commandList == nullptr) || !m_Counter.IsValid() ||
+            (m_CounterUavSlot == Rhi::BindlessHeap::kInvalidSlot))
+        {
+            return WriteDiagnostic("cull counter cannot be cleared", nullptr);
+        }
+
+        // The clear takes the view's GPU handle out of the shader-visible heap, so
+        // the heap has to be bound on this command list first.
+        m_Bindless.Bind(commandList);
+
+        // ClearUnorderedAccessViewUint repeats its four values across the whole
+        // buffer, so four zeros clear all sixteen counters - append indices,
+        // statistics and the reserved slots - in one call.
+        const UINT zeroes[4] = { 0u, 0u, 0u, 0u };
+        commandList->ClearUnorderedAccessViewUint(m_Bindless.GpuHandleFor(m_CounterUavSlot),
+                                                  m_Bindless.CpuHandleFor(m_CounterUavSlot),
+                                                  m_Counter.Resource(),
+                                                  zeroes, 0, nullptr);
+        return true;
+    }
+
+    void SceneRenderer::TransitionTo(ID3D12GraphicsCommandList* commandList,
+                                     ID3D12Resource* resource,
+                                     D3D12_RESOURCE_STATES& current,
+                                     D3D12_RESOURCE_STATES next) noexcept
+    {
+        if ((commandList == nullptr) || (resource == nullptr) || (current == next)) return;
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = current;
+        barrier.Transition.StateAfter = next;
+
+        commandList->ResourceBarrier(1, &barrier);
+        current = next;
+    }
+
+    void SceneRenderer::RecordDraw(ID3D12GraphicsCommandList* commandList,
+                                   ID3D12Resource* arguments,
+                                   u32 visibleSlot,
+                                   D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept
+    {
+        m_Bindless.Bind(commandList);        // SetDescriptorHeaps
+        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
+        commandList->SetPipelineState(m_PipelineState.Get());
+
+        if (UsingDescriptorTable())
+        {
+            commandList->SetGraphicsRootDescriptorTable(kDescriptorTableRootParameter, m_Bindless.TableStart());
+        }
+
+        commandList->SetGraphicsRootConstantBufferView(1, frameConstants);
+
+        DrawConstants draw{};
+        draw.VertexSlot = m_VertexSlot;
+        draw.VisibleSlot = visibleSlot;
+        draw.ObjectSlot = m_ObjectSlot;
+        draw.VertexCount = kVertexCount;
+        commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+
+        // Vertex pulling: the input assembler only needs a topology.
+        commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        commandList->ExecuteIndirect(m_CommandSignature,
+                                     1,                              // one draw command
+                                     arguments,
+                                     0,                              // argument offset
+                                     nullptr,                        // count buffer
+                                     0);                             // count offset
+    }
+
     bool SceneRenderer::RecordFrame(ID3D12GraphicsCommandList* commandList,
                                     const RenderCamera& camera,
                                     f32 aspect,
