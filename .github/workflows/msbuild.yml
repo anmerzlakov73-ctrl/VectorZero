@@ -217,7 +217,10 @@ jobs:
         $root = $env:GITHUB_WORKSPACE
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
+        if (-not $install) {
+          Write-Host "::error::WorldTest: vswhere found no Visual Studio with the C++ x64 toolset"
+          throw "Visual Studio with the C++ x64 toolset was not found"
+        }
 
         # vcvars64 through cmd: the compiler and its environment come from the same
         # VS installation the solution was built with, without depending on any
@@ -305,8 +308,13 @@ jobs:
         $output | ForEach-Object { Write-Host $_ }
 
         if ($code -ne 0) {
+          # The runner's job log is not readable from every auditor environment, so the
+          # diagnostics go out as annotations: the matched lines first, then the raw tail
+          # as a fallback (a linker error or a missing vcvars matches neither pattern).
           $diagnostics = $output | Select-String -Pattern 'error|warning' | Select-Object -First 8
           foreach ($line in $diagnostics) { Write-Host "::error::WorldTest: $line" }
+          $tail = $output | Select-Object -Last 12
+          foreach ($line in $tail) { Write-Host "::error::WorldTest tail: $line" }
           throw "WorldTest did not compile clean under /W4 /WX (exit $code)"
         }
 
@@ -316,6 +324,9 @@ jobs:
         if (($testCode -ne 0) -or ($testOutput -notmatch 'ALL PASS')) {
           $failed = $testOutput | Select-String -Pattern 'FAIL' | Select-Object -First 8
           foreach ($line in $failed) { Write-Host "::error::WorldTest: $line" }
+          Write-Host "::error::WorldTest: exit code $testCode, ALL PASS missing"
+          $tail = $testOutput | Select-Object -Last 16
+          foreach ($line in $tail) { Write-Host "::error::WorldTest tail: $line" }
           throw "world tests reported a failure (exit $testCode)"
         }
 
