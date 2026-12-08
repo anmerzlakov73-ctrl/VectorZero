@@ -4,11 +4,6 @@
 #include "01_Core/Threading/LockFreeQueue.h"
 #include <cstdint>
 
-#if defined(_MSC_VER)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
-
 //
 // JobSystem.h - lock-free fiber-style job system built on native Win32 threads.
 //
@@ -16,10 +11,23 @@
 // optionally carry a JobCounter that is decremented on completion, allowing a
 // producer to wait for a batch of work to finish.
 //
+// This header deliberately does NOT include <Windows.h>:
+//   * WIN32_LEAN_AND_MEAN is already supplied by Directory.Build.props, so a
+//     local #define here only produced a macro-redefinition warning (C4005);
+//   * dragging <Windows.h> into every includer is slow and pollutes the global
+//     namespace (min/max, near/far, ...).
+// All Win32 types (HANDLE, DWORD, LPVOID, CreateThread, ...) are confined to
+// JobSystem.cpp; thread handles are kept as opaque void* pointers here.
+//
 
 namespace VZ
 {
     using JobFunc = void (*)(void* data);
+
+    // Forward declaration: Job only stores a pointer to the counter, so the full
+    // definition can follow Job. Without this, `JobCounter* Counter` would be an
+    // unknown type name (C2143 / C4430 / C2238 / C2039).
+    struct JobCounter;
 
     // Trivially copyable job descriptor. Must remain POD-like so it can live in
     // the lock-free ring buffer.
@@ -53,6 +61,16 @@ namespace VZ
         static u32  ThreadCount() noexcept;
 
     private:
-        static DWORD WINAPI WorkerProc(LPVOID param) noexcept;
+        // Thread entry point. It is spelled out with the Win32 ABI instead of the
+        // DWORD WINAPI / LPVOID syntax so the header needs no <Windows.h>:
+        // `unsigned long (__stdcall*)(void*)` is exactly LPTHREAD_START_ROUTINE,
+        // so the address can be handed to CreateThread in JobSystem.cpp directly.
+        // The signature is only meaningful for MSVC; other compilers (used for
+        // static analysis / header syntax checks) get a plain pointer signature.
+#if defined(_MSC_VER)
+        static unsigned long __stdcall WorkerProc(void* param) noexcept;
+#else
+        static void* WorkerProc(void* param) noexcept;
+#endif
     };
 }
