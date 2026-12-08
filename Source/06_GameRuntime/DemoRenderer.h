@@ -122,6 +122,9 @@ namespace VZ
         u32 FrustumPassedCount() const noexcept { return m_Scene.FrustumPassedCount(); }
         u32 OccludedCount() const noexcept { return m_Scene.OccludedCount(); }
         u32 RescuedCount() const noexcept { return m_Scene.RescuedCount(); }
+        u32 HiZDepthRectCount() const noexcept { return m_Scene.HiZDepthRectCount(); }
+        u32 HiZBehindCount() const noexcept { return m_Scene.HiZBehindCount(); }
+        u32 LastCullFlags() const noexcept { return m_Scene.LastCullFlags(); }
 
         // The GPU's own visible list, head only, from the last telemetry readback.
         const u32* VisibleProbe() const noexcept { return m_Scene.VisibleProbe(); }

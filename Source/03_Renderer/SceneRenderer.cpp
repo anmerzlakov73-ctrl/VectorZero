@@ -1127,6 +1127,7 @@ namespace VZ
             cull.Phase2Capacity = kMaxFrameObjects;
             cull.CandidateCapacity = kMaxFrameObjects;
             cull.Flags = occlusionActive ? kCullFlagOcclusion : 0u;
+            m_LastCullFlags = cull.Flags;
 
             m_CullPipeline.Bind(commandList, cull, cullAllocation.Gpu,
                                 m_Bindless.GpuHandleFor(m_HiZ.SrvSlot()),
@@ -1268,6 +1269,8 @@ namespace VZ
         m_FrustumCount = counters[static_cast<u32>(CullCounter::FrustumPassed)];
         m_OccludedCount = counters[static_cast<u32>(CullCounter::OccludedPhase1)];
         m_RescuedCount = counters[static_cast<u32>(CullCounter::AppendPhase2)];
+        m_HiZDepthRects = counters[static_cast<u32>(CullCounter::HiZDepthRects)];
+        m_HiZBehind = counters[static_cast<u32>(CullCounter::HiZBehind)];
 
         const auto* probe = reinterpret_cast<const u32*>(
             static_cast<const u8*>(mapped) + kCounterBytes);

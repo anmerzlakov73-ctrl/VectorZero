@@ -94,6 +94,8 @@ namespace VZ
         AppendCandidates,   // candidate append index
         AppendPhase2,       // phase-2 append index
         Phase1Count,        // resolved phase-1 count (written by the argument builder)
+        HiZDepthRects,      // diagnostic: rects where the pyramid held real depth
+        HiZBehind,          // diagnostic: objects deeper than their rect, slack excluded
         Count = 16          // buffer size; the rest is reserved
     };
 

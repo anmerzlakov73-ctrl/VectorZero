@@ -1251,20 +1251,27 @@ int WINAPI wWinMain(
                 // instance and fills the screen with one colour, which is exactly
                 // what a bindless slot mix-up looks like from the outside.
                 const VZ::u32* const probe = renderer->VisibleProbe();
-                wchar_t listLine[160] = {};
+                wchar_t listLine[256] = {};
                 VZ::u32 listLength = 0;
-                AppendText(listLine, 160, listLength, L"cull list: ");
+                AppendText(listLine, 256, listLength, L"cull list: ");
                 for (VZ::u32 index = 0; index < 8u; ++index)
                 {
-                    if (index != 0u) AppendText(listLine, 160, listLength, L",");
-                    AppendUnsigned(listLine, 160, listLength, probe[index]);
+                    if (index != 0u) AppendText(listLine, 256, listLength, L",");
+                    AppendUnsigned(listLine, 256, listLength, probe[index]);
                 }
-                AppendText(listLine, 160, listLength, L" | object 0: centre ");
-                AppendFixed2(listLine, 160, listLength, instances[0].Center[0]);
-                AppendText(listLine, 160, listLength, L", ");
-                AppendFixed2(listLine, 160, listLength, instances[0].Center[2]);
-                AppendText(listLine, 160, listLength, L" | half-extent ");
-                AppendFixed2(listLine, 160, listLength, instances[0].Scale);
+                AppendText(listLine, 256, listLength, L" | object 0: centre ");
+                AppendFixed2(listLine, 256, listLength, instances[0].Center[0]);
+                AppendText(listLine, 256, listLength, L", ");
+                AppendFixed2(listLine, 256, listLength, instances[0].Center[2]);
+                AppendText(listLine, 256, listLength, L" | half-extent ");
+                AppendFixed2(listLine, 256, listLength, instances[0].Scale);
+                AppendText(listLine, 256, listLength, L" | flags ");
+                AppendUnsigned(listLine, 256, listLength, renderer->LastCullFlags());
+                AppendText(listLine, 256, listLength, L" | hi-z: ");
+                AppendUnsigned(listLine, 256, listLength, renderer->HiZDepthRectCount());
+                AppendText(listLine, 256, listLength, L" rects with depth, ");
+                AppendUnsigned(listLine, 256, listLength, renderer->HiZBehindCount());
+                AppendText(listLine, 256, listLength, L" behind");
                 VZ::StartupTrace::Write(listLine);
                 VZ::StartupTrace::Write(L"\n");
             }

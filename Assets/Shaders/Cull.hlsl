@@ -108,6 +108,13 @@ static const uint kCounterOccluded     = 3u;
 static const uint kCounterCandidates   = 4u;
 static const uint kCounterAppend2      = 5u;
 static const uint kCounterPhase1Count  = 6u;
+// Diagnostic pair, read back with the rest when telemetry is requested. They exist
+// because "nothing was occluded" has two very different causes: the pyramid holds
+// no depth in these rectangles (the build or the depth buffer is wrong), or it
+// does and the object is still not behind it. Guessing between them cost several
+// CI runs; two counters answer it in one.
+static const uint kCounterHiZDepthRects = 7u;   // rects whose far depth is < 1.0
+static const uint kCounterHiZBehind     = 8u;   // objects deeper than their rect
 
 // Slack that makes a rejection harder, never easier - expressed in *metres*, then
 // converted to the depth units the pyramid stores.
@@ -154,8 +161,12 @@ bool FrustumVisible(const GpuObject object)
 // about that size), and rejects only when the sphere's *nearest* depth is still
 // beyond it. A false "visible" costs one draw; a false "occluded" would be a hole
 // in the picture, so every approximation in this function leans that way.
-bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection)
+bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection,
+                   out float farthestOut, out float nearestOut)
 {
+    farthestOut = -1.0f;
+    nearestOut = -1.0f;
+
     const float4 clip = mul(viewProjection, float4(center, 1.0f));
     if (clip.w <= 0.0f) return false;                     // at or behind the camera
 
@@ -211,6 +222,9 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection)
     const float depthPerMeter = abs(depthBias) / (nearDistance * nearDistance);
     const float slack = max(depthPerMeter * kOcclusionSlackMeters, kOcclusionDepthFloor);
 
+    farthestOut = farthest;
+    nearestOut = nearestDepth;
+
     return nearestDepth > (farthest + slack);
 }
 
@@ -225,8 +239,19 @@ void CullPhase1(uint3 threadId : SV_DispatchThreadID)
 
     InterlockedAdd(g_Counters[kCounterFrustum], 1u);
 
-    if (((g_Cull.Flags & kFlagOcclusion) != 0u) &&
-        OccludedByHiZ(object.Center, object.Radius, g_Frame.PrevViewProjection))
+    float farthest = -1.0f;
+    float nearest = -1.0f;
+    const bool occluded =
+        ((g_Cull.Flags & kFlagOcclusion) != 0u) &&
+        OccludedByHiZ(object.Center, object.Radius, g_Frame.PrevViewProjection, farthest, nearest);
+
+    if ((g_Cull.Flags & kFlagOcclusion) != 0u)
+    {
+        if ((farthest >= 0.0f) && (farthest < 0.999f)) InterlockedAdd(g_Counters[kCounterHiZDepthRects], 1u);
+        if ((farthest >= 0.0f) && (nearest > farthest)) InterlockedAdd(g_Counters[kCounterHiZBehind], 1u);
+    }
+
+    if (occluded)
     {
         InterlockedAdd(g_Counters[kCounterOccluded], 1u);
 
@@ -278,7 +303,9 @@ void CullPhase2(uint3 threadId : SV_DispatchThreadID)
 
     // Same test, new pyramid, current matrix: only what is *still* hidden stays
     // hidden, and everything else is drawn later in this very frame.
-    if (OccludedByHiZ(object.Center, object.Radius, g_Frame.ViewProjection)) return;
+    float farthest = -1.0f;
+    float nearest = -1.0f;
+    if (OccludedByHiZ(object.Center, object.Radius, g_Frame.ViewProjection, farthest, nearest)) return;
 
     uint slot;
     InterlockedAdd(g_Counters[kCounterAppend2], 1u, slot);

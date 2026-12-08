@@ -265,6 +265,13 @@ namespace VZ
         u32 FrustumPassedCount() const noexcept { return m_FrustumCount; }
         u32 OccludedCount() const noexcept { return m_OccludedCount; }
         u32 RescuedCount() const noexcept { return m_RescuedCount; }
+        u32 HiZDepthRectCount() const noexcept { return m_HiZDepthRects; }
+        u32 HiZBehindCount() const noexcept { return m_HiZBehind; }
+
+        // Culling flags the last recorded frame ran with. Bit 0 is the occlusion
+        // test: reading it back separately is what separates "the test never ran"
+        // from "the test ran and found nothing hidden".
+        u32 LastCullFlags() const noexcept { return m_LastCullFlags; }
         const HiZPyramid& HiZ() const noexcept { return m_HiZ; }
 
         // Visible count of the last frame that was read back (0 until a capture
@@ -399,6 +406,9 @@ namespace VZ
         u32 m_FrustumCount = 0;
         u32 m_OccludedCount = 0;
         u32 m_RescuedCount = 0;
+        u32 m_HiZDepthRects = 0;
+        u32 m_HiZBehind = 0;
+        u32 m_LastCullFlags = 0;
 
         InitStage m_LastStage = InitStage::Count;
         char m_Diagnostic[kDiagnosticCapacity] = {};
