@@ -72,6 +72,33 @@ namespace VZ
             // or the heap is full.
             u32 CreateRawBufferSrv(const GpuBuffer& buffer) noexcept;
 
+            // Raw SRV over a *range* of a resource: what a per-frame ring
+            // allocation needs, since the data the shader must read lives at an
+            // offset inside one big upload buffer. `byteOffset` must be a multiple
+            // of 4 (the view is expressed in DWORDs, because a buffer SRV cannot
+            // start part way into an element).
+            u32 CreateRawBufferSrv(ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
+
+            // Whole-buffer UAV (RWByteAddressBuffer): what ClearUnorderedAccessViewUint
+            // needs, and what a compute pass would bind through the heap. The same
+            // resource can own both an SRV and a UAV slot.
+            u32 CreateRawBufferUav(const GpuBuffer& buffer) noexcept;
+
+            // Handles of an existing slot. A clear needs one of each: the GPU handle
+            // identifies the view inside a shader-visible heap, the CPU handle is
+            // where the view itself lives.
+            D3D12_CPU_DESCRIPTOR_HANDLE CpuHandleFor(u32 slot) const noexcept { return CpuHandle(slot); }
+            D3D12_GPU_DESCRIPTOR_HANDLE GpuHandleFor(u32 slot) const noexcept
+            {
+                return (m_Heap != nullptr) ? GpuHandle(slot) : D3D12_GPU_DESCRIPTOR_HANDLE{ 0 };
+            }
+
+            // Re-points an existing slot at a new range: one descriptor write, no
+            // allocation, no heap walk. This is how the object array is rebound
+            // every frame; it costs a couple of nanoseconds and keeps the slot
+            // number the shaders already have.
+            void UpdateRawBufferSrv(u32 slot, ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
+
             // Frees a slot. Safe to call with kInvalidSlot (no-op).
             void Release(u32 slot) noexcept;
 
@@ -91,6 +118,8 @@ namespace VZ
             static constexpr u32 kWordCount = kMaxCapacity / 64u;
 
             u32 FindFreeSlot() const noexcept;
+
+            void WriteRawSrv(u32 slot, ID3D12Resource* resource, u64 byteOffset, u64 sizeBytes) noexcept;
             D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(u32 slot) const noexcept;
             D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(u32 slot) const noexcept;
 

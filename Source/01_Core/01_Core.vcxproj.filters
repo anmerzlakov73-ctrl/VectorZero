@@ -31,6 +31,9 @@
     <Filter Include="Platform">
       <UniqueIdentifier>{DAF71425-CE60-4b8c-BF94-8A51AC13DE4E}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Diagnostics">
+      <UniqueIdentifier>{E3F8A1B2-7C4D-4e5f-A6B7-8C9D0E1F2A3B}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Math\Math.h">
@@ -78,6 +81,12 @@
     <ClInclude Include="Telemetry\Timer.h">
       <Filter>Telemetry</Filter>
     </ClInclude>
+    <ClInclude Include="Diagnostics\StartupTrace.h">
+      <Filter>Diagnostics</Filter>
+    </ClInclude>
+    <ClCompile Include="Diagnostics\StartupTrace.cpp">
+      <Filter>Diagnostics</Filter>
+    </ClCompile>
     <ClCompile Include="Telemetry\Timer.cpp">
       <Filter>Telemetry</Filter>
     </ClCompile>

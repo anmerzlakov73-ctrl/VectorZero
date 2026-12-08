@@ -15,8 +15,11 @@
 //     (ResourceDescriptorHeap[]), per-draw values through root constants, so the
 //     PSO only needs the root signature pointer.
 //
-// The bytes are DXIL produced offline by dxc (Shader Model 6.6 is required for
-// ResourceDescriptorHeap). See Source/02_RHI/Shaders/Cube.hlsl.
+// The bytecode arrives from the caller: it is DXIL compiled offline by
+// Source/05_AssetCooker (see Assets/Shaders/*.hlsl) and read from
+// Assets/Cooked/Shaders at startup, so this layer never sees HLSL and never needs
+// a shader compiler at run time. Shader Model 6.6 is required by the
+// ResourceDescriptorHeap variant; the unbounded-table variant needs 6.0.
 //
 
 namespace VZ

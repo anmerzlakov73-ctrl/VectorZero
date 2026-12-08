@@ -1,4 +1,4 @@
-#include "06_GameRuntime/StartupTrace.h"
+#include "01_Core/Diagnostics/StartupTrace.h"
 
 #if defined(_MSC_VER)
 #include <windows.h>

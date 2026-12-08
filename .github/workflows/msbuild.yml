@@ -25,6 +25,74 @@ jobs:
     - name: Setup MSBuild
       uses: microsoft/setup-msbuild@v2
 
+    # Offline shader compilation, as its own step before anything that needs the
+    # blobs. 05_AssetCooker is a console tool: it loads dxcompiler.dll itself (from
+    # --dxc-dir, VZ_DXC_DIR, its own folder, the Windows SDK or PATH), compiles every
+    # entry point in Assets/Shaders/shaders.manifest to DXIL and writes
+    # Assets/Cooked/Shaders/*.dxil. The runtime has no compiler dependency at all.
+    #
+    # The same step runs automatically as a Pre-Build Event of 06_GameRuntime, so a
+    # local build cooks too; here it is explicit so a shader error fails the job with
+    # the compiler's own message before the C++ build starts.
+    - name: Cook shaders (05_AssetCooker, SM 6.0/6.6 -> DXIL)
+      shell: pwsh
+      run: |
+        $cookerProject = Join-Path $env:GITHUB_WORKSPACE "Source/05_AssetCooker/05_AssetCooker.vcxproj"
+        $cookerLog = "cooker-${{ matrix.configuration }}.log"
+
+        & msbuild $cookerProject '/nologo' '/m' "/p:Configuration=${{ matrix.configuration }}" '/p:Platform=x64' '/p:VZ_ExtraCompilerOptions=/WX' '/verbosity:detailed' 2>&1 |
+          Tee-Object -FilePath $cookerLog
+        if ($LASTEXITCODE -ne 0) {
+          # The job log is not always reachable from the API, so the first few
+          # diagnostics are re-emitted as annotations: they are what makes a red run
+          # diagnosable without downloading anything.
+          $diagnostics = @(Get-Content $cookerLog | Select-String -Pattern ': error [A-Z]+[0-9]+|: fatal error' |
+            Select-Object -First 10 | ForEach-Object { $_.Line.Trim() })
+          foreach ($diagnostic in $diagnostics) { Write-Host "::error::$diagnostic" }
+          if ($diagnostics.Count -eq 0) { Write-Host "::notice::no error lines matched in $cookerLog" }
+          Write-Host "::error::05_AssetCooker did not build (exit $LASTEXITCODE)"
+          exit 1
+        }
+
+        $cooker = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/x64/${{ matrix.configuration }}/05_AssetCooker.exe"
+        if (-not (Test-Path $cooker)) {
+          Write-Host "::error::expected the shader compiler at $cooker"
+          exit 1
+        }
+
+        $cookerOutput = & $cooker (Join-Path $env:GITHUB_WORKSPACE "Assets/Shaders") (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") 2>&1
+        $cookerCode = $LASTEXITCODE
+        $cookerLines = @($cookerOutput | ForEach-Object { "$_" })
+        foreach ($line in $cookerLines) { Write-Host $line }
+
+        if ($cookerCode -ne 0) {
+          # Re-emit the tool's own diagnostics as annotations: the job log is not
+          # always reachable, and "exit 3" alone never explained a shader error.
+          foreach ($line in ($cookerLines | Select-Object -First 10)) { Write-Host "::error::$line" }
+        }
+        if ($cookerCode -ne 0) {
+          # 1 usage, 2 dxcompiler.dll not found, 3 compile failure, 4 file system
+          $reason = switch ($cookerCode) {
+            1 { 'usage' }
+            2 { 'dxcompiler.dll could not be found or loaded' }
+            3 { 'a shader failed to compile - the compiler output is above' }
+            4 { 'file system failure' }
+            default { 'unknown' }
+          }
+          Write-Host "::error::AssetCooker failed with $cookerCode ($reason)"
+          exit 1
+        }
+
+        $cooked = @(Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") -Filter *.dxil | ForEach-Object { $_.Name })
+        Write-Host "cooked blobs: $($cooked -join ', ')"
+        foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil','Cull.cs.dxil','CullArgs.cs.dxil')) {
+          if ($cooked -notcontains $expected) {
+            Write-Host "::error::the shader cooker did not produce '$expected'"
+            exit 1
+          }
+        }
+        Write-Host "::notice::cooked $($cooked.Count) DXIL blobs: $($cooked -join ', ')"
+
     # /WX is passed as an explicit compiler flag, not as /p:TreatWarningsAsErrors:
     # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
     # ClCompile (<TreatWarningAsErrors>), and a *property* of similar name never
@@ -112,7 +180,10 @@ jobs:
             57 { 'bindless SRV' }
             46 { 'message loop exited before the first frame' }
             47 { 'keyboard self-check (W did not move the camera)' }
-            49 { 'the frame was blank - geometry culled away (winding order)' }
+            49 { 'the frame was blank - geometry culled away (winding order, or the frustum test rejected everything)' }
+            58 { 'scene generation' }
+            59 { 'culling root signature / compute pipeline state' }
+            60 { 'visible list, counter, indirect draw arguments' }
             default { 'unknown stage' }
           }
           Write-Host "::error::--smoke exited with code $code ($hint). trace: $trace"
@@ -122,6 +193,27 @@ jobs:
           Write-Host "::error::the smoke run did not report the image check (nothing proved the cube was drawn). trace: $trace"
           exit 1
         }
+        # The visible count comes back from the GPU: if the culling dispatch never
+        # ran, or rejected everything, this line is missing or reads zero.
+        if ($trace -notmatch 'cull: ([0-9,]+) of ([0-9,]+) objects visible') {
+          Write-Host "::error::the run did not report the GPU culling result (nothing proved ExecuteIndirect drew anything). trace: $trace"
+          exit 1
+        }
+        if ($Matches[1] -eq '0') {
+          Write-Host "::error::the culling pass rejected every one of the $($Matches[2]) objects. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::GPU culling: $($Matches[1]) of $($Matches[2]) objects visible, drawn with 1 ExecuteIndirect"
+
+        # The telemetry string is what the interactive build puts in the title bar;
+        # checking it here keeps the two from drifting apart.
+        if ($trace -notmatch 'telemetry: VectorZero [|] 10,000 objects [|] 1 indirect draw [|] [0-9.]+ ms') {
+          Write-Host "::error::the telemetry line is missing or malformed (expected 'telemetry: VectorZero | 10,000 objects | 1 indirect draw | <ms> ms'). trace: $trace"
+          exit 1
+        }
+        $telemetryLine = [regex]::Match($trace, 'telemetry: [^|]*([|][^|]*){3}').Value
+        Write-Host "::notice::$telemetryLine"
+
         # The image check is the evidence that the cube survived back-face culling:
         # surface it as a notice so it shows up on the PR page, not only in the log.
         $imageLine = 'image check: no figure reported'
@@ -247,20 +339,20 @@ jobs:
 
         $lines = Get-Content $log
 
-        # ---- shader generation (dxc) -------------------------------------------
-        # A CustomBuild that "succeeds" without writing its outputs is a whole class
-        # of failure, so show what dxc was asked to do and what actually appeared.
-        $shaderLines = @($lines | Select-String -Pattern 'dxc:|compiling |shaders compiled into|wrote |dxc\.exe was not found' |
+        # ---- offline shader compilation ----------------------------------------
+        # A build that "succeeds" without its shader blobs would fail at launch, so
+        # show what the cooker said and what it actually wrote.
+        $cookLines = @($lines | Select-String -Pattern 'cooked |AssetCooker|dxcompiler\.dll|AssetCooker:' |
           ForEach-Object { $_.Line.Trim() } | Select-Object -First 12)
-        foreach ($line in $shaderLines) { Write-Host "shader step: $line" }
+        foreach ($line in $cookLines) { Write-Host "shader step: $line" }
 
-        $headerDir = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/Shaders"
-        $headers = @()
-        if (Test-Path $headerDir) { $headers = @(Get-ChildItem $headerDir -Filter *.h | ForEach-Object { $_.Name }) }
-        Write-Host "generated shader headers: $($headers -join ', ')"
-        foreach ($expected in @('CubeVS.h','CubePS.h','CubeTableVS.h','CubeTablePS.h')) {
-          if ($headers -notcontains $expected) {
-            Write-Host "::error::shader header '$expected' was not generated (dxc step in 02_RHI.vcxproj): $($shaderLines -join ' || ')"
+        $cookedDir = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders"
+        $cooked = @()
+        if (Test-Path $cookedDir) { $cooked = @(Get-ChildItem $cookedDir -Filter *.dxil | ForEach-Object { $_.Name }) }
+        Write-Host "cooked shader blobs: $($cooked -join ', ')"
+        foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil','Cull.cs.dxil','CullArgs.cs.dxil')) {
+          if ($cooked -notcontains $expected) {
+            Write-Host "::error::cooked shader blob '$expected' is missing (05_AssetCooker): $($cookLines -join ' || ')"
           }
         }
 

@@ -55,6 +55,10 @@ namespace VZ
                 void*                  Cpu = nullptr;
                 D3D12_GPU_VIRTUAL_ADDRESS Gpu = 0;
                 u64                    Size = 0;
+                // Offset of the allocation inside the ring resource. A shader
+                // resource view cannot carry a GPU address, so a descriptor that
+                // points at this segment is built from (Resource(), Offset, Size).
+                u64                    Offset = 0;
 
                 bool IsValid() const noexcept { return Cpu != nullptr; }
             };
@@ -70,6 +74,10 @@ namespace VZ
 
             bool IsValid() const noexcept { return m_Mapped != nullptr; }
             u64  Capacity() const noexcept { return m_Capacity; }
+
+            // The upload resource itself, so a caller can create a descriptor for a
+            // segment of it (see Allocation::Offset).
+            ID3D12Resource* Resource() const noexcept { return m_Resource; }
             u64  UsedBytes() const noexcept { return m_Head - m_Tail; }
 
             void BeginFrame(u64 completedFenceValue) noexcept;
