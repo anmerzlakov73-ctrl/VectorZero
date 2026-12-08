@@ -430,7 +430,7 @@ jobs:
     # window stays off-screen (--smoke) and the process has to present exactly one
     # bindless cube frame on whatever adapter is available (WARP on a runner) and
     # exit 0. A timeout guards against a hung message loop.
-    - name: Run smoke test (--smoke, one frame)
+    - name: Run smoke test (--frames 3, two-phase culling must fire)
       if: success()
       shell: pwsh
       run: |
@@ -453,7 +453,10 @@ jobs:
         $traceFile = Join-Path $env:GITHUB_WORKSPACE "smoke-${{ matrix.configuration }}-trace.log"
         $env:VZ_TRACE_FILE = $traceFile
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--smoke' -PassThru `
+        # Three frames, not one: phase 1 tests against the *previous* frame's pyramid,
+        # so a single-frame run can only ever report "nothing was hidden yet".
+        # The third frame is the first one whose numbers describe both phases.
+        $process = Start-Process -FilePath $exe -ArgumentList '--frames','3' -PassThru `
           -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 
         if (-not $process.WaitForExit(120000)) {
@@ -519,7 +522,12 @@ jobs:
           Write-Host "::error::the culling pass rejected every one of the $($Matches[2]) objects. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::GPU culling: $($Matches[1]) of $($Matches[2]) objects visible, drawn with 2 ExecuteIndirect calls"
+        Write-Host "::notice::GPU culling (first frame): $($Matches[1]) of $($Matches[2]) objects visible, drawn with 2 ExecuteIndirect calls"
+
+        if ([regex]::Matches($trace, 'cull\(last\):').Count -lt 1) {
+          Write-Host "::error::the run never reported the last frame's culling result ('cull(last):' missing) - the frame counter or the stats readback is broken. trace: $trace"
+          exit 1
+        }
 
         # Two-phase occlusion culling is only real if the numbers say so. The line
         # reports the whole chain: how many objects survived the frustum, how many of
@@ -527,8 +535,8 @@ jobs:
         # phase 2 had to rescue once this frame's depth existed. A world with walls
         # and a camera looking at them must show a large occluded count and a
         # non-empty candidate list, or the pass is silently doing nothing.
-        if ($trace -notmatch 'cull: ([0-9,]+) of ([0-9,]+) objects visible, 2 indirect draws [|] ([0-9,]+) passed the frustum [|] ([0-9,]+) occluded by Hi-Z [|] ([0-9,]+) rescued by phase 2') {
-          Write-Host "::error::the two-phase culling statistics are missing (expected 'cull: <visible> of <objects> objects visible, 2 indirect draws | <frustum> passed the frustum | <occluded> occluded by Hi-Z | <rescued> rescued by phase 2'). trace: $trace"
+        if ($trace -notmatch 'cull[(]last[)]: ([0-9,]+) of ([0-9,]+) objects visible, 2 indirect draws [|] ([0-9,]+) passed the frustum [|] ([0-9,]+) occluded by Hi-Z [|] ([0-9,]+) rescued by phase 2') {
+          Write-Host "::error::the two-phase culling statistics are missing (expected 'cull(last): <visible> of <objects> objects visible, 2 indirect draws | <frustum> passed the frustum | <occluded> occluded by Hi-Z | <rescued> rescued by phase 2'). trace: $trace"
           exit 1
         }
         $visible = [int]($Matches[1] -replace ',', '')
@@ -552,7 +560,7 @@ jobs:
           Write-Host "::error::the culling numbers do not add up: $visible drawn + $occluded occluded exceeds $frustum frustum-visible + $rescued rescued. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::two-phase culling: $frustum passed the frustum, $occluded occluded by Hi-Z, $rescued rescued by phase 2, $visible drawn"
+        Write-Host "::notice::two-phase culling (last frame): $frustum passed the frustum, $occluded occluded by Hi-Z, $rescued rescued by phase 2, $visible drawn by phase 1"
 
 
         # The telemetry string is what the interactive build puts in the title bar;
@@ -580,7 +588,7 @@ jobs:
           $imageLine = $Matches[0].Trim()
         }
         Write-Host "::notice::$imageLine"
-        Write-Host "--smoke OK: one frame presented, exit 0. trace: $trace"
+        Write-Host "--smoke OK: 3 frames presented, exit 0. trace: $trace"
 
     # Lifetime gate: 240 frames instead of one.
     #

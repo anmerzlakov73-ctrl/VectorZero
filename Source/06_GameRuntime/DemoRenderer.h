@@ -82,6 +82,13 @@ namespace VZ
         bool ImageCaptured() const noexcept { return m_ImageCaptured; }
         u32  CapturedPixelCount() const noexcept { return m_CapturedPixels; }
         u32  NonClearPixelCount() const noexcept { return m_NonClearPixels; }
+
+        // How many distinct shades the captured frame contains (each channel
+        // quantised to three bits). One or two shades means a flat clear or a
+        // single unshaded slab; a streamed world with towers and haze sits far
+        // above that. Coverage alone cannot tell those apart any more - the
+        // world legitimately fills the whole viewport from the demo camera.
+        u32  DistinctColorCount() const noexcept { return m_DistinctColors; }
         const char* ImageCheckFailure() const noexcept { return m_ImageCheckFailure; }
 
         // Hands the frame's camera-relative instances to the renderer. 04_World
@@ -141,6 +148,7 @@ namespace VZ
         bool            m_ImageCaptured = false;
         u8              m_ClearColorBytes[3] = { 0, 0, 0 };   // clear colour as RGBA8
         u32             m_CapturedPixels = 0;
+        u32             m_DistinctColors = 0;
         u32             m_NonClearPixels = 0;
         char            m_ImageCheckFailure[128] = {};
 

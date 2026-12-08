@@ -225,7 +225,14 @@ namespace VZ
             return false;
         }
 
-        // Anything that differs from the clear colour was written by the draw.
+        // Anything that differs from the clear colour was written by the draw, and
+        // the histogram of shades tells a filled viewport apart from a flat one.
+        // Three bits per channel is eight levels each: shading on a cube face spans
+        // several buckets, a clear colour spans exactly one. The table is 512 bytes
+        // on the stack, and this whole path only ever runs in an automated run.
+        bool shades[512] = {};
+        u32 distinct = 0;
+
         const auto* pixels = static_cast<const u8*>(mapped);
         u32 nonClear = 0;
         for (u32 y = 0; y < m_CaptureHeight; ++y)
@@ -239,6 +246,15 @@ namespace VZ
                 {
                     ++nonClear;
                 }
+
+                const u32 shade = ((static_cast<u32>(pixel[0]) >> 5u) << 6u) |
+                                  ((static_cast<u32>(pixel[1]) >> 5u) << 3u) |
+                                  (static_cast<u32>(pixel[2]) >> 5u);
+                if (!shades[shade])
+                {
+                    shades[shade] = true;
+                    ++distinct;
+                }
             }
         }
 
@@ -246,6 +262,7 @@ namespace VZ
 
         m_CapturedPixels = m_CaptureWidth * m_CaptureHeight;
         m_NonClearPixels = nonClear;
+        m_DistinctColors = distinct;
         m_ImageCaptured = true;
         return true;
     }

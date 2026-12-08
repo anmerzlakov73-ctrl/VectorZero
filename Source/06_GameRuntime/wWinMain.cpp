@@ -281,6 +281,36 @@ namespace
         }
     }
 
+    // One line for everything the GPU decided, written by whoever asks for it.
+    //
+    // The smoke report and the `--frames` run have to produce byte-identical text,
+    // so the four two-phase numbers live in exactly one place: how many objects the
+    // frustum kept, how many of those the previous frame's pyramid proved hidden,
+    // how many phase 2 had to rescue once this frame's depth existed, and how many
+    // indirect draws the two lists turned into.
+    void WriteCullLine(const VZ::DemoRenderer& renderer, const wchar_t* prefix) noexcept
+    {
+        wchar_t line[256] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 256, length, prefix);
+        AppendUnsigned(line, 256, length, renderer.VisibleCount());
+        AppendText(line, 256, length, L" of ");
+        AppendUnsigned(line, 256, length, renderer.ObjectCount());
+        AppendText(line, 256, length, L" objects visible, ");
+        AppendUnsigned(line, 256, length, renderer.IndirectDrawCount());
+        AppendText(line, 256, length, L" indirect draws | ");
+        AppendUnsigned(line, 256, length, renderer.FrustumPassedCount());
+        AppendText(line, 256, length, L" passed the frustum | ");
+        AppendUnsigned(line, 256, length, renderer.OccludedCount());
+        AppendText(line, 256, length, L" occluded by Hi-Z | ");
+        AppendUnsigned(line, 256, length, renderer.RescuedCount());
+        AppendText(line, 256, length, L" rescued by phase 2");
+        if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
+        if (renderer.CullFrozen()) AppendText(line, 256, length, L" | cull frozen");
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+    }
+
     // Reports a startup/render failure: always to the debugger, and as a message
     // box in the interactive run.
     void ReportFatal(const wchar_t* stage,
@@ -1148,33 +1178,12 @@ int WINAPI wWinMain(
 
         if (captureThisFrame)
         {
-            if (renderer->StatsAvailable())
-            {
-                // The GPU decided this: the CPU never read the draw count to draw.
-                // The three culling numbers are the story of the frame: how many
-                // objects survived the frustum, how many of those the pyramid proved
-                // hidden in the previous frame, and how many of *those* phase 2 had to
-                // rescue once this frame's depth existed.
-                wchar_t cullLine[224] = {};
-                VZ::u32 cullLength = 0;
-                AppendText(cullLine, 224, cullLength, L"cull: ");
-                AppendUnsigned(cullLine, 224, cullLength, renderer->VisibleCount());
-                AppendText(cullLine, 224, cullLength, L" of ");
-                AppendUnsigned(cullLine, 224, cullLength, renderer->ObjectCount());
-                AppendText(cullLine, 224, cullLength, L" objects visible, ");
-                AppendUnsigned(cullLine, 224, cullLength, renderer->IndirectDrawCount());
-                AppendText(cullLine, 224, cullLength, L" indirect draws | ");
-                AppendUnsigned(cullLine, 224, cullLength, renderer->FrustumPassedCount());
-                AppendText(cullLine, 224, cullLength, L" passed the frustum | ");
-                AppendUnsigned(cullLine, 224, cullLength, renderer->OccludedCount());
-                AppendText(cullLine, 224, cullLength, L" occluded by Hi-Z | ");
-                AppendUnsigned(cullLine, 224, cullLength, renderer->RescuedCount());
-                AppendText(cullLine, 224, cullLength, L" rescued by phase 2");
-                if (!renderer->OcclusionEnabled()) AppendText(cullLine, 224, cullLength, L" | occlusion off");
-                if (renderer->CullFrozen()) AppendText(cullLine, 224, cullLength, L" | cull frozen");
-                VZ::StartupTrace::Write(cullLine);
-                VZ::StartupTrace::Write(L"\n");
-            }
+            // The GPU decided this: the CPU never read the draw count to draw. The
+            // four numbers are the story of the frame - how many objects survived the
+            // frustum, how many of those the *previous* frame's pyramid proved hidden,
+            // how many of those phase 2 had to rescue once this frame's depth existed,
+            // and how many indirect draws the two lists became.
+            if (renderer->StatsAvailable()) WriteCullLine(*renderer, L"cull: ");
 
             if (!renderer->ImageCaptured())
             {
@@ -1200,14 +1209,38 @@ int WINAPI wWinMain(
                 }
                 VZ::StartupTrace::Write(L"\n");
 
-                // Zero drawn pixels means the draw was culled away (or never
-                // reached the screen); almost nothing left untouched means we drew
-                // over the whole window, which a 2-unit cube cannot do.
-                if ((drawn == 0u) || (percent > 95u))
+                // An empty frame is still the unambiguous failure it always was: a
+                // winding mistake, a bad plane or a lost draw leaves the clear colour
+                // everywhere. Full coverage, on the other hand, is now the *expected*
+                // result - the streamed world has towers on the horizon and a ground
+                // plane under the camera, so a single cube's "it must not fill the
+                // viewport" rule would fail a correct frame. What separates a real
+                // picture from a flat one is shading: a clear colour is one shade, a
+                // shader-lit world is hundreds.
+                const VZ::u32 shades = renderer->DistinctColorCount();
                 {
-                    VZ::StartupTrace::Write(drawn == 0u
-                                                ? L"image: nothing was drawn - everything was culled\n"
-                                                : L"image: the whole viewport changed - not the cube\n");
+                    wchar_t detail[64] = {};
+                    VZ::u32 detailLength = 0;
+                    AppendUnsigned(detail, 64, detailLength, shades);
+                    AppendText(detail, 64, detailLength, L" distinct shades");
+                    VZ::StartupTrace::Write(L"image: ");
+                    VZ::StartupTrace::Write(detail);
+                    VZ::StartupTrace::Write(L"\n");
+                }
+
+                if (drawn == 0u)
+                {
+                    VZ::StartupTrace::Write(L"image: nothing was drawn - everything was culled\n");
+                    presented = false;
+                    break;
+                }
+
+                if (shades < 3u)
+                {
+                    // One or two shades over the whole viewport: something is drawn,
+                    // but not a shaded scene - the draw arguments pointed at a single
+                    // flat object, or the depth state hides all but one face.
+                    VZ::StartupTrace::Write(L"image: the frame is flat - a shaded scene is not\n");
                     presented = false;
                     break;
                 }
@@ -1279,15 +1312,11 @@ int WINAPI wWinMain(
         // what it decided on frame one.
         if (lastSmokeFrame && !captureThisFrame && renderer->StatsAvailable())
         {
-            wchar_t line[96] = {};
-            VZ::u32 lineLength = 0;
-            AppendText(line, 96, lineLength, L"cull(last): ");
-            AppendUnsigned(line, 96, lineLength, renderer->VisibleCount());
-            AppendText(line, 96, lineLength, L" of ");
-            AppendUnsigned(line, 96, lineLength, renderer->ObjectCount());
-            AppendText(line, 96, lineLength, L" objects visible");
-            VZ::StartupTrace::Write(line);
-            VZ::StartupTrace::Write(L"\n");
+            // This is the line a multi-frame run is judged on: by now the pyramid
+            // exists, phase 1 has actually rejected objects and phase 2 has had a
+            // chance to rescue them, so the counts are the real two-phase ones
+            // instead of the first frame's "nothing was hidden yet" zeros.
+            WriteCullLine(*renderer, L"cull(last): ");
         }
 
         // Consume this frame's edges / mouse deltas (see Input.h protocol).

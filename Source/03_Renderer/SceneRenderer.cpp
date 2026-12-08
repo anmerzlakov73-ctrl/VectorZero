@@ -438,7 +438,7 @@ namespace VZ
         }
 
         m_LastStage = InitStage::Count;
-        VZ::StartupTrace::Write(L"  pipeline ready: 10 000 objects, 1 indirect draw\n");
+        VZ::StartupTrace::Write(L"  pipeline ready: two-phase cull - 2 indirect draws per frame\n");
         return true;
     }
 
