@@ -381,9 +381,18 @@ jobs:
         # Unconditional evidence: whatever happens next, these two notices say what
         # the process did and what it printed.
         Write-Host "::notice::--smoke exit code $code"
-        $tracePreview = $trace
-        if ($tracePreview.Length -gt 6000) { $tracePreview = $tracePreview.Substring(0, 6000) + ' ...' }
-        Write-Host "::notice::--smoke trace: $tracePreview"
+        # GitHub truncates a single annotation near 4 KB, and the interesting part of a
+        # failure is at the end of the trace, so publish it tail-first in slices.
+        $slice = 3000
+        $tail = $trace
+        if ($tail.Length -gt ($slice * 4)) { $tail = $tail.Substring($tail.Length - ($slice * 4)) }
+        for ($offset = $tail.Length; $offset -gt 0; $offset -= $slice) {
+          $start = [Math]::Max(0, $offset - $slice)
+          Write-Host "::notice::--smoke trace [tail $start..$offset]: $($tail.Substring($start, $offset - $start))"
+        }
+        if ($trace.Length -gt $tail.Length) {
+          Write-Host "::notice::--smoke trace [head 2000]: $($trace.Substring(0, [Math]::Min(2000, $trace.Length)))"
+        }
 
         if ($code -ne 0) {
           $hint = switch ($code) {
