@@ -113,8 +113,8 @@ static const uint kCounterPhase1Count  = 6u;
 // no depth in these rectangles (the build or the depth buffer is wrong), or it
 // does and the object is still not behind it. Guessing between them cost several
 // CI runs; two counters answer it in one.
-static const uint kCounterHiZDepthRects = 7u;   // rects whose far depth is < 1.0
-static const uint kCounterHiZBehind     = 8u;   // objects deeper than their rect
+static const uint kCounterHiZFarRects   = 7u;   // footprints that reached the far plane
+static const uint kCounterHiZBehind     = 8u;   // objects deeper than their footprint
 
 // Slack that makes a rejection harder, never easier - expressed in *metres*, then
 // converted to the depth units the pyramid stores.
@@ -193,9 +193,15 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection,
         return false;                                     // off screen: not ours to cull
     }
 
+    // NDC y grows upwards; texture row 0 is the *top* row. Mirroring y is what makes
+    // the footprint land on the object instead of on the sky above it - the first
+    // version forgot, and every tap was taken from the wrong half of the screen, so
+    // the maximum was almost always the far plane and nothing was ever culled.
     const float2 baseExtent = g_Frame.HiZ.xy;
-    const float2 rectMin = saturate(minNdc * 0.5f + 0.5f) * baseExtent;
-    const float2 rectMax = saturate(maxNdc * 0.5f + 0.5f) * baseExtent;
+    const float2 uvMin = float2(saturate(minNdc.x * 0.5f + 0.5f), saturate(0.5f - maxNdc.y * 0.5f));
+    const float2 uvMax = float2(saturate(maxNdc.x * 0.5f + 0.5f), saturate(0.5f - minNdc.y * 0.5f));
+    const float2 rectMin = uvMin * baseExtent;
+    const float2 rectMax = uvMax * baseExtent;
 
     // Pick the mip whose texel is about as large as the rectangle: one tap then
     // covers everything the sphere can touch, and the tap is already a maximum.
@@ -247,7 +253,7 @@ void CullPhase1(uint3 threadId : SV_DispatchThreadID)
 
     if ((g_Cull.Flags & kFlagOcclusion) != 0u)
     {
-        if ((farthest >= 0.0f) && (farthest < 0.999f)) InterlockedAdd(g_Counters[kCounterHiZDepthRects], 1u);
+        if (farthest >= 0.99999f) InterlockedAdd(g_Counters[kCounterHiZFarRects], 1u);
         if ((farthest >= 0.0f) && (nearest > farthest)) InterlockedAdd(g_Counters[kCounterHiZBehind], 1u);
     }
 

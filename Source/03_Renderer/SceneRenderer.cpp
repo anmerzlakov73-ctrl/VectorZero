@@ -1323,7 +1323,7 @@ namespace VZ
         m_FrustumCount = counters[static_cast<u32>(CullCounter::FrustumPassed)];
         m_OccludedCount = counters[static_cast<u32>(CullCounter::OccludedPhase1)];
         m_RescuedCount = counters[static_cast<u32>(CullCounter::AppendPhase2)];
-        m_HiZDepthRects = counters[static_cast<u32>(CullCounter::HiZDepthRects)];
+        m_HiZDepthRects = counters[static_cast<u32>(CullCounter::HiZFarRects)];
         m_HiZBehind = counters[static_cast<u32>(CullCounter::HiZBehind)];
 
         const auto* probe = reinterpret_cast<const u32*>(

@@ -322,7 +322,7 @@ namespace
         AppendUnsigned(line, 256, length, renderer.LastCullFlags());
         AppendText(line, 256, length, L" | hi-z: ");
         AppendUnsigned(line, 256, length, renderer.HiZDepthRectCount());
-        AppendText(line, 256, length, L" rects with depth, ");
+        AppendText(line, 256, length, L" footprints reaching the far plane, ");
         AppendUnsigned(line, 256, length, renderer.HiZBehindCount());
         AppendText(line, 256, length, L" behind");
         if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
