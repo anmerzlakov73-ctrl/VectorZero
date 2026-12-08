@@ -11,6 +11,11 @@
 // window is deliberately created without a resizable frame for this milestone:
 // the swap chain is sized exactly once, so no resize path is needed yet.
 //
+// Visibility is explicit: Create() calls ShowWindow(hwnd, SW_SHOW) and then
+// UpdateWindow(). SW_SHOWDEFAULT is deliberately *not* used, because it honours
+// STARTUPINFO.wShowWindow - a launcher that passes SW_HIDE (some debuggers and
+// shell runners do) would otherwise create a window nobody ever sees.
+//
 // <Windows.h> is included strictly by Window.cpp: this header only exposes
 // primitive types, and the native handle travels as an opaque void* (HWND), so
 // the platform header can be included by code that must stay Win32-free.
@@ -48,6 +53,10 @@ namespace VZ
         const wchar_t* Title = L"VectorZero";
         u32 Width = 1280;       // client area, pixels
         u32 Height = 720;       // client area, pixels
+        // Shows the window right after creation (SW_SHOW + UpdateWindow). Only an
+        // automated run (the --smoke path) turns this off: the swap chain needs a
+        // real HWND, but nothing has to be visible on a CI runner.
+        bool Visible = true;
     };
 
     class Window

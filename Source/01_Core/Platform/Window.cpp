@@ -106,6 +106,23 @@ namespace VZ
         m_CloseRequested = false;
         m_Minimized = false;
 
+        // Show first, then read the client rect: a window that has never been
+        // shown can still report the requested size, but only after the first
+        // show are the non-client metrics final.
+        if (desc.Visible)
+        {
+            (void)ShowWindow(window, SW_SHOW);
+
+            // Belt and braces: if the session ignored SW_SHOW (a launcher that
+            // forced STARTUPINFO.wShowWindow to SW_HIDE, a locked station, ...)
+            // fall back to an explicit normal show so the window is never silently
+            // invisible.
+            if (!IsWindowVisible(window)) (void)ShowWindow(window, SW_SHOWNORMAL);
+
+            (void)SetForegroundWindow(window);
+            (void)UpdateWindow(window);
+        }
+
         RECT client{};
         if (GetClientRect(window, &client))
         {
@@ -113,8 +130,13 @@ namespace VZ
             m_Height = static_cast<u32>(client.bottom - client.top);
         }
 
-        ShowWindow(window, SW_SHOWDEFAULT);
-        (void)UpdateWindow(window);
+        // A zero client area would make the swap chain impossible to create; ask
+        // for a sane fallback instead of failing later with a cryptic code.
+        if ((m_Width == 0u) || (m_Height == 0u))
+        {
+            m_Width = (desc.Width != 0u) ? desc.Width : 1280u;
+            m_Height = (desc.Height != 0u) ? desc.Height : 720u;
+        }
         return true;
     }
 

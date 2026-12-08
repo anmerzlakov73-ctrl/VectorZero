@@ -50,6 +50,44 @@ jobs:
         & msbuild @msbuildArgs 2>&1 | Tee-Object -FilePath $log
         exit $LASTEXITCODE
 
+    # Runtime check: the engine is not only compiled but actually started. The
+    # window stays off-screen (--smoke) and the process has to present exactly one
+    # bindless cube frame on whatever adapter is available (WARP on a runner) and
+    # exit 0. A timeout guards against a hung message loop.
+    - name: Run smoke test (--smoke, one frame)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        if (-not (Test-Path $exe)) {
+          Write-Host "::error::expected executable not found: $exe"
+          exit 1
+        }
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke' -PassThru
+        if (-not $process.WaitForExit(120000)) {
+          $process.Kill()
+          Write-Host "::error::--smoke did not finish within 120 s (hung render loop?)"
+          exit 1
+        }
+
+        $code = $process.ExitCode
+        if ($code -ne 0) {
+          $hint = switch ($code) {
+            40 { 'window creation' }
+            41 { 'D3D12 device creation' }
+            42 { 'swap chain creation' }
+            43 { 'present' }
+            44 { 'input initialisation' }
+            45 { 'cube pipeline creation' }
+            46 { 'message loop exited before the first frame' }
+            default { 'unknown stage' }
+          }
+          Write-Host "::error::--smoke exited with code $code ($hint)"
+          exit 1
+        }
+        Write-Host "--smoke OK: one frame presented, exit 0"
+
     # Belt and braces: even if a future edit loses /WX, any "warning C<nnnn>" in
     # the build log fails the job. Diagnostics are re-emitted as ::error::
     # annotations, so a red run is diagnosable from the API/PR page alone.
