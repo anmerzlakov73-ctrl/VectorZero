@@ -28,6 +28,9 @@
     <Filter Include="Telemetry">
       <UniqueIdentifier>{C9E60314-BD5F-4a7b-AE83-7F409B02CD3D}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Platform">
+      <UniqueIdentifier>{DAF71425-CE60-4b8c-BF94-8A51AC13DE4E}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Math\Math.h">
@@ -74,6 +77,12 @@
     </ClInclude>
     <ClCompile Include="Telemetry\Timer.cpp">
       <Filter>Telemetry</Filter>
+    </ClCompile>
+    <ClInclude Include="Platform\Window.h">
+      <Filter>Platform</Filter>
+    </ClInclude>
+    <ClCompile Include="Platform\Window.cpp">
+      <Filter>Platform</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>
