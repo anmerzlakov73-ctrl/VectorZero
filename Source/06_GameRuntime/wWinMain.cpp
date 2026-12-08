@@ -349,6 +349,11 @@ int WINAPI wWinMain(
     _In_ PWSTR pCmdLine,
     _In_ int nCmdShow)
 {
+    // Installed before anything else: the trace file and the crash filter are
+    // what make a headless launch diagnosable at all.
+    VZ::StartupTrace::SetLogFileFromEnvironment();
+    VZ::StartupTrace::InstallCrashHandler();
+    VZ::StartupTrace::Write(L"VectorZero: winmain entered\n");
     (void)hInstance;
     (void)hPrevInstance;
     (void)pCmdLine;

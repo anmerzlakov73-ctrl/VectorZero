@@ -5,6 +5,11 @@
 #include "02_RHI/ShaderLibrary.h"
 #include "06_GameRuntime/StartupTrace.h"
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <windows.h>
+#include <d3d12sdklayers.h>
+#endif
+
 #include <cstring>
 
 //
@@ -64,6 +69,50 @@ namespace VZ
 
         static_assert(sizeof(DemoRenderer::Vertex) == DemoRenderer::kVertexStride,
                       "Vertex struct must stay tightly packed at 24 bytes");
+
+#if defined(_MSC_VER) && defined(_DEBUG)
+        // Pulls the last few D3D12 debug-layer messages into the trace. Without it
+        // a failed CreateGraphicsPipelineState is just E_INVALIDARG and the reason
+        // ("shader model not supported", "root signature mismatch", ...) is lost.
+        void DumpDebugLayerMessages(ID3D12Device* device) noexcept
+        {
+            if (device == nullptr) return;
+
+            ID3D12InfoQueue* infoQueue = nullptr;
+            if (FAILED(device->QueryInterface(IID_PPV_ARGS(&infoQueue))) || (infoQueue == nullptr))
+            {
+                VZ::StartupTrace::Write(L"  (no D3D12 info queue: debug layer not enabled)\n");
+                return;
+            }
+
+            const UINT64 stored = infoQueue->GetNumStoredMessages();
+            VZ::StartupTrace::Write(L"  D3D12 debug layer messages:\n");
+
+            constexpr UINT64 kDumpLimit = 10;
+            const UINT64 first = (stored > kDumpLimit) ? (stored - kDumpLimit) : 0ull;
+
+            // Fixed buffer: messages are a few hundred bytes and the engine does not
+            // allocate on startup diagnostics.
+            alignas(16) static unsigned char messageBuffer[4096];
+
+            for (UINT64 index = first; index < stored; ++index)
+            {
+                SIZE_T size = 0;
+                if (FAILED(infoQueue->GetMessage(index, nullptr, &size)) || (size == 0)) continue;
+                if (size > sizeof(messageBuffer)) size = sizeof(messageBuffer);
+
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(messageBuffer);
+                if (FAILED(infoQueue->GetMessage(index, message, &size))) continue;
+                if (message->pDescription == nullptr) continue;
+
+                VZ::StartupTrace::WriteAscii("    ");
+                VZ::StartupTrace::WriteAscii(message->pDescription);
+                VZ::StartupTrace::WriteAscii("\n");
+            }
+
+            infoQueue->Release();
+        }
+#endif
     }
 
     bool DemoRenderer::Initialize(Rhi::RhiDevice& device, Rhi::RhiSwapChain& swapChain) noexcept
@@ -114,6 +163,11 @@ namespace VZ
         VZ::StartupTrace::Write(L"  stage 53: graphics pipeline state\n");
         if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc, L"VectorZero Cube PSO"))
         {
+            VZ::StartupTrace::WriteHex(L"  CreateGraphicsPipelineState hresult=",
+                                       static_cast<unsigned long>(m_PipelineState.LastResult()));
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
             return false;
         }
 

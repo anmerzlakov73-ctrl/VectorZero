@@ -66,6 +66,8 @@ jobs:
 
         $stdout = "smoke-${{ matrix.configuration }}-stdout.txt"
         $stderr = "smoke-${{ matrix.configuration }}-stderr.txt"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "smoke-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
 
         $process = Start-Process -FilePath $exe -ArgumentList '--smoke' -PassThru `
           -RedirectStandardOutput $stdout -RedirectStandardError $stderr
@@ -74,8 +76,8 @@ jobs:
           $process.Kill()
           $process.WaitForExit()
           $partial = ''
-          if (Test-Path $stderr) {
-            $partial = ((Get-Content $stderr) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
           }
           Write-Host "::error::--smoke did not finish within 120 s (hung render loop?). trace: $partial"
           exit 1
@@ -84,9 +86,11 @@ jobs:
         # The engine traces its startup stages to stderr, which is the only channel
         # a /SUBSYSTEM:WINDOWS process has when nothing is visible.
         $trace = ''
-        if (Test-Path $stderr) {
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        } elseif (Test-Path $stderr) {
           $trace = ((Get-Content $stderr) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
-          Get-Content $stderr | ForEach-Object { Write-Host $_ }
         }
 
         $code = $process.ExitCode

@@ -19,5 +19,23 @@ namespace VZ
         // Appends an ASCII line to stderr (if the handle was inherited) and to the
         // debugger. Null-terminated, no formatting, no allocation.
         void Write(const wchar_t* text) noexcept;
+
+        // Same, for text that is already ASCII (D3D12 debug-layer messages).
+        void WriteAscii(const char* text) noexcept;
+
+        // "<prefix>0x1234ABCD\n" - HRESULTs are the only thing that has to be
+        // formatted, and hex keeps them recognisable.
+        void WriteHex(const wchar_t* prefix, unsigned long value) noexcept;
+
+        // Mirrors every line into this file as well (append). Set once from the
+        // environment variable VZ_TRACE_FILE; used by CI, where stderr of a
+        // /SUBSYSTEM:WINDOWS process survives a kill far less reliably than a file.
+        void SetLogFileFromEnvironment() noexcept;
+
+        // Traces an unhandled SEH exception (access violation, illegal instruction,
+        // stack overflow) and terminates with the exception code. Without it the
+        // process disappears into Windows Error Reporting: no trace, no exit code,
+        // and the launcher waits for the reporting dialog instead of the process.
+        void InstallCrashHandler() noexcept;
     }
 }
