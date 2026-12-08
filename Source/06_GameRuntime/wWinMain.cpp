@@ -509,6 +509,44 @@ int WINAPI wWinMain(
     VZ::FlyCamera camera;
     camera.Initialize(cameraDesc);
 
+    // ---- keyboard self-check (automation path only) --------------------------
+    // Posts real WM_KEYDOWN / WM_KEYUP messages, so the whole chain is covered:
+    // window procedure -> Input -> FlyCamera. Mouse look arrives through Raw
+    // Input, which cannot be synthesised, so that half is only covered by an
+    // interactive run.
+    if (!interactive)
+    {
+        VZ::StartupTrace::Write(L"input: posting W to the window\n");
+
+        const VZ::Vec3 before = camera.Position();
+        HWND hwnd = static_cast<HWND>(window.NativeHandle());
+
+        (void)PostMessageW(hwnd, WM_KEYDOWN, static_cast<WPARAM>('W'), 0);
+        for (int pump = 0; pump < 4; ++pump) (void)window.PumpMessages();
+
+        camera.Update(input, 1.0f / 60.0f);
+        const VZ::Vec3 after = camera.Position();
+
+        (void)PostMessageW(hwnd, WM_KEYUP, static_cast<WPARAM>('W'), 0);
+        for (int pump = 0; pump < 4; ++pump) (void)window.PumpMessages();
+        input.EndFrame();
+
+        const VZ::Vec3 moved = after - before;
+        if (moved.LengthSq() <= 0.0f)
+        {
+            VZ::StartupTrace::Write(L"input: FAILED - W did not move the camera\n");
+            swapChain.WaitForGpu();
+            swapChain.Shutdown();
+            rhiDevice.Shutdown();
+            window.AttachInput(nullptr);
+            input.Shutdown();
+            window.Destroy();
+            return 47;
+        }
+
+        VZ::StartupTrace::Write(L"input: keyboard W moved the camera forward\n");
+    }
+
     VZ::Timer frameTimer;
     frameTimer.Start();
 

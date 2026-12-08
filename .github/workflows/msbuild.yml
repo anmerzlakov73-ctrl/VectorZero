@@ -110,6 +110,7 @@ jobs:
             56 { 'vertex upload' }
             57 { 'bindless SRV' }
             46 { 'message loop exited before the first frame' }
+            47 { 'keyboard self-check (W did not move the camera)' }
             default { 'unknown stage' }
           }
           Write-Host "::error::--smoke exited with code $code ($hint). trace: $trace"
