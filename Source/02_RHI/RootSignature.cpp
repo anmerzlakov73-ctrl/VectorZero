@@ -58,7 +58,15 @@ namespace VZ
             desc.pParameters = parameters;
             desc.NumStaticSamplers = 0;
             desc.pStaticSamplers = nullptr;
-            desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+            // The bindless shaders index ResourceDescriptorHeap/SamplerDescriptorHeap
+            // directly. D3D12 rejects the PSO unless the matching flags are set here
+            // ("Root Signature doesn't match Vertex Shader: Shader uses resource
+            // descriptor heap indexing, but root signature is missing the
+            // CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED flag"), and E_INVALIDARG is all the
+            // non-debug-layer build would report.
+            desc.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
+                D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
 
             ID3DBlob* signatureBlob = nullptr;
             ID3DBlob* errorBlob = nullptr;
