@@ -12,8 +12,10 @@
 // PipelineState.cpp - D3D12_GRAPHICS_PIPELINE_STATE_DESC with
 // InputLayout = {0, nullptr}.
 //
-// Rasterizer: solid fill, back-face culling, clockwise=false so the engine's
-// left-handed winding (CCW front faces after projection) matches the default.
+// Rasterizer: solid fill; CullMode and the winding convention come from
+// PipelineDesc. The engine is left-handed, so FrontCounterClockwise = FALSE means
+// "front faces run clockwise as seen from outside", i.e. the right-hand-rule
+// normal of a front face points away from the object.
 // Blend and depth-stencil states are the simple single-target defaults.
 //
 
@@ -48,7 +50,7 @@ namespace VZ
 
             pso.RasterizerState.FillMode = desc.Wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
             pso.RasterizerState.CullMode = desc.CullMode;
-            pso.RasterizerState.FrontCounterClockwise = FALSE;
+            pso.RasterizerState.FrontCounterClockwise = desc.FrontCounterClockwise ? TRUE : FALSE;
             pso.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
             pso.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
             pso.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;

@@ -47,6 +47,14 @@ namespace VZ
             DXGI_FORMAT RenderTargetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
             DXGI_FORMAT DepthStencilFormat = DXGI_FORMAT_D32_FLOAT;   // UNKNOWN = no depth
             D3D12_CULL_MODE CullMode = D3D12_CULL_MODE_BACK;
+
+            // D3D12 convention (and the engine's): FALSE means a triangle is
+            // front-facing when its vertices run clockwise as seen by the viewer.
+            // This engine is left-handed, so "outward normal by the right-hand
+            // rule" and "clockwise from outside" are the same thing - geometry that
+            // follows that rule survives D3D12_CULL_MODE_BACK, and geometry that
+            // does not disappears instead of showing its inside.
+            bool FrontCounterClockwise = false;
             D3D12_COMPARISON_FUNC DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
 
             bool DepthEnable = true;

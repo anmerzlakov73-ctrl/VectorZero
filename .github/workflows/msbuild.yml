@@ -112,11 +112,23 @@ jobs:
             57 { 'bindless SRV' }
             46 { 'message loop exited before the first frame' }
             47 { 'keyboard self-check (W did not move the camera)' }
+            49 { 'the frame was blank - geometry culled away (winding order)' }
             default { 'unknown stage' }
           }
           Write-Host "::error::--smoke exited with code $code ($hint). trace: $trace"
           exit 1
         }
+        if ($trace -notmatch 'pixels drawn') {
+          Write-Host "::error::the smoke run did not report the image check (nothing proved the cube was drawn). trace: $trace"
+          exit 1
+        }
+        # The image check is the evidence that the cube survived back-face culling:
+        # surface it as a notice so it shows up on the PR page, not only in the log.
+        $imageLine = 'image check: no figure reported'
+        if ($trace -match 'image: [^|]*pixels drawn \([0-9]+%\)') {
+          $imageLine = $Matches[0].Trim()
+        }
+        Write-Host "::notice::$imageLine"
         Write-Host "--smoke OK: one frame presented, exit 0. trace: $trace"
 
     # The portable bindless path (unbounded SRV descriptor table) is what every
