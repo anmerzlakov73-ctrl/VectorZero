@@ -18,7 +18,9 @@
 msbuild ApexCore.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-Шесть проектов: `01_Core` (память, job system, математика, телеметрия), `02_RHI` (D3D12-обёртки: устройство, swap chain, буферы, bindless-куча, ring-буфер), `03_Renderer` (камера, GPU-сцена, отсечение, отрисовка), `05_AssetCooker` (оффлайн-компилятор шейдеров), `06_GameRuntime` (окно и главный цикл).
+Пять проектов: `01_Core` (память, job system, математика, телеметрия), `02_RHI` (D3D12-обёртки: устройство, swap chain, буферы, bindless-куча, ring-буфер), `03_Renderer` (камера, GPU-сцена, отсечение, отрисовка), `05_AssetCooker` (оффлайн-компилятор шейдеров), `06_GameRuntime` (окно и главный цикл).
+
+Оба решения — `ApexCore.sln` и `VectorZero.sln` — содержат **все пять** проектов и явные `ProjectDependencies`: `06_GameRuntime` зависит от `05_AssetCooker`, `03_Renderer`, `02_RHI` и `01_Core`. Это не косметика: `06_GameRuntime` запускает `05_AssetCooker.exe` на этапе `CookShaders`, и если решения не знают о кукере, MSBuild собирает его с параметрами по умолчанию (`Debug|x64`) — Release-сборка падала с `MSB3073` и кодом `9009` (`05_AssetCooker.exe` не найден). CI проверяет целостность решений отдельным шагом за миллисекунды.
 
 ## Шейдеры компилируются до запуска, а не в рантайме
 

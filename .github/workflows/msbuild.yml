@@ -25,6 +25,84 @@ jobs:
     - name: Setup MSBuild
       uses: microsoft/setup-msbuild@v2
 
+    # Build-order gate, milliseconds instead of a second full build.
+    #
+    # 06_GameRuntime runs 05_AssetCooker.exe from its CookShaders step, so the tool
+    # must be built *first* and in the *same* configuration. That guarantee comes
+    # from the solution: a ProjectReference to a project the .sln does not list is
+    # built with default global properties (Debug|x64), so a Release build of a
+    # three-project VectorZero.sln died with MSB3073 / 9009 ("05_AssetCooker.exe is
+    # not recognized"). Both solutions must therefore list every project, map both
+    # configurations, and carry the explicit ProjectDependencies entry.
+    - name: Verify solution integrity (build order is guaranteed)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = $env:GITHUB_WORKSPACE
+        $failures = 0
+
+        $projects = @{}
+        foreach ($proj in Get-ChildItem -Path (Join-Path $root 'Source') -Filter *.vcxproj -Recurse) {
+          $text = Get-Content $proj.FullName -Raw
+          $m = [regex]::Match($text, '<ProjectGuid>\{([0-9A-Fa-f-]+)\}')
+          if (-not $m.Success) {
+            Write-Host "::error::project $($proj.Name) has no ProjectGuid"
+            $failures++
+            continue
+          }
+          $projects[$proj.BaseName] = $m.Groups[1].Value.ToUpper()
+        }
+        Write-Host "projects: $(($projects.Keys | Sort-Object) -join ', ')"
+
+        foreach ($slnName in @('ApexCore.sln', 'VectorZero.sln')) {
+          $sln = Join-Path $root $slnName
+          if (-not (Test-Path $sln)) {
+            Write-Host "::error::$slnName is missing"
+            $failures++
+            continue
+          }
+          $text = Get-Content $sln -Raw
+
+          foreach ($name in $projects.Keys) {
+            $guid = $projects[$name]
+            if ($text -notmatch [regex]::Escape('{' + $guid + '}')) {
+              Write-Host "::error::$slnName does not list $name ($guid); a ProjectReference to it would build out of band"
+              $failures++
+              continue
+            }
+            foreach ($conf in @('Debug', 'Release')) {
+              if ($text -notmatch [regex]::Escape('{' + $guid + '}.' + $conf + '|x64.Build.0')) {
+                Write-Host "::error::$slnName has no $conf|x64 build mapping for $name"
+                $failures++
+              }
+            }
+          }
+
+          if ($text -notmatch 'ProjectSection\(ProjectDependencies\) = postProject') {
+            Write-Host "::error::$slnName has no ProjectDependencies section; parallel builds may run 06_GameRuntime before the cooker"
+            $failures++
+          }
+        }
+
+        $runtime = Join-Path $root 'Source/06_GameRuntime/06_GameRuntime.vcxproj'
+        $runtimeText = Get-Content $runtime -Raw
+        $block = [regex]::Match($runtimeText, '<ProjectReference Include="[^"]*05_AssetCooker[^"]*">(?<body>.*?)</ProjectReference>', 'Singleline')
+        if (-not $block.Success) {
+          Write-Host "::error::06_GameRuntime does not reference 05_AssetCooker"
+          $failures++
+        }
+        else {
+          $body = $block.Groups['body'].Value
+          if ($body -notmatch 'ReferenceOutputAssembly>false') { Write-Host "::error::the cooker reference must not be an assembly reference"; $failures++ }
+          if ($body -notmatch 'LinkLibraryDependencies>false') { Write-Host "::error::the cooker reference must not be linked"; $failures++ }
+        }
+
+        if ($failures -ne 0) {
+          Write-Host "::error::solution integrity check found $failures problem(s)"
+          exit 1
+        }
+        Write-Host "solution integrity: every project listed, both configurations mapped, build order explicit"
+
     # Offline shader compilation, as its own step before anything that needs the
     # blobs. 05_AssetCooker is a console tool: it loads dxcompiler.dll itself (from
     # --dxc-dir, VZ_DXC_DIR, its own folder, the Windows SDK or PATH), compiles every
