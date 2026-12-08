@@ -180,6 +180,71 @@ namespace VZ
             WriteRawSrv(slot, resource, byteOffset, sizeBytes);
         }
 
+        u32 BindlessHeap::CreateTextureSrv(ID3D12Resource* resource, DXGI_FORMAT format,
+                                           u32 mostDetailedMip, u32 mipLevels) noexcept
+        {
+            if (!IsValid() || (resource == nullptr)) return kInvalidSlot;
+            if ((mipLevels == 0u) || (format == DXGI_FORMAT_UNKNOWN)) return kInvalidSlot;
+
+            const u32 slot = FindFreeSlot();
+            if (slot == kInvalidSlot) return kInvalidSlot;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = format;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Texture2D.MostDetailedMip = mostDetailedMip;
+            desc.Texture2D.MipLevels = mipLevels;
+            desc.Texture2D.PlaneSlice = 0;
+            desc.Texture2D.ResourceMinLODClamp = 0.0f;
+
+            m_Device->CreateShaderResourceView(resource, &desc, CpuHandle(slot));
+
+            m_Occupied[slot >> 6] |= (u64(1) << (slot & 63u));
+            ++m_Allocated;
+            return slot;
+        }
+
+        u32 BindlessHeap::CreateTextureUav(ID3D12Resource* resource, DXGI_FORMAT format,
+                                           u32 mipSlice) noexcept
+        {
+            if (!IsValid() || (resource == nullptr)) return kInvalidSlot;
+            if (format == DXGI_FORMAT_UNKNOWN) return kInvalidSlot;
+
+            const u32 slot = FindFreeSlot();
+            if (slot == kInvalidSlot) return kInvalidSlot;
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+            desc.Format = format;
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            desc.Texture2D.MipSlice = mipSlice;
+            desc.Texture2D.PlaneSlice = 0;
+
+            m_Device->CreateUnorderedAccessView(resource, nullptr, &desc, CpuHandle(slot));
+
+            m_Occupied[slot >> 6] |= (u64(1) << (slot & 63u));
+            ++m_Allocated;
+            return slot;
+        }
+
+        void BindlessHeap::UpdateTextureSrv(u32 slot, ID3D12Resource* resource,
+                                           DXGI_FORMAT format) noexcept
+        {
+            if ((slot == kInvalidSlot) || (m_Device == nullptr) || (resource == nullptr)) return;
+            if ((slot >= m_Capacity) || ((m_Occupied[slot >> 6] & (u64(1) << (slot & 63u))) == 0)) return;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = format;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Texture2D.MostDetailedMip = 0;
+            desc.Texture2D.MipLevels = 1;
+            desc.Texture2D.PlaneSlice = 0;
+            desc.Texture2D.ResourceMinLODClamp = 0.0f;
+
+            m_Device->CreateShaderResourceView(resource, &desc, CpuHandle(slot));
+        }
+
         void BindlessHeap::Release(u32 slot) noexcept
         {
             if (slot == kInvalidSlot) return;

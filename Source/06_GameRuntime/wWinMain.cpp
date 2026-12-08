@@ -1028,6 +1028,28 @@ int WINAPI wWinMain(
         // --- camera: WASD/QE + Raw Input mouse look ---
         camera.Update(input, deltaSeconds);
 
+        // --- debug keys: occlusion culling and a frozen cull -------------------
+        //
+        // 'O' turns the Hi-Z test off and on. With it off the frame still runs the
+        // same two phases, so the difference on screen is exactly what the pyramid
+        // removed - which is the only honest way to look at a culling bug.
+        //
+        // 'F' freezes the decision *and* the object array it was taken on: the frame
+        // keeps drawing that exact set while the camera flies on, so the culled
+        // geometry shows up as empty space behind the walls. It is a debug view, not
+        // a game feature; pressing it again resumes live culling on the next frame.
+        if (input.WasPressed(VZ::Key::O))
+        {
+            const bool enabled = renderer->ToggleOcclusion();
+            VZ::StartupTrace::Write(enabled ? L"occlusion: on\n" : L"occlusion: off\n");
+        }
+
+        if (input.WasPressed(VZ::Key::F))
+        {
+            const bool frozen = renderer->ToggleCullFrozen();
+            VZ::StartupTrace::Write(frozen ? L"cull: frozen\n" : L"cull: live\n");
+        }
+
         // --- world: stream the square, then rebase the live entities -----------
         //
         // Update() is two integer comparisons while the camera stays inside a chunk,
@@ -1129,15 +1151,27 @@ int WINAPI wWinMain(
             if (renderer->StatsAvailable())
             {
                 // The GPU decided this: the CPU never read the draw count to draw.
-                wchar_t cullLine[96] = {};
+                // The three culling numbers are the story of the frame: how many
+                // objects survived the frustum, how many of those the pyramid proved
+                // hidden in the previous frame, and how many of *those* phase 2 had to
+                // rescue once this frame's depth existed.
+                wchar_t cullLine[224] = {};
                 VZ::u32 cullLength = 0;
-                AppendText(cullLine, 96, cullLength, L"cull: ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer->VisibleCount());
-                AppendText(cullLine, 96, cullLength, L" of ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer->ObjectCount());
-                AppendText(cullLine, 96, cullLength, L" objects visible, ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer->IndirectDrawCount());
-                AppendText(cullLine, 96, cullLength, L" indirect draw");
+                AppendText(cullLine, 224, cullLength, L"cull: ");
+                AppendUnsigned(cullLine, 224, cullLength, renderer->VisibleCount());
+                AppendText(cullLine, 224, cullLength, L" of ");
+                AppendUnsigned(cullLine, 224, cullLength, renderer->ObjectCount());
+                AppendText(cullLine, 224, cullLength, L" objects visible, ");
+                AppendUnsigned(cullLine, 224, cullLength, renderer->IndirectDrawCount());
+                AppendText(cullLine, 224, cullLength, L" indirect draws | ");
+                AppendUnsigned(cullLine, 224, cullLength, renderer->FrustumPassedCount());
+                AppendText(cullLine, 224, cullLength, L" passed the frustum | ");
+                AppendUnsigned(cullLine, 224, cullLength, renderer->OccludedCount());
+                AppendText(cullLine, 224, cullLength, L" occluded by Hi-Z | ");
+                AppendUnsigned(cullLine, 224, cullLength, renderer->RescuedCount());
+                AppendText(cullLine, 224, cullLength, L" rescued by phase 2");
+                if (!renderer->OcclusionEnabled()) AppendText(cullLine, 224, cullLength, L" | occlusion off");
+                if (renderer->CullFrozen()) AppendText(cullLine, 224, cullLength, L" | cull frozen");
                 VZ::StartupTrace::Write(cullLine);
                 VZ::StartupTrace::Write(L"\n");
             }
@@ -1217,6 +1251,16 @@ int WINAPI wWinMain(
                                renderer->IndirectDrawCount(),
                                renderer->VisibleCount(),
                                renderer->StatsAvailable());
+            }
+
+            // The two debug modes are part of the title: a frozen frame looks like a
+            // bug otherwise, and "occlusion off" explains a visible-count jump.
+            if (refreshTitle || (framesPresented == 1u))
+            {
+                VZ::u32 titleLength = 0;
+                while ((title[titleLength] != L'\0') && (titleLength < 255u)) ++titleLength;
+                if (!renderer->OcclusionEnabled()) AppendText(title, 256, titleLength, L" | occlusion off");
+                if (renderer->CullFrozen()) AppendText(title, 256, titleLength, L" | cull frozen");
             }
 
             if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);

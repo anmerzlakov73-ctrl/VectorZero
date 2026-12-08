@@ -1,411 +1,271 @@
 #include "03_Renderer/CullPipeline.h"
 
 #include "02_RHI/DxilInfo.h"
+#include "01_Core/Diagnostics/StartupTrace.h"
 
-#if defined(_MSC_VER) && defined(_DEBUG)
-#include <d3d12sdklayers.h>
+#if defined(_MSC_VER)
+#include <windows.h>
 #endif
 
+#pragma comment(lib, "d3d12.lib")
+
 //
-// CullPipeline.cpp - root signature, compute pipeline state and the dispatch.
+// CullPipeline.cpp - root signature, four compute pipeline states and the binding
+// order of the two phases.
 //
-// Root parameters, in the order Cull.hlsl declares them:
-//
-//   [0] 32-bit constants, b0  - the six planes and the three counts (28 DWORDs)
-//   [1] root SRV,        t0  - the camera-relative object array
-//   [2] root UAV,        u0  - the compacted visible list
-//   [3] root UAV,        u1  - the counter pair (visible count, append index)
-//   [4] root UAV,        u2  - the D3D12_DRAW_ARGUMENTS ExecuteIndirect reads
-//
-// Every failure keeps the serialiser's own text: a root signature refused with
-// E_INVALIDARG and nothing else is untraceable, and this is exactly the layer
-// where the reasons ("root parameter N is invalid") live.
+// One root signature serves all four entry points: they differ only in which
+// buffers they touch, and a shared signature is what lets the renderer bind the
+// whole culling state once per phase instead of once per dispatch.
 //
 
 namespace VZ
 {
     namespace
     {
-        // What the device itself claims to support. A blob compiled for a higher
-        // model than this is refused with the same E_INVALIDARG as a broken
-        // signature, so the two numbers have to be printed together.
-        u32 DeviceShaderModel(ID3D12Device* device) noexcept
+        void AppendText(char* out, char* end, const char* text) noexcept
+        {
+            if (text == nullptr) return;
+            while ((*text != '\0') && (out < end)) *out++ = *text++;
+            *out = '\0';
+        }
+
+        void AppendHex(char* out, char* end, unsigned long value) noexcept
+        {
+            const char digits[16] = { '0', '1', '2', '3', '4', '5', '6', '7',
+                                      '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
+            if ((end - out) < 11) return;
+            *out++ = '0';
+            *out++ = 'x';
+            for (int shift = 28; shift >= 0; shift -= 4) *out++ = digits[(value >> shift) & 0xFu];
+            *out = '\0';
+        }
+
+        void AppendNumber(char* out, char* end, u64 value) noexcept
+        {
+            char digits[21] = {};
+            u32 count = 0;
+            do
+            {
+                digits[count++] = static_cast<char>('0' + (value % 10u));
+                value /= 10u;
+            }
+            while ((value != 0u) && (count < 20u));
+
+            while ((count > 0u) && (out < end)) *out++ = digits[--count];
+            *out = '\0';
+        }
+
+        // The device's highest supported shader model, encoded like
+        // DxilShaderModelValue (major << 8 | minor). 0 means "the device would not
+        // say", in which case the blob's own header is the only check.
+        u32 QueryDeviceShaderModel(ID3D12Device* device) noexcept
         {
             if (device == nullptr) return 0u;
 
             D3D12_FEATURE_DATA_SHADER_MODEL model{};
-            model.HighestShaderModel = D3D_SHADER_MODEL_6_6;
+            model.HighestShaderModel = D3D_SHADER_MODEL_6_0;
             if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model))))
             {
                 return 0u;
             }
-            return DxilShaderModelValue(static_cast<u32>(model.HighestShaderModel >> 4u) & 0x0Fu,
-                                        static_cast<u32>(model.HighestShaderModel) & 0x0Fu);
-        }
-
-        void AppendAscii(char* destination, u32 capacity, u32& length, const char* source) noexcept
-        {
-            if ((destination == nullptr) || (capacity == 0u) || (source == nullptr)) return;
-            for (u32 index = 0; (source[index] != '\0') && (length < (capacity - 1u)); ++index)
-            {
-                destination[length] = source[index];
-                ++length;
-            }
-            destination[length] = '\0';
-        }
-
-        void AppendHex(char* destination, u32 capacity, u32& length, u64 value) noexcept
-        {
-            static const char kDigits[] = "0123456789ABCDEF";
-            char text[19] = {};
-            u32 count = 0;
-            do
-            {
-                text[count] = kDigits[value & 0xFu];
-                ++count;
-                value >>= 4u;
-            }
-            while ((value != 0u) && (count < 16u));
-            text[count] = '\0';
-
-            AppendAscii(destination, capacity, length, "0x");
-            while (count > 0u)
-            {
-                --count;
-                const char one[2] = { text[count], '\0' };
-                AppendAscii(destination, capacity, length, one);
-            }
-        }
-
-        void AppendNumber(char* destination, u32 capacity, u32& length, u32 value) noexcept
-        {
-            char digits[11] = {};
-            u32 count = 0;
-            do
-            {
-                digits[count] = static_cast<char>('0' + (value % 10u));
-                ++count;
-                value /= 10u;
-            }
-            while ((value != 0u) && (count < 10u));
-
-            while (count > 0u)
-            {
-                --count;
-                const char one[2] = { digits[count], '\0' };
-                AppendAscii(destination, capacity, length, one);
-            }
-        }
-
-        // The debug layer knows why CreateComputePipelineState returned E_INVALIDARG
-        // and the HRESULT does not. Debug builds only: the interface is not part of
-        // a release runtime.
-        void AppendDebugLayerMessages(ID3D12Device* device, char* destination, u32 capacity) noexcept
-        {
-#if defined(_MSC_VER) && defined(_DEBUG)
-            if ((device == nullptr) || (destination == nullptr) || (capacity == 0u)) return;
-
-            ID3D12InfoQueue* queue = nullptr;
-            if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || (queue == nullptr)) return;
-
-            const UINT64 stored = queue->GetNumStoredMessages();
-            constexpr UINT64 kMessageLimit = 6;
-            const UINT64 first = (stored > kMessageLimit) ? (stored - kMessageLimit) : 0ull;
-
-            u32 length = 0;
-            while ((length < capacity) && (destination[length] != '\0')) ++length;
-
-            // One static scratch buffer, like SceneRenderer's dump: this is a
-            // failure path, and it must not be the thing that fails.
-            alignas(16) static unsigned char messageBuffer[2048];
-
-            for (UINT64 index = first; index < stored; ++index)
-            {
-                SIZE_T size = 0;
-                if (FAILED(queue->GetMessage(index, nullptr, &size)) || (size == 0u)) continue;
-                if (size > sizeof(messageBuffer)) continue;
-
-                auto* message = reinterpret_cast<D3D12_MESSAGE*>(messageBuffer);
-                if (FAILED(queue->GetMessage(index, message, &size))) continue;
-                if ((message->pDescription == nullptr) || (message->Severity > D3D12_MESSAGE_SEVERITY_WARNING)) continue;
-
-                AppendAscii(destination, capacity, length, " | debug layer: ");
-                AppendAscii(destination, capacity, length, message->pDescription);
-            }
-
-            queue->ClearStoredMessages();
-            queue->Release();
-#else
-            (void)device;
-            (void)destination;
-            (void)capacity;
-#endif
-        }
-
-        // Builds "Cull.cs.dxil is vs_6_0, not a compute shader" style text, then the
-        // device model, then the debug layer. Everything a support call needs.
-        void DescribeRefusal(char* destination,
-                             u32 capacity,
-                             const char* fileName,
-                             const DxilBlobInfo& info,
-                             u32 deviceModel,
-                             HRESULT result,
-                             ID3D12Device* device) noexcept
-        {
-            if ((destination == nullptr) || (capacity == 0u)) return;
-            destination[0] = '\0';
-
-            u32 length = 0;
-            AppendAscii(destination, capacity, length, fileName);
-            AppendAscii(destination, capacity, length, ": CreateComputePipelineState refused (HRESULT ");
-            AppendHex(destination, capacity, length, static_cast<u32>(result));
-            AppendAscii(destination, capacity, length, ")");
-
-            if (info.Valid)
-            {
-                char profile[16] = {};
-                AppendAscii(destination, capacity, length, "; blob is ");
-                AppendAscii(destination, capacity, length, WriteDxilProfile(info, profile, 16));
-            }
-            else
-            {
-                AppendAscii(destination, capacity, length, "; blob does not describe a shader model (");
-                AppendAscii(destination, capacity, length, (info.Problem != nullptr) ? info.Problem : "unknown");
-                AppendAscii(destination, capacity, length, ")");
-            }
-
-            AppendAscii(destination, capacity, length, ", device supports ");
-            AppendAscii(destination, capacity, length, "SM ");
-            AppendNumber(destination, capacity, length, (deviceModel >> 8u) & 0x0Fu);
-            AppendAscii(destination, capacity, length, ".");
-            AppendNumber(destination, capacity, length, deviceModel & 0x0Fu);
-
-            AppendDebugLayerMessages(device, destination, capacity);
-        }
-
-        void CopyErrorText(char* destination, u32 capacity, const char* source) noexcept
-        {
-            if ((destination == nullptr) || (capacity == 0u)) return;
-
-            u32 index = 0;
-            if (source != nullptr)
-            {
-                for (; (source[index] != '\0') && (index < (capacity - 1u)); ++index)
-                {
-                    destination[index] = source[index];
-                }
-            }
-            destination[index] = '\0';
+            return DxilShaderModelValue(static_cast<u32>(model.HighestShaderModel) >> 4u,
+                                        static_cast<u32>(model.HighestShaderModel) & 0xFu);
         }
     }
 
     u32 CullPipeline::GroupCount(u32 objectCount) noexcept
     {
         const u32 groups = (objectCount + kThreadGroupSize - 1u) / kThreadGroupSize;
-
-        // D3D12 allows at most 65535 groups per dimension; the object count would
-        // have to exceed four million to reach this, but a clamp keeps a future
-        // scene size from turning into a device removal.
-        return (groups > 65535u) ? 65535u : groups;
+        return (groups != 0u) ? groups : 1u;
     }
 
     bool CullPipeline::Initialize(ID3D12Device* device,
-                                  const void* cullShader,
-                                  u32 cullShaderSize,
-                                  const void* argumentsShader,
-                                  u32 argumentsShaderSize,
+                                  const void* cullPhase1Shader, u32 cullPhase1Size,
+                                  const void* argumentsPhase1Shader, u32 argumentsPhase1Size,
+                                  const void* cullPhase2Shader, u32 cullPhase2Size,
+                                  const void* argumentsPhase2Shader, u32 argumentsPhase2Size,
                                   const wchar_t* debugName) noexcept
     {
         Shutdown();
 
-        if ((device == nullptr) || (cullShader == nullptr) || (cullShaderSize == 0u))
-        {
-            m_LastStep = Step::RootSignature;
-            return false;
-        }
+        if (device == nullptr) return false;
+        if ((cullPhase1Shader == nullptr) || (cullPhase1Size == 0u)) return false;
+        if ((argumentsPhase1Shader == nullptr) || (argumentsPhase1Size == 0u)) return false;
+        if ((cullPhase2Shader == nullptr) || (cullPhase2Size == 0u)) return false;
+        if ((argumentsPhase2Shader == nullptr) || (argumentsPhase2Size == 0u)) return false;
 
         // ---- root signature ---------------------------------------------------
         m_LastStep = Step::RootSignature;
 
-        D3D12_ROOT_PARAMETER parameters[5] = {};
+        D3D12_DESCRIPTOR_RANGE hiZRange{};
+        hiZRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        hiZRange.NumDescriptors = 1;
+        hiZRange.BaseShaderRegister = 0;                     // t0: the depth pyramid
+        hiZRange.RegisterSpace = 0;
+        hiZRange.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_ROOT_PARAMETER parameters[10] = {};
 
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[0].Constants.ShaderRegister = 0;         // b0
+        parameters[0].Constants.ShaderRegister = 0;          // b0
         parameters[0].Constants.RegisterSpace = 0;
         parameters[0].Constants.Num32BitValues = kRootConstantCount;
         parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        parameters[1].Descriptor.ShaderRegister = 0;        // t0
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;           // b1
+        parameters[1].Descriptor.ShaderRegister = 1;
         parameters[1].Descriptor.RegisterSpace = 0;
         parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        parameters[2].Descriptor.ShaderRegister = 0;        // u0
-        parameters[2].Descriptor.RegisterSpace = 0;
+        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[2].DescriptorTable.NumDescriptorRanges = 1;
+        parameters[2].DescriptorTable.pDescriptorRanges = &hiZRange;
         parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-        parameters[3] = parameters[2];
-        parameters[3].Descriptor.ShaderRegister = 1;        // u1
+        parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;           // t1: objects
+        parameters[3].Descriptor.ShaderRegister = 1;
+        parameters[3].Descriptor.RegisterSpace = 0;
+        parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-        parameters[4] = parameters[2];
-        parameters[4].Descriptor.ShaderRegister = 2;        // u2
+        for (u32 index = 0; index < 6u; ++index)
+        {
+            D3D12_ROOT_PARAMETER& parameter = parameters[4 + index];
+            parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;           // u0..u5
+            parameter.Descriptor.ShaderRegister = index;
+            parameter.Descriptor.RegisterSpace = 0;
+            parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        }
 
-        D3D12_ROOT_SIGNATURE_DESC signatureDesc{};
-        signatureDesc.NumParameters = 5;
-        signatureDesc.pParameters = parameters;
-        signatureDesc.NumStaticSamplers = 0;
-        signatureDesc.pStaticSamplers = nullptr;
-        // No input assembler flags: this is a compute signature. The shader stages
-        // are not restricted either way - a compute root signature is only bound to
-        // a compute pipeline state.
-        signatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        D3D12_ROOT_SIGNATURE_DESC desc{};
+        desc.NumParameters = 10;
+        desc.pParameters = parameters;
+        desc.NumStaticSamplers = 0;
+        desc.pStaticSamplers = nullptr;
+        desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
-        ID3DBlob* signatureBlob = nullptr;
-        ID3DBlob* errorBlob = nullptr;
-
-        HRESULT result = D3D12SerializeRootSignature(&signatureDesc,
-                                                     D3D_ROOT_SIGNATURE_VERSION_1,
-                                                     &signatureBlob,
-                                                     &errorBlob);
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* error = nullptr;
+        HRESULT result = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error);
         m_LastResult = static_cast<long>(result);
 
-        if (FAILED(result) || (signatureBlob == nullptr))
+        char* const end = m_LastError + kMaxErrorText - 1;
+        m_LastError[0] = '\0';
+
+        if (FAILED(result) || (blob == nullptr))
         {
-            if (errorBlob != nullptr)
+            AppendText(m_LastError, end, "D3D12SerializeRootSignature(cull) failed, hresult=");
+            AppendHex(m_LastError, end, static_cast<unsigned long>(result));
+            if (error != nullptr)
             {
-                CopyErrorText(m_LastError, kMaxErrorText,
-                              static_cast<const char*>(errorBlob->GetBufferPointer()));
-                errorBlob->Release();
+                AppendText(m_LastError, end, ": ");
+                AppendText(m_LastError, end, static_cast<const char*>(error->GetBufferPointer()));
+                error->Release();
             }
-            if (signatureBlob != nullptr) signatureBlob->Release();
+            if (blob != nullptr) blob->Release();
             return false;
         }
 
-        result = device->CreateRootSignature(0,
-                                             signatureBlob->GetBufferPointer(),
-                                             signatureBlob->GetBufferSize(),
+        result = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                              IID_PPV_ARGS(&m_RootSignature));
-        signatureBlob->Release();
-        if (errorBlob != nullptr) errorBlob->Release();
-
         m_LastResult = static_cast<long>(result);
+        blob->Release();
+        if (error != nullptr) error->Release();
+
         if (FAILED(result) || (m_RootSignature == nullptr))
         {
             m_RootSignature = nullptr;
-            CopyErrorText(m_LastError, kMaxErrorText, "CreateRootSignature refused the culling signature");
+            AppendText(m_LastError, end, "CreateRootSignature(cull) failed, hresult=");
+            AppendHex(m_LastError, end, static_cast<unsigned long>(result));
             return false;
         }
 
-        if (debugName != nullptr) m_RootSignature->SetName(debugName);
+        (void)m_RootSignature->SetName((debugName != nullptr) ? debugName : L"VectorZero Cull Root Signature");
 
-        // ---- blob sanity, before the driver is asked anything -----------------
-        // CreateComputePipelineState answers E_INVALIDARG for "wrong shader model",
-        // "not a compute shader", "truncated blob" and "driver does not like it"
-        // alike, so the blob is read here first: a stale or mismatched cook then
-        // reports itself instead of hiding behind the driver.
-        const DxilBlobInfo cullInfo = DescribeDxilBlob(cullShader, cullShaderSize);
-        const DxilBlobInfo argumentsInfo = DescribeDxilBlob(argumentsShader, argumentsShaderSize);
-        const u32 deviceModel = DeviceShaderModel(device);
-
+        // ---- pipeline states --------------------------------------------------
         m_LastStep = Step::PipelineState;
 
-        if (!cullInfo.Valid)
-        {
-            u32 length = 0;
-            m_LastError[0] = '\0';
-            AppendAscii(m_LastError, kMaxErrorText, length, "Cull.cs.dxil is not a usable DXIL blob (");
-            AppendAscii(m_LastError, kMaxErrorText, length,
-                        (cullInfo.Problem != nullptr) ? cullInfo.Problem : "unknown");
-            AppendAscii(m_LastError, kMaxErrorText, length, "); re-cook the shaders (05_AssetCooker)");
-            m_LastResult = static_cast<long>(E_INVALIDARG);
-            return false;
-        }
+        const u32 deviceModel = QueryDeviceShaderModel(device);
 
-        if (cullInfo.ShaderKind != static_cast<u32>(DxilShaderKind::Compute))
+        struct BlobSpec
         {
-            u32 length = 0;
-            char profile[16] = {};
-            m_LastError[0] = '\0';
-            AppendAscii(m_LastError, kMaxErrorText, length, "Cull.cs.dxil is ");
-            AppendAscii(m_LastError, kMaxErrorText, length, WriteDxilProfile(cullInfo, profile, 16));
-            AppendAscii(m_LastError, kMaxErrorText, length,
-                        ", not a compute shader: the manifest entry and the blob do not match");
-            m_LastResult = static_cast<long>(E_INVALIDARG);
-            return false;
-        }
+            const void* Data;
+            u32 Size;
+            const char* Name;
+            ID3D12PipelineState** Destination;
+        };
 
-        if ((deviceModel != 0u) &&
-            (DxilShaderModelValue(cullInfo.Major, cullInfo.Minor) > deviceModel))
+        BlobSpec specs[4] = {
+            { cullPhase1Shader, cullPhase1Size, "Cull.cs.dxil", &m_Phase1PipelineState },
+            { argumentsPhase1Shader, argumentsPhase1Size, "CullArgs.cs.dxil", &m_Phase1ArgumentsPipelineState },
+            { cullPhase2Shader, cullPhase2Size, "CullAgain.cs.dxil", &m_Phase2PipelineState },
+            { argumentsPhase2Shader, argumentsPhase2Size, "CullArgsAgain.cs.dxil", &m_Phase2ArgumentsPipelineState },
+        };
+
+        for (u32 index = 0; index < 4u; ++index)
         {
-            u32 length = 0;
-            m_LastError[0] = '\0';
-            AppendAscii(m_LastError, kMaxErrorText, length, "Cull.cs.dxil was cooked for a higher model than the device supports (");
-            AppendAscii(m_LastError, kMaxErrorText, length, "device SM ");
-            AppendNumber(m_LastError, kMaxErrorText, length, (deviceModel >> 8u) & 0x0Fu);
-            AppendAscii(m_LastError, kMaxErrorText, length, ".");
-            AppendNumber(m_LastError, kMaxErrorText, length, deviceModel & 0x0Fu);
-            AppendAscii(m_LastError, kMaxErrorText, length, "); the manifest must target a supported profile");
-            m_LastResult = static_cast<long>(E_INVALIDARG);
-            return false;
-        }
+            const BlobSpec& spec = specs[index];
+            const DxilBlobInfo info = DescribeDxilBlob(spec.Data, spec.Size);
 
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
-        pipelineDesc.pRootSignature = m_RootSignature;
-        pipelineDesc.CS.pShaderBytecode = cullShader;
-        pipelineDesc.CS.BytecodeLength = cullShaderSize;
-        pipelineDesc.NodeMask = 0;
-        pipelineDesc.CachedPSO = {};
-        pipelineDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
-
-        // The frustum culler is created first: it is the shader the frame cannot do
-        // without, so if the device refuses *everything* its name should be on the
-        // error. (The argument builder used to be created first, which made a
-        // device-wide refusal look like a problem with CullArgs.cs.)
-        {
-            const HRESULT cullResult = device->CreateComputePipelineState(&pipelineDesc,
-                                                                          IID_PPV_ARGS(&m_PipelineState));
-            m_LastResult = static_cast<long>(cullResult);
-            if (FAILED(cullResult) || (m_PipelineState == nullptr))
+            // A stale, truncated or wrongly targeted blob is reported as exactly
+            // that, instead of as the E_INVALIDARG the driver would return.
+            if (!info.Valid || (info.ShaderKind != static_cast<u32>(DxilShaderKind::Compute)))
             {
-                m_PipelineState = nullptr;
-                DescribeRefusal(m_LastError, kMaxErrorText, "Cull.cs.dxil", cullInfo, deviceModel,
-                                cullResult, device);
-                return false;
-            }
-        }
-
-        // Same signature, same bindings, separate entry point: the arguments can
-        // only be filled once every culling thread has finished.
-        if ((argumentsShader != nullptr) && (argumentsShaderSize > 0u))
-        {
-            if (!argumentsInfo.Valid || (argumentsInfo.ShaderKind != static_cast<u32>(DxilShaderKind::Compute)))
-            {
-                u32 length = 0;
+                char profile[16] = {};
                 m_LastError[0] = '\0';
-                AppendAscii(m_LastError, kMaxErrorText, length, "CullArgs.cs.dxil is not a usable compute blob (");
-                AppendAscii(m_LastError, kMaxErrorText, length,
-                            (argumentsInfo.Problem != nullptr) ? argumentsInfo.Problem : "wrong shader kind");
-                AppendAscii(m_LastError, kMaxErrorText, length, "); re-cook the shaders");
+                AppendText(m_LastError, end, spec.Name);
+                AppendText(m_LastError, end, " is not a usable compute blob (");
+                AppendText(m_LastError, end, info.Valid ? DxilShaderKindName(info.ShaderKind)
+                                                        : ((info.Problem != nullptr) ? info.Problem : "unreadable"));
+                AppendText(m_LastError, end, "; ");
+                AppendText(m_LastError, end, WriteDxilProfile(info, profile, 16));
+                AppendText(m_LastError, end, "); re-cook the shaders");
                 m_LastResult = static_cast<long>(E_INVALIDARG);
                 return false;
             }
 
-            D3D12_COMPUTE_PIPELINE_STATE_DESC argumentsDesc = pipelineDesc;
-            argumentsDesc.CS.pShaderBytecode = argumentsShader;
-            argumentsDesc.CS.BytecodeLength = argumentsShaderSize;
-
-            const HRESULT argumentsResult = device->CreateComputePipelineState(&argumentsDesc,
-                                                                               IID_PPV_ARGS(&m_ArgumentsPipelineState));
-            m_LastResult = static_cast<long>(argumentsResult);
-            if (FAILED(argumentsResult) || (m_ArgumentsPipelineState == nullptr))
+            if ((deviceModel != 0u) && (DxilShaderModelValue(info.Major, info.Minor) > deviceModel))
             {
-                m_ArgumentsPipelineState = nullptr;
-                DescribeRefusal(m_LastError, kMaxErrorText, "CullArgs.cs.dxil", argumentsInfo, deviceModel,
-                                argumentsResult, device);
+                m_LastError[0] = '\0';
+                AppendText(m_LastError, end, spec.Name);
+                AppendText(m_LastError, end, " was cooked for a higher model than the device supports (device SM ");
+                AppendNumber(m_LastError, end, (deviceModel >> 8u) & 0x0Fu);
+                AppendText(m_LastError, end, ".");
+                AppendNumber(m_LastError, end, deviceModel & 0x0Fu);
+                AppendText(m_LastError, end, ")");
+                m_LastResult = static_cast<long>(E_INVALIDARG);
+                return false;
+            }
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc{};
+            pipelineDesc.pRootSignature = m_RootSignature;
+            pipelineDesc.CS.pShaderBytecode = spec.Data;
+            pipelineDesc.CS.BytecodeLength = spec.Size;
+            pipelineDesc.NodeMask = 0;
+            pipelineDesc.CachedPSO = {};
+            pipelineDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+
+            const HRESULT createResult = device->CreateComputePipelineState(&pipelineDesc,
+                                                                            IID_PPV_ARGS(spec.Destination));
+            m_LastResult = static_cast<long>(createResult);
+            if (FAILED(createResult) || (*spec.Destination == nullptr))
+            {
+                *spec.Destination = nullptr;
+                char profile[16] = {};
+                m_LastError[0] = '\0';
+                AppendText(m_LastError, end, "CreateComputePipelineState(");
+                AppendText(m_LastError, end, spec.Name);
+                AppendText(m_LastError, end, ") failed, hresult=");
+                AppendHex(m_LastError, end, static_cast<unsigned long>(createResult));
+                AppendText(m_LastError, end, " blob=");
+                AppendText(m_LastError, end, WriteDxilProfile(info, profile, 16));
                 return false;
             }
         }
+
+        (void)m_Phase1PipelineState->SetName(L"VectorZero Cull Phase 1 PSO");
+        (void)m_Phase1ArgumentsPipelineState->SetName(L"VectorZero Cull Args Phase 1 PSO");
+        (void)m_Phase2PipelineState->SetName(L"VectorZero Cull Phase 2 PSO");
+        (void)m_Phase2ArgumentsPipelineState->SetName(L"VectorZero Cull Args Phase 2 PSO");
 
         m_LastStep = Step::Ok;
         return true;
@@ -413,16 +273,17 @@ namespace VZ
 
     void CullPipeline::Shutdown() noexcept
     {
-        if (m_ArgumentsPipelineState != nullptr)
+        ID3D12PipelineState** states[4] = { &m_Phase2ArgumentsPipelineState, &m_Phase2PipelineState,
+                                            &m_Phase1ArgumentsPipelineState, &m_Phase1PipelineState };
+        for (u32 index = 0; index < 4u; ++index)
         {
-            m_ArgumentsPipelineState->Release();
-            m_ArgumentsPipelineState = nullptr;
+            if (*states[index] != nullptr)
+            {
+                (*states[index])->Release();
+                *states[index] = nullptr;
+            }
         }
-        if (m_PipelineState != nullptr)
-        {
-            m_PipelineState->Release();
-            m_PipelineState = nullptr;
-        }
+
         if (m_RootSignature != nullptr)
         {
             m_RootSignature->Release();
@@ -434,40 +295,84 @@ namespace VZ
         m_LastError[0] = '\0';
     }
 
-    void CullPipeline::Dispatch(ID3D12GraphicsCommandList* commandList,
-                                const CullConstants& constants,
-                                D3D12_GPU_VIRTUAL_ADDRESS objects,
-                                D3D12_GPU_VIRTUAL_ADDRESS visible,
-                                D3D12_GPU_VIRTUAL_ADDRESS counter,
-                                D3D12_GPU_VIRTUAL_ADDRESS arguments) const noexcept
+    void CullPipeline::Bind(ID3D12GraphicsCommandList* commandList,
+                            const CullConstants& constants,
+                            D3D12_GPU_VIRTUAL_ADDRESS frameConstants,
+                            D3D12_GPU_DESCRIPTOR_HANDLE hiZTable,
+                            D3D12_GPU_VIRTUAL_ADDRESS objects,
+                            D3D12_GPU_VIRTUAL_ADDRESS visiblePhase1,
+                            D3D12_GPU_VIRTUAL_ADDRESS candidates,
+                            D3D12_GPU_VIRTUAL_ADDRESS visiblePhase2,
+                            D3D12_GPU_VIRTUAL_ADDRESS counters,
+                            D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase1,
+                            D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase2) const noexcept
     {
         if ((commandList == nullptr) || !IsValid()) return;
 
         commandList->SetComputeRootSignature(m_RootSignature);
         commandList->SetComputeRoot32BitConstants(0, kRootConstantCount, &constants, 0);
-        commandList->SetComputeRootShaderResourceView(1, objects);
-        commandList->SetComputeRootUnorderedAccessView(2, visible);
-        commandList->SetComputeRootUnorderedAccessView(3, counter);
-        commandList->SetComputeRootUnorderedAccessView(4, arguments);
+        commandList->SetComputeRootConstantBufferView(1, frameConstants);
+        commandList->SetComputeRootDescriptorTable(2, hiZTable);
+        commandList->SetComputeRootShaderResourceView(3, objects);
+        commandList->SetComputeRootUnorderedAccessView(4, visiblePhase1);
+        commandList->SetComputeRootUnorderedAccessView(5, candidates);
+        commandList->SetComputeRootUnorderedAccessView(6, visiblePhase2);
+        commandList->SetComputeRootUnorderedAccessView(7, counters);
+        commandList->SetComputeRootUnorderedAccessView(8, argumentsPhase1);
+        commandList->SetComputeRootUnorderedAccessView(9, argumentsPhase2);
+    }
 
-        // ---- pass 1: frustum cull -------------------------------------------
-        commandList->SetPipelineState(m_PipelineState);
+    void CullPipeline::DispatchPhase1(ID3D12GraphicsCommandList* commandList, u32 objectCount) const noexcept
+    {
+        if ((commandList == nullptr) || (m_Phase1PipelineState == nullptr)) return;
+
+        commandList->SetPipelineState(m_Phase1PipelineState);
+        commandList->Dispatch(GroupCount(objectCount), 1, 1);
+    }
+
+    void CullPipeline::BuildArgumentsPhase1(ID3D12GraphicsCommandList* commandList) const noexcept
+    {
+        if ((commandList == nullptr) || (m_Phase1ArgumentsPipelineState == nullptr)) return;
 
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-        barrier.UAV.pResource = nullptr;      // global: covers counter and visible list
+        barrier.UAV.pResource = nullptr;         // covers the counters and the lists
 
-        commandList->Dispatch(GroupCount(constants.ObjectCount), 1, 1);
-
-        // The argument builder reads the counter the first pass just wrote.
         commandList->ResourceBarrier(1, &barrier);
 
-        // ---- pass 2: draw arguments -----------------------------------------
-        if (m_ArgumentsPipelineState != nullptr)
-        {
-            commandList->SetPipelineState(m_ArgumentsPipelineState);
-            commandList->Dispatch(1, 1, 1);
-        }
+        commandList->SetPipelineState(m_Phase1ArgumentsPipelineState);
+        commandList->Dispatch(1, 1, 1);
+    }
+
+    void CullPipeline::DispatchPhase2(ID3D12GraphicsCommandList* commandList,
+                                      u32 candidateCapacity) const noexcept
+    {
+        if ((commandList == nullptr) || (m_Phase2PipelineState == nullptr)) return;
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.UAV.pResource = nullptr;         // the candidate list the test reads
+
+        commandList->ResourceBarrier(1, &barrier);
+
+        commandList->SetPipelineState(m_Phase2PipelineState);
+        commandList->Dispatch(GroupCount(candidateCapacity), 1, 1);
+    }
+
+    void CullPipeline::BuildArgumentsPhase2(ID3D12GraphicsCommandList* commandList) const noexcept
+    {
+        if ((commandList == nullptr) || (m_Phase2ArgumentsPipelineState == nullptr)) return;
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.UAV.pResource = nullptr;
+
+        commandList->ResourceBarrier(1, &barrier);
+
+        commandList->SetPipelineState(m_Phase2ArgumentsPipelineState);
+        commandList->Dispatch(1, 1, 1);
     }
 }

@@ -8,6 +8,7 @@
 #include "02_RHI/UploadRingBuffer.h"
 #include "03_Renderer/CullPipeline.h"
 #include "03_Renderer/GpuScene.h"
+#include "03_Renderer/HiZPyramid.h"
 #include "03_Renderer/RenderCamera.h"
 #include "03_Renderer/ShaderCache.h"
 
@@ -17,19 +18,25 @@
 // What one frame does, in order, all of it on the GPU after the CPU has written
 // one object array:
 //
-//   1. GpuScene rebases 10 000 object positions against the camera in double
-//      precision and hands them to the upload ring (one memcpy-sized write).
-//   2. CullPipeline dispatches Assets/Shaders/Cull.cs over every object: six
-//      frustum plane tests, an atomic append of the survivors into a compacted
-//      index list, then a one-thread dispatch that turns the count into
-//      D3D12_DRAW_ARGUMENTS.
-//   3. ExecuteIndirect issues the whole visible set as *one* draw: a unit cube
-//      instanced once per surviving object, with the vertex shader pulling its
-//      vertex data and its per-object transform out of raw buffers by index.
+//   1. The object array reaches the upload ring: either 04_World's camera-relative
+//      records (one memcpy) or GpuScene's own rebasing pass.
+//   2. CullPhase1 tests every object against the six frustum planes and then, with
+//      the depth pyramid left over from the previous frame, against what is
+//      already on screen. Survivors go to the phase-1 list, provably hidden
+//      objects to the candidate list. BuildArgumentsPhase1 fills the draw
+//      arguments.
+//   3. ExecuteIndirect draws the phase-1 list: a unit cube instanced once per
+//      surviving object, with the vertex shader pulling its vertex data and its
+//      per-object transform out of raw buffers by index.
+//   4. The depth those draws produced is reduced into a fresh pyramid
+//      (BuildHiZ.hlsl), and CullPhase2 re-tests *only the candidates* against it
+//      with the current view-projection. Whatever opened up during this frame is
+//      appended to the phase-2 list and drawn by a second ExecuteIndirect - so a
+//      fast camera turn cannot leave a hole or pop an object in one frame late.
 //
 // The CPU never learns how many objects are visible, never loops over objects per
-// draw and never touches the argument buffer. That is the point of the exercise:
-// the cost of a frame is one dispatch, one tiny dispatch and one draw call.
+// draw and never touches an argument buffer. That is the point of the exercise:
+// the cost of a frame is four tiny dispatches, a depth reduction and two draws.
 //
 // Bindless still has two implementations, chosen from the device's own report and
 // overridable with --descriptor-table (see 02_RHI/RootSignature.h):
@@ -107,12 +114,18 @@ namespace VZ
         // Capacity, not a count: the count changes every time a chunk loads.
         static constexpr u32 kMaxFrameObjects = 20000;
 
-        // The visible list is one 32-bit index per object.
+        // One 32-bit index per object, three lists: phase-1 survivors, the
+        // candidates that were occluded in the previous frame, and the phase-2
+        // rescues. All three are sized for the ceiling, so a listing can never be
+        // silently truncated.
         static constexpr u32 kVisibleBufferBytes = kMaxFrameObjects * 4u;
 
-        // Two 32-bit counters: [0] = last frame's visible count (telemetry),
-        // [1] = the atomic append index, reset by the argument builder.
-        static constexpr u32 kCounterBytes = 8u;
+        // The shared counter block (see CullPipeline::CullCounter):
+        // [0] visible total, [1] phase-1 append index, [2] frustum-passed,
+        // [3] occluded, [4] candidate append, [5] phase-2 append,
+        // [6] resolved phase-1 count, [7..15] reserved.
+        static constexpr u32 kCounterCount = static_cast<u32>(CullCounter::Count);
+        static constexpr u32 kCounterBytes = kCounterCount * 4u;
 
         // D3D12_DRAW_ARGUMENTS is four 32-bit fields.
         static constexpr u32 kArgumentBytes = 16u;
@@ -212,8 +225,40 @@ namespace VZ
             return static_cast<u64>(kMaxFrameObjects) * static_cast<u64>(sizeof(GpuObject));
         }
 
+        // ---- occlusion culling controls --------------------------------------
+        //
+        // Runtime toggles, both for the demo keys and for the headless runs. They
+        // only choose which dispatches are recorded; no buffer is reallocated, so
+        // flipping them cannot fail and cannot hitch.
+        void SetOcclusionEnabled(bool enabled) noexcept { m_OcclusionEnabled = enabled; }
+        bool OcclusionEnabled() const noexcept { return m_OcclusionEnabled; }
+        bool ToggleOcclusion() noexcept
+        {
+            m_OcclusionEnabled = !m_OcclusionEnabled;
+            return m_OcclusionEnabled;
+        }
+
+        // Freeze holds the last culling decision *and* the object array it refers
+        // to: the frame keeps drawing exactly what it drew at the moment of the
+        // freeze while the camera flies on, which is how the culled geometry
+        // becomes visible as empty space behind the walls.
+        void SetCullFrozen(bool frozen) noexcept { m_CullFrozen = frozen; }
+        bool CullFrozen() const noexcept { return m_CullFrozen; }
+        bool ToggleCullFrozen() noexcept
+        {
+            m_CullFrozen = !m_CullFrozen;
+            return m_CullFrozen;
+        }
+
         // ---- telemetry -------------------------------------------------------
-        u32 IndirectDrawCount() const noexcept { return 1; }
+        // Two ExecuteIndirect calls now: the phase-1 list and the phase-2 rescues.
+        u32 IndirectDrawCount() const noexcept { return 2; }
+
+        // Last frame's culling numbers (valid once ResolveStats() succeeded).
+        u32 FrustumPassedCount() const noexcept { return m_FrustumCount; }
+        u32 OccludedCount() const noexcept { return m_OccludedCount; }
+        u32 RescuedCount() const noexcept { return m_RescuedCount; }
+        const HiZPyramid& HiZ() const noexcept { return m_HiZ; }
 
         // Visible count of the last frame that was read back (0 until a capture
         // completed). The renderer never reads this to draw - it exists only for
@@ -260,14 +305,23 @@ namespace VZ
         bool CreateCullPipeline(Rhi::RhiDevice& device, InitStage& stage) noexcept;
         bool CreateIndirectResources(Rhi::RhiDevice& device, InitStage& stage) noexcept;
 
-        // First-frame setup of the three indirect buffers: COMMON -> UNORDERED_ACCESS.
-        // No CPU copy, no second command list, no fence.
-        bool InitializeIndirectStates(ID3D12GraphicsCommandList* commandList) noexcept;
-
-        // Clears the counter pair on the GPU. Called every frame, before the culling
-        // dispatch, so the append index never depends on the argument builder having
-        // run in the previous frame.
+        // Clears the whole counter block on the GPU. Called every frame, before the
+        // culling dispatches, so an append index never depends on the argument
+        // builder having run in the previous frame.
         bool ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept;
+
+        // Records one transition, skipping it when the resource is already there.
+        static void TransitionTo(ID3D12GraphicsCommandList* commandList,
+                                 ID3D12Resource* resource,
+                                 D3D12_RESOURCE_STATES& current,
+                                 D3D12_RESOURCE_STATES next) noexcept;
+
+        // One ExecuteIndirect over `arguments`, reading its index list through
+        // `visibleSlot`. Both draws share this path, so the two cannot drift.
+        void RecordDraw(ID3D12GraphicsCommandList* commandList,
+                        ID3D12Resource* arguments,
+                        u32 visibleSlot,
+                        D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept;
 
         // Writes the diagnostic and, in a debug build, dumps the debug layer.
         bool FailIndirect(Rhi::RhiDevice& device, const char* message) noexcept;
@@ -275,6 +329,7 @@ namespace VZ
         bool WriteDiagnostic(const char* prefix, const char* detail) noexcept;
 
         Rhi::RhiDevice* m_Device = nullptr;         // borrowed
+        Rhi::RhiSwapChain* m_SwapChain = nullptr;   // borrowed: the depth buffer lives there
 
         ShaderCache                m_Shaders;
         GpuScene                   m_Scene;
@@ -283,20 +338,57 @@ namespace VZ
         Rhi::RootSignature         m_RootSignature;
         Rhi::PipelineState         m_PipelineState;
         CullPipeline               m_CullPipeline;
+        HiZPyramid                 m_HiZ;
         ID3D12CommandSignature*    m_CommandSignature = nullptr;
 
         Rhi::GpuBuffer m_CubeVertices;
-        Rhi::GpuBuffer m_VisibleList;
+        Rhi::GpuBuffer m_VisiblePhase1;
+        Rhi::GpuBuffer m_Candidates;
+        Rhi::GpuBuffer m_VisiblePhase2;
         Rhi::GpuBuffer m_Counter;
-        Rhi::GpuBuffer m_Arguments;
+        Rhi::GpuBuffer m_ArgumentsPhase1;
+        Rhi::GpuBuffer m_ArgumentsPhase2;
 
         ID3D12Resource* m_StatsBuffer = nullptr;    // READBACK heap, kCounterBytes
 
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
-        u32 m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;
+        u32 m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;          // phase 1
+        u32 m_VisiblePhase2Slot = Rhi::BindlessHeap::kInvalidSlot;    // phase 2
         u32 m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
+
+        // Resource states, tracked explicitly. Every transition goes through
+        // TransitionTo(), which is a no-op when the state already matches, so a
+        // barrier is never recorded twice and a debug-layer state error cannot
+        // hide behind a "it worked last frame" assumption. COMMON is the state
+        // every resource starts in, which is why the first frame needs no special
+        // case: COMMON -> UAV is a legal (and the intended) first transition.
+        D3D12_RESOURCE_STATES m_Visible1State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Visible2State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_CandidatesState = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_CounterState = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Arguments1State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Arguments2State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_HiZState = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_DepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        ID3D12Resource* m_DepthResource = nullptr;   // borrowed; re-checked every frame
+
         bool m_IndirectReady = false;
+        bool m_HasCullResults = false;               // at least one cull ran: freeze is meaningful
+        bool m_OcclusionEnabled = true;
+        bool m_CullFrozen = false;
+        f32  m_PrevViewProjection[16] = {};          // the matrix the pyramid was built with
+
+        // The frozen frame's object array. A debug freeze has to hold the *objects*
+        // too, not only the decision: the streaming world keeps unloading chunks
+        // while the camera flies on, so a stale index list would point at entities
+        // that no longer exist and draw garbage instead of the frozen picture.
+        GpuObject m_FrozenObjects[kMaxFrameObjects] = {};
+        u32 m_FrozenCount = 0;
+        bool m_FreezeCaptured = false;
+        u32 m_FrustumCount = 0;
+        u32 m_OccludedCount = 0;
+        u32 m_RescuedCount = 0;
 
         InitStage m_LastStage = InitStage::Count;
         char m_Diagnostic[kDiagnosticCapacity] = {};

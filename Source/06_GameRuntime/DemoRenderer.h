@@ -93,8 +93,19 @@ namespace VZ
             return m_Scene.SetFrameObjects(objects, count);
         }
 
+        // ---- occlusion culling controls --------------------------------------
+        // 'O' toggles the Hi-Z test, 'F' freezes the culling decision (and the
+        // object array it refers to) so the culled geometry can be inspected.
+        bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
+        bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
+        bool ToggleCullFrozen() noexcept { return m_Scene.ToggleCullFrozen(); }
+        bool CullFrozen() const noexcept { return m_Scene.CullFrozen(); }
+
         // ---- telemetry -------------------------------------------------------
         u32 ObjectCount() const noexcept { return m_Scene.ObjectCount(); }
+        u32 FrustumPassedCount() const noexcept { return m_Scene.FrustumPassedCount(); }
+        u32 OccludedCount() const noexcept { return m_Scene.OccludedCount(); }
+        u32 RescuedCount() const noexcept { return m_Scene.RescuedCount(); }
         u32 IndirectDrawCount() const noexcept { return m_Scene.IndirectDrawCount(); }
         u32 VisibleCount() const noexcept { return m_Scene.VisibleCount(); }
         bool StatsAvailable() const noexcept { return m_Scene.StatsAvailable(); }

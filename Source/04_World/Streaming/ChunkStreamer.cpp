@@ -77,6 +77,7 @@ namespace VZ
         // A handful of flat colours, chosen so the three entity kinds are readable
         // at a glance from the air: warm stone for settlements, cold steel for the
         // towers that stick out of the haze, green for the low relief markers.
+        constexpr u32 kColorWall = 0x8E7F6Cu;
         constexpr u32 kColorTower = 0x9FB8C8u;
         constexpr u32 kColorMarker = 0x6FA05Au;
         constexpr u32 kBuildingPalette[] = { 0xC8B48Au, 0xB89C74u, 0xD2C39Eu, 0xA98F6Bu, 0xC0A87Fu };
@@ -202,7 +203,27 @@ namespace VZ
             f32 scale = 1.0f;
             u32 color = kBuildingPalette[0];
 
-            if (roll < 6u)
+            if (roll < 4u)
+            {
+                // Wall segment: a slab wide enough that a row of them closes a chunk
+                // edge. Occlusion culling needs something to hide behind, and a
+                // scattered field of 10 m buildings never hides anything at 45 m of
+                // altitude; these do, and the settlements behind them are what the
+                // phase-1/phase-2 split is measured on.
+                //
+                // Eight slots per row with a 48-80 m half-extent overlap, so the row
+                // reads as a wall and not as a row of separate blocks. Both the slot
+                // and the row come straight from the hash: no state, no ordering.
+                const u32 slot = static_cast<u32>((h1 >> 24) % 8u);
+                const u32 row = static_cast<u32>((h1 >> 16) % 2u);
+                const f64 step = kChunkSizeMeters / 8.0;
+
+                x = originX + ((static_cast<f64>(slot) + 0.5) * step);
+                z = originZ + (kChunkSizeMeters * ((row == 0u) ? 0.35 : 0.65));
+                scale = 24.0f + static_cast<f32>(Unit(h2) * 12.0);          // 48-72 m wide
+                color = kColorWall;
+            }
+            else if (roll < 10u)
             {
                 // Tower: rare, tall, and deliberately not part of a settlement, so it
                 // stands alone on the skyline of a chunk the player is flying towards.
@@ -211,7 +232,7 @@ namespace VZ
                 scale = 9.0f + static_cast<f32>(Unit(h1 ^ h2) * 7.0);       // 18-32 m tall
                 color = kColorTower;
             }
-            else if (roll < 16u)
+            else if (roll < 20u)
             {
                 // Relief marker: low and bright, scattered freely. The terrain is
                 // otherwise untextured, so these are what the eye reads the ground

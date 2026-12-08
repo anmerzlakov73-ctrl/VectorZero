@@ -166,7 +166,9 @@ jobs:
 
         $cooked = @(Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") -Filter *.dxil | ForEach-Object { $_.Name })
         Write-Host "cooked blobs: $($cooked -join ', ')"
-        foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil','Cull.cs.dxil','CullArgs.cs.dxil')) {
+        foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil',
+                                'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
+                                'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::the shader cooker did not produce '$expected'"
             exit 1
@@ -491,14 +493,48 @@ jobs:
           Write-Host "::error::the culling pass rejected every one of the $($Matches[2]) objects. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::GPU culling: $($Matches[1]) of $($Matches[2]) objects visible, drawn with 1 ExecuteIndirect"
+        Write-Host "::notice::GPU culling: $($Matches[1]) of $($Matches[2]) objects visible, drawn with 2 ExecuteIndirect calls"
+
+        # Two-phase occlusion culling is only real if the numbers say so. The line
+        # reports the whole chain: how many objects survived the frustum, how many of
+        # those the previous frame's pyramid proved hidden, and how many of *those*
+        # phase 2 had to rescue once this frame's depth existed. A world with walls
+        # and a camera looking at them must show a large occluded count and a
+        # non-empty candidate list, or the pass is silently doing nothing.
+        if ($trace -notmatch 'cull: ([0-9,]+) of ([0-9,]+) objects visible, 2 indirect draws [|] ([0-9,]+) passed the frustum [|] ([0-9,]+) occluded by Hi-Z [|] ([0-9,]+) rescued by phase 2') {
+          Write-Host "::error::the two-phase culling statistics are missing (expected 'cull: <visible> of <objects> objects visible, 2 indirect draws | <frustum> passed the frustum | <occluded> occluded by Hi-Z | <rescued> rescued by phase 2'). trace: $trace"
+          exit 1
+        }
+        $visible = [int]($Matches[1] -replace ',', '')
+        $objects = [int]($Matches[2] -replace ',', '')
+        $frustum = [int]($Matches[3] -replace ',', '')
+        $occluded = [int]($Matches[4] -replace ',', '')
+        $rescued = [int]($Matches[5] -replace ',', '')
+        if ($frustum -gt $objects) {
+          Write-Host "::error::$frustum objects passed the frustum but only $objects exist. trace: $trace"
+          exit 1
+        }
+        if ($visible -gt $frustum) {
+          Write-Host "::error::$visible objects are drawn but only $frustum passed the frustum (the phase-2 list is resurrecting objects that were never frustum-visible). trace: $trace"
+          exit 1
+        }
+        if ($occluded -le 0) {
+          Write-Host "::error::the Hi-Z test rejected nothing at all - the walls in 04_World are not hiding the settlements behind them, so the two-phase path is untested. trace: $trace"
+          exit 1
+        }
+        if (($occluded + $visible) -gt ($frustum + $rescued)) {
+          Write-Host "::error::the culling numbers do not add up: $visible drawn + $occluded occluded exceeds $frustum frustum-visible + $rescued rescued. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::two-phase culling: $frustum passed the frustum, $occluded occluded by Hi-Z, $rescued rescued by phase 2, $visible drawn"
+
 
         # The telemetry string is what the interactive build puts in the title bar;
         # checking it here keeps the two from drifting apart. The object count is the
         # streaming world's live entity count now, so it is a number, not a constant -
         # but the chunk fields are fixed: 7x7 around the camera, always 49.
-        if ($trace -notmatch 'telemetry: VectorZero [|] ([0-9,]+) entities [|] ([0-9,]+) chunks [|] chunk [(](-?[0-9]+), (-?[0-9]+)[)] [|] 1 indirect draw [|] [0-9.]+ ms') {
-          Write-Host "::error::the telemetry line is missing or malformed (expected 'telemetry: VectorZero | <n> entities | 49 chunks | chunk (x, z) | 1 indirect draw | <ms> ms'). trace: $trace"
+        if ($trace -notmatch 'telemetry: VectorZero [|] ([0-9,]+) entities [|] ([0-9,]+) chunks [|] chunk [(](-?[0-9]+), (-?[0-9]+)[)] [|] 2 indirect draws [|] [0-9.]+ ms') {
+          Write-Host "::error::the telemetry line is missing or malformed (expected 'telemetry: VectorZero | <n> entities | 49 chunks | chunk (x, z) | 2 indirect draws | <ms> ms'). trace: $trace"
           exit 1
         }
         $entityCount = [int]($Matches[1] -replace ',', '')
@@ -729,7 +765,9 @@ jobs:
         $cooked = @()
         if (Test-Path $cookedDir) { $cooked = @(Get-ChildItem $cookedDir -Filter *.dxil | ForEach-Object { $_.Name }) }
         Write-Host "cooked shader blobs: $($cooked -join ', ')"
-        foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil','Cull.cs.dxil','CullArgs.cs.dxil')) {
+        foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil',
+                                'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
+                                'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::cooked shader blob '$expected' is missing (05_AssetCooker): $($cookLines -join ' || ')"
           }

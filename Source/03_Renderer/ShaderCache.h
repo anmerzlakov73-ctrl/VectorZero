@@ -18,7 +18,7 @@
 //   * shader errors surface while building, not while launching;
 //   * the blobs can be swapped without relinking the executable.
 //
-// The five blobs are a fixed set, so the cache is a fixed array of pointers: no
+// The blobs are a fixed set, so the cache is a fixed array of pointers: no
 // dictionary, no string comparisons at draw time, no allocation beyond one block
 // per blob (HeapAlloc; the engine does not use new/delete).
 //
@@ -58,8 +58,12 @@ namespace VZ
             MeshPS,             // Mesh.ps.dxil
             MeshTableVS,        // MeshTable.vs.dxil  (SM 6.0, unbounded table)
             MeshTablePS,        // MeshTable.ps.dxil
-            CullCS,             // Cull.cs.dxil       (frustum cull)
-            CullArgumentsCS,    // CullArgs.cs.dxil   (draw arguments)
+            CullPhase1CS,       // Cull.cs.dxil          (frustum + previous-frame occlusion)
+            CullArguments1CS,   // CullArgs.cs.dxil      (phase-1 draw arguments)
+            CullPhase2CS,       // CullAgain.cs.dxil     (candidates vs this frame's pyramid)
+            CullArguments2CS,   // CullArgsAgain.cs.dxil (phase-2 draw arguments)
+            HiZCopyCS,          // BuildHiZ.cs.dxil      (depth -> mip 0)
+            HiZDownsampleCS,    // BuildHiZMips.cs.dxil  (mip n-1 -> mip n)
             Count
         };
 
