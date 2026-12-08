@@ -27,6 +27,10 @@ namespace VZ
     {
         namespace
         {
+            // Generous for a load-time copy of a few hundred bytes, short enough
+            // that a wedged device is reported instead of freezing the process.
+            constexpr DWORD kUploadTimeoutMs = 10000;
+
             void SafeRelease(IUnknown*& pointer) noexcept
             {
                 if (pointer != nullptr)
@@ -188,7 +192,12 @@ namespace VZ
                 if (fence->GetCompletedValue() < kSignalValue)
                 {
                     if (FAILED(fence->SetEventOnCompletion(kSignalValue, event))) break;
-                    (void)WaitForSingleObject(event, INFINITE);
+
+                    // Bounded instead of INFINITE: a copy submitted to a queue that
+                    // never makes progress (a headless or wedged adapter) must fail
+                    // the upload, not hang the process for ever.
+                    const DWORD waitResult = WaitForSingleObject(event, kUploadTimeoutMs);
+                    if (waitResult != WAIT_OBJECT_0) break;
                 }
                 ok = true;
             }

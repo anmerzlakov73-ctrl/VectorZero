@@ -3,6 +3,7 @@
 #include "02_RHI/RhiDevice.h"
 #include "02_RHI/RhiSwapChain.h"
 #include "02_RHI/ShaderLibrary.h"
+#include "06_GameRuntime/StartupTrace.h"
 
 #include <cstring>
 
@@ -74,6 +75,7 @@ namespace VZ
         // Every early return below records why, so the headless smoke run reports
         // 50 + stage instead of a single opaque 45.
         m_LastStage = InitStage::Shaders;
+        VZ::StartupTrace::Write(L"  stage 50: embedded DXIL\n");
         if (!Rhi::ShaderLibrary::IsValid()) return false;      // dxc build step did not run
 
         m_Device = &device;
@@ -84,10 +86,12 @@ namespace VZ
 
         // ---- bindless heap: the only descriptor heap the draw path touches ----
         m_LastStage = InitStage::BindlessHeap;
+        VZ::StartupTrace::Write(L"  stage 51: bindless descriptor heap\n");
         if (!m_Bindless.Initialize(d3dDevice, 64, L"VectorZero Bindless Heap")) return false;
 
         // ---- root signature: b0 root constants + b1 root CBV ------------------
         m_LastStage = InitStage::RootSignature;
+        VZ::StartupTrace::Write(L"  stage 52: root signature\n");
         if (!m_RootSignature.Initialize(d3dDevice, kRootConstantCount, true, L"VectorZero Root Signature"))
         {
             return false;
@@ -107,6 +111,7 @@ namespace VZ
         pipelineDesc.DepthEnable = true;
 
         m_LastStage = InitStage::PipelineState;
+        VZ::StartupTrace::Write(L"  stage 53: graphics pipeline state\n");
         if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc, L"VectorZero Cube PSO"))
         {
             return false;
@@ -114,15 +119,18 @@ namespace VZ
 
         // ---- upload ring: per-frame matrices ---------------------------------
         m_LastStage = InitStage::UploadRing;
+        VZ::StartupTrace::Write(L"  stage 54: upload ring\n");
         if (!m_UploadRing.Initialize(d3dDevice, 1ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
 
         // ---- cube vertices: default heap, filled once -------------------------
         m_LastStage = InitStage::VertexBuffer;
+        VZ::StartupTrace::Write(L"  stage 55: cube vertex buffer\n");
         if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Cube Vertices"))
         {
             return false;
         }
         m_LastStage = InitStage::VertexUpload;
+        VZ::StartupTrace::Write(L"  stage 56: cube vertex upload (blocking copy)\n");
         if (!m_CubeVertices.UploadSync(d3dDevice,
                                        device.CommandQueue(),
                                        kCubeVertices,
@@ -134,10 +142,12 @@ namespace VZ
 
         // ---- bindless slot for the vertex buffer ------------------------------
         m_LastStage = InitStage::Descriptor;
+        VZ::StartupTrace::Write(L"  stage 57: bindless SRV for the vertex buffer\n");
         m_VertexSlot = m_Bindless.CreateRawBufferSrv(m_CubeVertices);
         if (!IsValid()) return false;
 
         m_LastStage = InitStage::Count;
+        VZ::StartupTrace::Write(L"  pipeline ready\n");
         return true;
     }
 
@@ -168,6 +178,7 @@ namespace VZ
         // Recycle the oldest ring segment (its frame is done) before writing.
         m_UploadRing.BeginFrame(m_SwapChain->CompletedFenceValue());
 
+        VZ::StartupTrace::Write(L"  frame: begin\n");
         ID3D12GraphicsCommandList* commandList = m_SwapChain->BeginFrame(clearColor);
         if (commandList == nullptr) return false;
 
@@ -196,7 +207,9 @@ namespace VZ
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         commandList->DrawInstanced(kVertexCount, 1, 0, 0);
 
+        VZ::StartupTrace::Write(L"  frame: draw recorded, presenting\n");
         const bool presented = m_SwapChain->EndFrame();
+        VZ::StartupTrace::Write(presented ? L"  frame: presented\n" : L"  frame: present FAILED\n");
         m_UploadRing.EndFrame(m_SwapChain->LastSignalledFenceValue());
         return presented;
     }

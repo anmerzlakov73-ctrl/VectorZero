@@ -21,6 +21,9 @@
     <ClInclude Include="DemoRenderer.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
+    <ClInclude Include="StartupTrace.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
     <ClCompile Include="wWinMain.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>
@@ -28,6 +31,9 @@
       <Filter>Исходные файлы</Filter>
     </ClCompile>
     <ClCompile Include="DemoRenderer.cpp">
+      <Filter>Исходные файлы</Filter>
+    </ClCompile>
+    <ClCompile Include="StartupTrace.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>
   </ItemGroup>

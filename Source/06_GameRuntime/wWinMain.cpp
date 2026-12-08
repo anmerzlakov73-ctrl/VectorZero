@@ -11,6 +11,7 @@
 #include "02_RHI/RhiSwapChain.h"
 
 #include "06_GameRuntime/DemoRenderer.h"
+#include "06_GameRuntime/StartupTrace.h"
 #include "06_GameRuntime/FlyCamera.h"
 
 namespace
@@ -116,39 +117,13 @@ namespace
         }
     }
 
-    // Writes an ASCII trace line to the debugger *and* to the inherited stderr.
-    // A /SUBSYSTEM:WINDOWS process has no console of its own, but a redirected run
-    // (CI, Start-Process -RedirectStandardError) still receives the handle - which
-    // is the only way to see where a headless launch stops.
-    void Trace(const wchar_t* text) noexcept
-    {
-        if (text == nullptr) return;
-
-        (void)OutputDebugStringW(text);
-
-        const HANDLE errorHandle = GetStdHandle(STD_ERROR_HANDLE);
-        if ((errorHandle == nullptr) || (errorHandle == INVALID_HANDLE_VALUE)) return;
-
-        char utf8[512] = {};
-        VZ::u32 length = 0;
-        for (VZ::u32 i = 0; (text[i] != L'\0') && ((length + 4u) < sizeof(utf8)); ++i)
-        {
-            const wchar_t c = text[i];
-            utf8[length] = (c < 0x80) ? static_cast<char>(c) : '?';
-            ++length;
-        }
-
-        DWORD written = 0;
-        (void)WriteFile(errorHandle, utf8, length, &written, nullptr);
-    }
-
     // Reports a startup/render failure: always to the debugger, and as a message
     // box in the interactive run.
     void ReportFatal(const wchar_t* stage, VZ::i32 code, bool showDialog) noexcept
     {
-        Trace(L"VectorZero: ");
-        Trace(stage);
-        Trace(L"\n");
+        VZ::StartupTrace::Write(L"VectorZero: FAILED ");
+        VZ::StartupTrace::Write(stage);
+        VZ::StartupTrace::Write(L"\n");
 
         if (!showDialog) return;
 
@@ -437,7 +412,7 @@ int WINAPI wWinMain(
     windowDesc.Height = 720;
     windowDesc.Visible = interactive;      // --smoke still needs an HWND, not a visible window
 
-    Trace(L"VectorZero: creating the window\n");
+    VZ::StartupTrace::Write(L"VectorZero: creating the window\n");
     VZ::Window window;
     if (!window.Create(windowDesc))
     {
@@ -457,7 +432,7 @@ int WINAPI wWinMain(
     window.AttachInput(&input);
     if (interactive) input.SetMouseLook(true);     // hide the cursor, keep it on the window
 
-    Trace(L"VectorZero: creating the D3D12 device\n");
+    VZ::StartupTrace::Write(L"VectorZero: creating the D3D12 device\n");
     Rhi::RhiDevice rhiDevice;
     if (!rhiDevice.Initialize())                   // hardware GPU, else WARP
     {
@@ -468,7 +443,7 @@ int WINAPI wWinMain(
         return 41;
     }
 
-    Trace(L"VectorZero: creating the swap chain\n");
+    VZ::StartupTrace::Write(L"VectorZero: creating the swap chain\n");
     Rhi::RhiSwapChain swapChain;
     if (!swapChain.Initialize(rhiDevice, window.NativeHandle(), window.ClientWidth(), window.ClientHeight()))
     {
@@ -484,7 +459,7 @@ int WINAPI wWinMain(
     // forever: the automated run presents without synchronisation.
     if (!interactive) swapChain.SetVsyncEnabled(false);
 
-    Trace(L"VectorZero: creating the bindless cube pipeline\n");
+    VZ::StartupTrace::Write(L"VectorZero: creating the bindless cube pipeline\n");
     VZ::DemoRenderer renderer;
     if (!renderer.Initialize(rhiDevice, swapChain))
     {
@@ -517,7 +492,7 @@ int WINAPI wWinMain(
     VZ::u32 framesPresented = 0;
     bool presented = true;
 
-    Trace(L"VectorZero: entering the render loop\n");
+    VZ::StartupTrace::Write(L"VectorZero: entering the render loop\n");
 
     while (window.PumpMessages())
     {
@@ -564,12 +539,12 @@ int WINAPI wWinMain(
         // The single legitimate early exit: an automated one-frame run.
         if (options.SmokeTest && (framesPresented >= options.SmokeFrameCount))
         {
-            Trace(L"VectorZero: --smoke presented its frame, exiting\n");
+            VZ::StartupTrace::Write(L"VectorZero: --smoke presented its frame, exiting\n");
             break;
         }
     }
 
-    Trace(L"VectorZero: leaving the render loop\n");
+    VZ::StartupTrace::Write(L"VectorZero: leaving the render loop\n");
 
     renderer.Shutdown();
     swapChain.WaitForGpu();     // flush before tearing the objects down

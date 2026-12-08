@@ -73,8 +73,11 @@ jobs:
         if (-not $process.WaitForExit(120000)) {
           $process.Kill()
           $process.WaitForExit()
-          Write-Host "::error::--smoke did not finish within 120 s (hung render loop?)"
-          if (Test-Path $stderr) { Get-Content $stderr | ForEach-Object { Write-Host $_ } }
+          $partial = ''
+          if (Test-Path $stderr) {
+            $partial = ((Get-Content $stderr) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke did not finish within 120 s (hung render loop?). trace: $partial"
           exit 1
         }
 

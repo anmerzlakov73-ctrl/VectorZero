@@ -48,6 +48,10 @@ namespace VZ
                 }
             }
 
+            // Frame pacing waits are bounded: if the GPU stops making progress the
+            // engine must keep running (dropping frames) rather than freeze.
+            constexpr DWORD kGpuWaitTimeoutMs = 2000;
+
             D3D12_CPU_DESCRIPTOR_HANDLE OffsetDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT offset) noexcept
             {
                 handle.ptr += offset;
@@ -422,7 +426,7 @@ namespace VZ
             if (m_Fence->GetCompletedValue() >= pendingValue) return;   // GPU already done
 
             if (FAILED(m_Fence->SetEventOnCompletion(pendingValue, m_FenceEvent))) return;
-            (void)WaitForSingleObject(static_cast<HANDLE>(m_FenceEvent), INFINITE);
+            (void)WaitForSingleObject(static_cast<HANDLE>(m_FenceEvent), kGpuWaitTimeoutMs);
         }
 
         void RhiSwapChain::WaitForGpu() noexcept
@@ -437,7 +441,7 @@ namespace VZ
             if (m_Fence->GetCompletedValue() < signalValue)
             {
                 if (FAILED(m_Fence->SetEventOnCompletion(signalValue, m_FenceEvent))) return;
-                (void)WaitForSingleObject(static_cast<HANDLE>(m_FenceEvent), INFINITE);
+                (void)WaitForSingleObject(static_cast<HANDLE>(m_FenceEvent), kGpuWaitTimeoutMs);
             }
 
             for (u32 i = 0; i < kBufferCount; ++i) m_FenceValues[i] = 0;
