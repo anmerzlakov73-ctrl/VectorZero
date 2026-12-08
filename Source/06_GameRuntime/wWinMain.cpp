@@ -155,7 +155,12 @@ namespace
         while (count > 0u)
         {
             --count;
-            AppendText(buffer, capacity, length, &digits[count]);
+
+            // One character at a time: digits[] has no NUL between its entries, so
+            // appending &digits[count] would append every digit that follows it.
+            const wchar_t digit[2] = { digits[count], L'\0' };
+            AppendText(buffer, capacity, length, digit);
+
             if ((count > 0u) && ((count % 3u) == 0u)) AppendText(buffer, capacity, length, L",");
         }
     }
@@ -784,7 +789,19 @@ int WINAPI wWinMain(
             // The delta the simulation just used *is* the frame time; there is no
             // second clock and no second source of truth.
             const VZ::f32 frameMilliseconds = frameSeconds * 1000.0f;
-            smoothedFrameMs += (frameMilliseconds - smoothedFrameMs) * (1.0f / 16.0f);
+
+            // Seed on the first frame, then follow with a 1/16 EMA. Seeding matters:
+            // an EMA that starts at zero reports a sixteenth of the real frame time
+            // for its first sample, which turns the first (and, in a --smoke run, only)
+            // telemetry line into a fantasy: 0.01 ms and 150,000 fps.
+            if (framesPresented <= 1u)
+            {
+                smoothedFrameMs = frameMilliseconds;
+            }
+            else
+            {
+                smoothedFrameMs += (frameMilliseconds - smoothedFrameMs) * (1.0f / 16.0f);
+            }
 
             wchar_t title[192] = {};
             const bool refreshTitle = (telemetryWindow != nullptr) && ((framesPresented % 8u) == 0u);
