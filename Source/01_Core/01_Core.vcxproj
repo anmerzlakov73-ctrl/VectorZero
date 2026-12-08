@@ -145,6 +145,12 @@
     <ClCompile Include="Math\WorldPos.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClInclude Include="Threading\Atomics.h" />
+    <ClInclude Include="Threading\LockFreeQueue.h" />
+    <ClInclude Include="Threading\JobSystem.h" />
+    <ClCompile Include="Threading\JobSystem.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
