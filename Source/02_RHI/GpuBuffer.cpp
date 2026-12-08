@@ -44,7 +44,8 @@ namespace VZ
         bool GpuBuffer::Initialize(ID3D12Device* device,
                                    u64 sizeBytes,
                                    D3D12_RESOURCE_STATES initialState,
-                                   const wchar_t* debugName) noexcept
+                                   const wchar_t* debugName,
+                                   bool allowUnorderedAccess) noexcept
         {
             Shutdown();
 
@@ -68,7 +69,8 @@ namespace VZ
             desc.SampleDesc.Count = 1;
             desc.SampleDesc.Quality = 0;
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            desc.Flags = allowUnorderedAccess ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                                              : D3D12_RESOURCE_FLAG_NONE;
 
             if (FAILED(device->CreateCommittedResource(&heap,
                                                        D3D12_HEAP_FLAG_NONE,
@@ -174,16 +176,27 @@ namespace VZ
                     device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)));
                 if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
 
+                // A copy destination has to *be* in COPY_DEST: state it explicitly
+                // instead of relying on what the runtime does with a COMMON buffer.
+                // (Copying into COMMON and then claiming the transition started at
+                // COMMON is what the debug layer used to flag: "Before state COMMON
+                // does not match the current resource state COPY_DEST".)
+                if (m_InitialState != D3D12_RESOURCE_STATE_COPY_DEST)
+                {
+                    D3D12_RESOURCE_BARRIER toCopyDest{};
+                    toCopyDest.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    toCopyDest.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    toCopyDest.Transition.pResource = m_Resource;
+                    toCopyDest.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    toCopyDest.Transition.StateBefore = m_InitialState;
+                    toCopyDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    list->ResourceBarrier(1, &toCopyDest);
+                }
+
                 list->CopyBufferRegion(m_Resource, 0, staging, 0, sizeBytes);
 
-                // Leave the buffer in a state the draw path can read directly. Note
-                // that a buffer is created in COMMON no matter what initial state was
-                // requested (D3D12 says so itself: "Ignoring InitialState
-                // D3D12_RESOURCE_STATE_COPY_DEST. Buffers are effectively created in
-                // state COMMON"), so the barrier has to start from COMMON.
-                const D3D12_RESOURCE_STATES stateBefore =
-                    (m_InitialState == D3D12_RESOURCE_STATE_COPY_DEST) ? D3D12_RESOURCE_STATE_COMMON
-                                                                       : m_InitialState;
+                // Leave the buffer where the next pass expects it.
+                const D3D12_RESOURCE_STATES stateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                 if (stateBefore != finalState)
                 {
                     D3D12_RESOURCE_BARRIER barrier{};

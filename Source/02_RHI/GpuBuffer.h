@@ -51,10 +51,15 @@ namespace VZ
             // Default-heap buffer. `initialState` should already be the state the
             // buffer is read in (e.g. NON_PIXEL_SHADER_RESOURCE), so the draw path
             // needs no per-frame barrier.
+            // `allowUnorderedAccess` sets D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.
+            // D3D12 refuses to create *any* UAV (including a descriptor) for a
+            // resource without that flag, and the refusal is a device removal rather
+            // than an error code - so a compute-written buffer has to ask for it here.
             bool Initialize(ID3D12Device* device,
                             u64 sizeBytes,
                             D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            const wchar_t* debugName = nullptr) noexcept;
+                            const wchar_t* debugName = nullptr,
+                            bool allowUnorderedAccess = false) noexcept;
 
             void Shutdown() noexcept;
 

@@ -469,7 +469,7 @@ namespace VZ
         // bytes, which is exactly the kind of fragile startup plumbing this engine
         // keeps trying to lose.
         if (!m_VisibleList.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
-                                      L"VectorZero Visible List"))
+                                      L"VectorZero Visible List", true /* written as a UAV */))
         {
             return FailIndirect(device, "visible index buffer creation failed");
         }
@@ -482,7 +482,7 @@ namespace VZ
         }
 
         if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COMMON,
-                                  L"VectorZero Cull Counter"))
+                                  L"VectorZero Cull Counter", true /* UAV: atomic append + clear */))
         {
             return FailIndirect(device, "cull counter creation failed");
         }
@@ -494,7 +494,7 @@ namespace VZ
         }
 
         if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
-                                   L"VectorZero Draw Arguments"))
+                                   L"VectorZero Draw Arguments", true /* UAV: filled on the GPU */))
         {
             return FailIndirect(device, "indirect argument buffer creation failed");
         }
