@@ -376,6 +376,15 @@ jobs:
         }
 
         $code = $process.ExitCode
+        if ($null -eq $code) { $code = -1 }
+
+        # Unconditional evidence: whatever happens next, these two notices say what
+        # the process did and what it printed.
+        Write-Host "::notice::--smoke exit code $code"
+        $tracePreview = $trace
+        if ($tracePreview.Length -gt 6000) { $tracePreview = $tracePreview.Substring(0, 6000) + ' ...' }
+        Write-Host "::notice::--smoke trace: $tracePreview"
+
         if ($code -ne 0) {
           $hint = switch ($code) {
             61 { 'world storage / streamer initialisation (arena too small?)' }
@@ -416,6 +425,14 @@ jobs:
       if: success()
       shell: pwsh
       run: |
+        # Any terminating error in this step must still leave evidence behind: the
+        # job log is not readable from every environment, so the reason travels as
+        # annotations instead of vanishing with the exit code.
+        trap {
+          Write-Host "::error::the smoke step threw: $($_.Exception.Message) (at $($_.InvocationInfo.MyCommand))"
+          exit 1
+        }
+
         $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
         if (-not (Test-Path $exe)) {
           Write-Host "::error::expected executable not found: $exe"
