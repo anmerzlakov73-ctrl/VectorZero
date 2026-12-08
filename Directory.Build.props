@@ -21,6 +21,12 @@
 			<TreatWarningAsErrors>true</TreatWarningAsErrors>
 			<MultiProcessorCompilation>true</MultiProcessorCompilation>
 
+			<!-- C4324 (level 4): "structure was padded due to alignment specifier".
+			     Гасим глобально: паддинг в Vec3/Vec3d (SIMD, alignas(16)) и в
+			     структурах с VZ_CACHE_ALIGN (alignas(64), LockFreeQueue) сделан
+			     намеренно - предупреждение здесь шумит, а не сигнализирует о баге. -->
+			<DisableSpecificWarnings>4324;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+
 			<!-- Единый корень инклудов -->
 			<AdditionalIncludeDirectories>$(SolutionDir)Source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
 
