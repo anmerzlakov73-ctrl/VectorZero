@@ -128,20 +128,25 @@ namespace VZ
             stagingDesc.SampleDesc.Count = 1;
             stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
+            m_LastUploadStep = UploadStep::StagingResource;
             ID3D12Resource* staging = nullptr;
-            if (FAILED(device->CreateCommittedResource(&uploadHeap,
-                                                       D3D12_HEAP_FLAG_NONE,
-                                                       &stagingDesc,
-                                                       D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                       nullptr,
-                                                       IID_PPV_ARGS(&staging))))
+            m_LastUploadResult = static_cast<long>(
+                device->CreateCommittedResource(&uploadHeap,
+                                                D3D12_HEAP_FLAG_NONE,
+                                                &stagingDesc,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                nullptr,
+                                                IID_PPV_ARGS(&staging)));
+            if (FAILED(static_cast<HRESULT>(m_LastUploadResult)))
             {
                 return false;
             }
 
+            m_LastUploadStep = UploadStep::Map;
             void* mapped = nullptr;
             const D3D12_RANGE readRange{ 0, 0 };     // CPU never reads this buffer
-            if (FAILED(staging->Map(0, &readRange, &mapped)) || (mapped == nullptr))
+            m_LastUploadResult = static_cast<long>(staging->Map(0, &readRange, &mapped));
+            if (FAILED(static_cast<HRESULT>(m_LastUploadResult)) || (mapped == nullptr))
             {
                 SafeRelease(reinterpret_cast<IUnknown*&>(staging));
                 return false;
@@ -158,8 +163,15 @@ namespace VZ
 
             do
             {
-                if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) break;
-                if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)))) break;
+                m_LastUploadStep = UploadStep::CommandAllocator;
+                m_LastUploadResult = static_cast<long>(
+                    device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+                if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
+
+                m_LastUploadStep = UploadStep::CommandList;
+                m_LastUploadResult = static_cast<long>(
+                    device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)));
+                if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
 
                 list->CopyBufferRegion(m_Resource, 0, staging, 0, sizeBytes);
 
@@ -178,28 +190,44 @@ namespace VZ
                     list->ResourceBarrier(1, &barrier);
                 }
 
-                if (FAILED(list->Close())) break;
+                m_LastUploadStep = UploadStep::Close;
+                m_LastUploadResult = static_cast<long>(list->Close());
+                if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
 
                 ID3D12CommandList* lists[] = { list };
                 queue->ExecuteCommandLists(1, lists);
 
-                if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) break;
+                m_LastUploadStep = UploadStep::Fence;
+                m_LastUploadResult = static_cast<long>(
+                    device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+                if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
+
+                m_LastUploadStep = UploadStep::Event;
                 event = CreateEventExW(nullptr, nullptr, 0, SYNCHRONIZE);
+                m_LastUploadResult = (event != nullptr) ? 0 : -1;
                 if (event == nullptr) break;
 
                 constexpr u64 kSignalValue = 1;
-                if (FAILED(queue->Signal(fence, kSignalValue))) break;
+                m_LastUploadStep = UploadStep::Signal;
+                m_LastUploadResult = static_cast<long>(queue->Signal(fence, kSignalValue));
+                if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
+
                 if (fence->GetCompletedValue() < kSignalValue)
                 {
-                    if (FAILED(fence->SetEventOnCompletion(kSignalValue, event))) break;
+                    m_LastUploadStep = UploadStep::SetEventOnCompletion;
+                    m_LastUploadResult = static_cast<long>(fence->SetEventOnCompletion(kSignalValue, event));
+                    if (FAILED(static_cast<HRESULT>(m_LastUploadResult))) break;
 
                     // Bounded instead of INFINITE: a copy submitted to a queue that
                     // never makes progress (a headless or wedged adapter) must fail
                     // the upload, not hang the process for ever.
+                    m_LastUploadStep = UploadStep::Wait;
                     const DWORD waitResult = WaitForSingleObject(event, kUploadTimeoutMs);
+                    m_LastUploadResult = static_cast<long>(waitResult);
                     if (waitResult != WAIT_OBJECT_0) break;
                 }
                 ok = true;
+                m_LastUploadStep = UploadStep::Ok;
             }
             while (false);
 

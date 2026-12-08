@@ -191,6 +191,12 @@ namespace VZ
                                        kVertexBufferSize,
                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
         {
+            VZ::StartupTrace::Write(L"  vertex upload failed at step ");
+            VZ::StartupTrace::WriteHex(L"", static_cast<unsigned long>(m_CubeVertices.LastUploadStep()));
+            VZ::StartupTrace::WriteHex(L"  detail=", static_cast<unsigned long>(m_CubeVertices.LastUploadResult()));
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
             return false;
         }
 
