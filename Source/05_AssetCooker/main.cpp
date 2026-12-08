@@ -647,7 +647,9 @@ int main(int argc, char** argv)
         line = nextLine;
 
         char* trimmed = local;
-        while ((*trimmed == ' ') || (*trimmed == '\t')) ++trimmed;
+        // '\r' included deliberately: a manifest checked out with CRLF line endings
+        // otherwise turns every blank line into a one-token "malformed" line.
+        while ((*trimmed == ' ') || (*trimmed == '\t') || (*trimmed == '\r')) ++trimmed;
         if ((*trimmed == '\0') || (*trimmed == '#')) continue;      // blank or comment
 
         char* tokens[4] = {};
