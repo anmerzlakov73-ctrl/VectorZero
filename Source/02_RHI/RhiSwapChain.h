@@ -94,10 +94,36 @@ namespace VZ
 
             bool IsValid() const noexcept { return m_SwapChain != nullptr; }
 
+            // ---- why the last EndFrame() failed ------------------------------
+            // A present failure used to be a bare `return false`, which the caller
+            // could only report as "exit code 43". These accessors say which call
+            // refused, with what HRESULT, and whether the GPU was lost.
+            enum class FrameStage : u32
+            {
+                None = 0,
+                Close,          // ID3D12GraphicsCommandList::Close
+                Present,        // IDXGISwapChain::Present
+                Signal,         // ID3D12CommandQueue::Signal
+                Ok
+            };
+
+            FrameStage LastFrameStage() const noexcept { return m_LastFrameStage; }
+            long       LastFrameResult() const noexcept { return m_LastFrameResult; }
+            long       DeviceRemovedReason() const noexcept { return m_DeviceRemovedReason; }
+
+            // DXGI_STATUS_OCCLUDED: the frame was submitted but Windows is not
+            // showing it (covered, locked session, remote desktop). Not an error -
+            // the loop should idle instead of spinning.
+            bool IsOccluded() const noexcept { return m_Occluded; }
+
+            // True once present switched to another mode because the preferred one
+            // was refused (tearing present rejected, or no vblank to wait for).
+            bool PresentFellBack() const noexcept { return m_PresentFellBack; }
+
             // Vsynchronised presentation (default). An automated one-frame run
             // turns this off: waiting for a vblank can block indefinitely when the
             // window is never composited (hidden window, headless session).
-            void SetVsyncEnabled(bool enabled) noexcept { m_Vsync = enabled; }
+            void SetVsyncEnabled(bool enabled) noexcept;
             bool VsyncEnabled() const noexcept { return m_Vsync; }
             bool TearingSupported() const noexcept { return m_TearingSupported; }
             u32  Width() const noexcept { return m_Width; }
@@ -150,6 +176,16 @@ namespace VZ
             u32 m_Height = 0;
             u32 m_RtvDescriptorSize = 0;
             bool m_TearingSupported = false;
+
+            FrameStage m_LastFrameStage = FrameStage::None;
+            long       m_LastFrameResult = 0;
+            long       m_DeviceRemovedReason = 0;
+            bool       m_Occluded = false;
+            bool       m_PresentFellBack = false;
+
+            // Present parameters currently in use; changed when a mode is refused.
+            UINT       m_PresentSyncInterval = 1;
+            UINT       m_PresentFlags = 0;
         };
     }
 }

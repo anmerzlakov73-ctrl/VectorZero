@@ -202,9 +202,22 @@ namespace VZ
             m_Width = width;
             m_Height = height;
             m_TearingSupported = tearingSupported;
+            m_PresentSyncInterval = m_Vsync ? 1u : 0u;
+            m_PresentFlags = (!m_Vsync && m_TearingSupported)
+                                 ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING) : 0u;
             m_NextFenceValue = 1;
             m_FrameIndex = m_SwapChain->GetCurrentBackBufferIndex();
             return true;
+        }
+
+        void RhiSwapChain::SetVsyncEnabled(bool enabled) noexcept
+        {
+            m_Vsync = enabled;
+
+            // A new preference overrides whatever a refused mode left behind.
+            m_PresentSyncInterval = enabled ? 1u : 0u;
+            m_PresentFlags = (!enabled && m_TearingSupported)
+                                 ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING) : 0u;
         }
 
         void RhiSwapChain::Shutdown() noexcept
@@ -376,26 +389,112 @@ namespace VZ
 
             m_FrameRecording = false;
 
-            if (FAILED(commandList->Close())) return false;
+            const HRESULT closeResult = commandList->Close();
+            if (FAILED(closeResult))
+            {
+                m_LastFrameStage = FrameStage::Close;
+                m_LastFrameResult = static_cast<long>(closeResult);
+                return false;
+            }
 
             ID3D12CommandList* commandLists[] = { commandList };
             m_CommandQueue->ExecuteCommandLists(1, commandLists);
 
-            // DXGI_PRESENT_ALLOW_TEARING is only legal together with
-            // SyncInterval == 0, so the flag is tied to the interval rather than
-            // to vsync being available at all.
-            const UINT syncInterval = m_Vsync ? (m_TearingSupported ? 0u : 1u) : 0u;
-            const UINT presentFlags = ((syncInterval == 0u) && m_TearingSupported)
-                ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING)
-                : 0u;
-            if (FAILED(m_SwapChain->Present(syncInterval, presentFlags))) return false;
+            // Present mode ladder. Vsync means SyncInterval 1 ("wait for the
+            // vblank"); the tearing flag is its opposite and is only legal together
+            // with SyncInterval 0. (The previous expression picked SyncInterval 0
+            // whenever tearing was available, so "vsync on" silently meant tearing.)
+            //
+            // A driver may still refuse a mode - a tearing present on a window state
+            // it dislikes, a synchronised present on a session without vblank - so
+            // the modes are tried in order and the one that works is remembered.
+            // Failing the whole application over a present parameter mismatch is not
+            // an option: the window is exactly what the user asked for.
+            struct PresentMode
+            {
+                UINT SyncInterval;
+                UINT Flags;
+            };
+
+            PresentMode ladder[3] = {
+                { m_Vsync ? 1u : 0u, (!m_Vsync && m_TearingSupported)
+                                         ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING) : 0u },
+                { 1u, 0u },     // synchronised, no tearing
+                { 0u, 0u }      // unsynchronised, no tearing
+            };
+
+            u32 firstMode = 0;
+            for (u32 mode = 0; mode < 3u; ++mode)
+            {
+                if ((ladder[mode].SyncInterval == m_PresentSyncInterval) &&
+                    (ladder[mode].Flags == m_PresentFlags))
+                {
+                    firstMode = mode;
+                    break;
+                }
+            }
+
+            HRESULT presentResult = DXGI_ERROR_INVALID_CALL;
+            u32 usedMode = firstMode;
+
+            for (u32 attempt = 0; attempt < 3u; ++attempt)
+            {
+                const u32 mode = (firstMode + attempt) % 3u;
+                presentResult = m_SwapChain->Present(ladder[mode].SyncInterval, ladder[mode].Flags);
+                usedMode = mode;
+
+                if (SUCCEEDED(presentResult)) break;
+
+                // DXGI_STATUS_OCCLUDED is a success code: the frame was submitted but
+                // Windows is not showing it (covered window, locked session, remote
+                // desktop). Nothing to fix, and no reason to try another mode.
+                if (presentResult == DXGI_STATUS_OCCLUDED) break;
+            }
+
+            if (presentResult == DXGI_STATUS_OCCLUDED)
+            {
+                m_Occluded = true;
+            }
+            else
+            {
+                m_Occluded = false;
+            }
+
+            if (SUCCEEDED(presentResult) && (usedMode != 0u))
+            {
+                // Remember the mode that worked, and note the fallback for the trace.
+                m_PresentSyncInterval = ladder[usedMode].SyncInterval;
+                m_PresentFlags = ladder[usedMode].Flags;
+                m_PresentFellBack = true;      // the preferred mode was refused
+            }
+
+            m_LastFrameStage = FrameStage::Present;
+            m_LastFrameResult = static_cast<long>(presentResult);
+
+            if (FAILED(presentResult))
+            {
+                // Present can fail because the GPU is gone; the reason is what
+                // separates a driver reset from an invalid call by us.
+                if (m_Device != nullptr)
+                {
+                    m_DeviceRemovedReason = static_cast<long>(m_Device->GetDeviceRemovedReason());
+                }
+                return false;
+            }
 
             // Signal this frame's completion without stalling: the CPU keeps
             // recording the next frame while the GPU works on this one.
             const u64 signalValue = m_NextFenceValue;
             ++m_NextFenceValue;
             m_FenceValues[frame] = signalValue;
-            if (FAILED(m_CommandQueue->Signal(m_Fence, signalValue))) return false;
+
+            m_LastFrameStage = FrameStage::Signal;
+            const HRESULT signalResult = m_CommandQueue->Signal(m_Fence, signalValue);
+            m_LastFrameResult = static_cast<long>(signalResult);
+            if (FAILED(signalResult)) return false;
+
+            m_LastFrameStage = FrameStage::Ok;
+            m_LastFrameResult = 0;
 
             m_FrameIndex = m_SwapChain->GetCurrentBackBufferIndex();
             return true;
