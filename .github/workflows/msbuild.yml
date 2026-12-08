@@ -25,23 +25,35 @@ jobs:
     - name: Setup MSBuild
       uses: microsoft/setup-msbuild@v2
 
-    # /WX is passed as an explicit compiler flag, not as /p:TreatWarningAsErrors:
+    # /WX is passed as an explicit compiler flag, not as /p:TreatWarningsAsErrors:
     # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
     # ClCompile (<TreatWarningAsErrors>), and a *property* of similar name never
     # reaches the CL task. Directory.Build.props folds $(VZ_ExtraCompilerOptions)
     # into <AdditionalOptions>, so /WX provably lands on the cl.exe command line.
+    #
+    # The log is written at detailed verbosity because that is the only level at
+    # which MSBuild prints the cl.exe command lines - which is what the next step
+    # inspects to prove /WX is active.
     - name: Build Solution (x64 ${{ matrix.configuration }}, /W4 /WX)
-      run: >-
-        msbuild ${{ env.SOLUTION_FILE }} /m /nologo
-        /p:Configuration=${{ matrix.configuration }}
-        /p:Platform=${{ matrix.platform }}
-        /p:VZ_ExtraCompilerOptions=/WX
-        /flp:LogFile=build-${{ matrix.configuration }}.log;Verbosity=detailed
+      shell: pwsh
+      run: |
+        $log = "build-${{ matrix.configuration }}.log"
+        $msbuildArgs = @(
+          $env:SOLUTION_FILE
+          '/m'
+          '/nologo'
+          "/p:Configuration=${{ matrix.configuration }}"
+          "/p:Platform=${{ matrix.platform }}"
+          '/p:VZ_ExtraCompilerOptions=/WX'
+          '/verbosity:detailed'
+        )
+        & msbuild @msbuildArgs 2>&1 | Tee-Object -FilePath $log
+        exit $LASTEXITCODE
 
     # Belt and braces: even if a future edit loses /WX, any "warning C<nnnn>" in
-    # the build log fails the job. Both checks read the detailed file log, which
-    # keeps the console output readable.
-    - name: Fail on any compiler warning
+    # the build log fails the job. Diagnostics are re-emitted as ::error::
+    # annotations, so a red run is diagnosable from the API/PR page alone.
+    - name: Verify build (/WX active, zero warnings)
       if: always()
       shell: pwsh
       run: |
@@ -51,21 +63,35 @@ jobs:
           exit 1
         }
 
-        $cmdlines = Select-String -Path $log -Pattern 'cl\.exe' -SimpleMatch
-        if ($cmdlines.Count -eq 0) {
-          Write-Host "::error::no cl.exe invocation found in the log"
+        $lines = Get-Content $log
+
+        # --- diagnostics surfaced as CI annotations (cl logs are often cut) ---
+        $errors = @($lines | Select-String -Pattern 'error (C|LNK|MSB|RC)\d{4}')
+        if ($errors.Count -gt 0) {
+          $head = ($errors | Select-Object -First 15 | ForEach-Object { $_.Line.Trim() }) -join ' || '
+          Write-Host "::error::$($errors.Count) compiler/linker error(s): $head"
+          $tailLines = ($lines | Select-Object -Last 25 | ForEach-Object { $_.Trim() }) -join ' || '
+          Write-Host "::error::log tail: $tailLines"
           exit 1
         }
-        if (-not ($cmdlines | Select-String -Pattern '/WX' -SimpleMatch -Quiet)) {
+
+        # --- the gate itself --------------------------------------------------
+        $clCalls = @($lines | Select-String -Pattern 'cl\.exe')
+        if ($clCalls.Count -eq 0) {
+          $tailLines = ($lines | Select-Object -Last 25 | ForEach-Object { $_.Trim() }) -join ' || '
+          Write-Host "::error::no cl.exe invocation in the log - warning gate inactive. tail: $tailLines"
+          exit 1
+        }
+        if (-not ($clCalls | Select-String -Pattern '/WX' -SimpleMatch -Quiet)) {
           Write-Host "::error::the /WX flag never reached cl.exe - the warning gate is not active"
           exit 1
         }
 
-        $warnings = Get-Content $log | Select-String -Pattern 'warning (C|LNK|MSB)\d{4}'
+        $warnings = @($lines | Select-String -Pattern 'warning (C|LNK|MSB)\d{4}')
         if ($warnings.Count -gt 0) {
-          Write-Host "::error::$($warnings.Count) diagnostic warning(s) - /W4 must stay clean"
-          $warnings | Select-Object -First 60 | ForEach-Object { Write-Host $_.Line }
+          $head = ($warnings | Select-Object -First 15 | ForEach-Object { $_.Line.Trim() }) -join ' || '
+          Write-Host "::error::$($warnings.Count) diagnostic warning(s) - /W4 must stay clean: $head"
           exit 1
         }
 
-        Write-Host "Warning gate OK: /WX active, 0 warnings."
+        Write-Host "Warning gate OK: /WX active on $($clCalls.Count) cl.exe invocations, 0 warnings."
