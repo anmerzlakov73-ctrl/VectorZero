@@ -143,6 +143,11 @@ namespace VZ
 
         u32 BindlessSlot() const noexcept { return m_VertexSlot; }
 
+        // The D3D12 validator's own message for the last refused root signature
+        // (empty when there is nothing to report). The caller shows it in the error
+        // dialog: "stage 52" alone never explained anything.
+        const char* LastDiagnostic() const noexcept { return m_RootSignature.LastErrorText(); }
+
         // Which bindless implementation actually came up.
         Rhi::RootSignature::BindingMode Binding() const noexcept { return m_RootSignature.Mode(); }
         bool UsingDescriptorTable() const noexcept
