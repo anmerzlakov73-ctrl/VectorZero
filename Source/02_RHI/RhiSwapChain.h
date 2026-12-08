@@ -93,6 +93,12 @@ namespace VZ
             void WaitForGpu() noexcept;
 
             bool IsValid() const noexcept { return m_SwapChain != nullptr; }
+
+            // Vsynchronised presentation (default). An automated one-frame run
+            // turns this off: waiting for a vblank can block indefinitely when the
+            // window is never composited (hidden window, headless session).
+            void SetVsyncEnabled(bool enabled) noexcept { m_Vsync = enabled; }
+            bool VsyncEnabled() const noexcept { return m_Vsync; }
             bool TearingSupported() const noexcept { return m_TearingSupported; }
             u32  Width() const noexcept { return m_Width; }
             u32  Height() const noexcept { return m_Height; }
@@ -135,6 +141,7 @@ namespace VZ
             ID3D12Resource*         m_DepthBuffer = nullptr;
             ID3D12DescriptorHeap*   m_DsvHeap = nullptr;
             bool                    m_FrameRecording = false;
+            bool                    m_Vsync = true;
 
             u64 m_FenceValues[kBufferCount] = {};   // last signaled value per back buffer
             u64 m_NextFenceValue = 1;

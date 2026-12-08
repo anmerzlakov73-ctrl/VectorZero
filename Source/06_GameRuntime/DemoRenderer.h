@@ -52,6 +52,25 @@ namespace VZ
     class DemoRenderer
     {
     public:
+        // Which initialization step failed. Reported by the caller as exit code
+        // 50 + stage, so a headless run pinpoints the offending DX12 call without
+        // needing a debugger or a log.
+        enum class InitStage : u32
+        {
+            Shaders = 0,        // embedded DXIL missing (dxc build step skipped?)
+            BindlessHeap,       // descriptor heap creation
+            RootSignature,      // D3D12SerializeRootSignature / CreateRootSignature
+            PipelineState,      // CreateGraphicsPipelineState (e.g. unsupported SM 6.6)
+            UploadRing,         // upload-heap ring
+            VertexBuffer,       // committed vertex resource
+            VertexUpload,       // staged copy of the cube
+            Descriptor,         // bindless SRV slot for the vertex buffer
+            Count
+        };
+
+        // First exit code the caller uses for a pipeline failure.
+        static constexpr u32 kInitFailureExitCode = 50;
+
         // b0 holds exactly these four DWORDs (see DrawConstants in Cube.hlsl).
         static constexpr u32 kRootConstantCount = 4;
 
@@ -95,6 +114,10 @@ namespace VZ
 
         bool IsValid() const noexcept { return m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot; }
 
+        // Set when Initialize() returns false; Count when everything succeeded.
+        InitStage LastStage() const noexcept { return m_LastStage; }
+        u32 LastExitCode() const noexcept { return kInitFailureExitCode + static_cast<u32>(m_LastStage); }
+
         // Clears the back buffer, draws the cube and presents.
         bool RenderFrame(const f32 clearColor[4], const FrameMatrices& matrices) noexcept;
 
@@ -112,5 +135,6 @@ namespace VZ
         Rhi::GpuBuffer        m_CubeVertices;
 
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
+        InitStage m_LastStage = InitStage::Count;
     };
 }

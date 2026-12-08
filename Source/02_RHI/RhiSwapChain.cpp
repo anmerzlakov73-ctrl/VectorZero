@@ -377,9 +377,13 @@ namespace VZ
             ID3D12CommandList* commandLists[] = { commandList };
             m_CommandQueue->ExecuteCommandLists(1, commandLists);
 
-            // The tearing flag is only legal together with SyncInterval == 0.
-            const UINT syncInterval = m_TearingSupported ? 0u : 1u;
-            const UINT presentFlags = m_TearingSupported ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING) : 0u;
+            // DXGI_PRESENT_ALLOW_TEARING is only legal together with
+            // SyncInterval == 0, so the flag is tied to the interval rather than
+            // to vsync being available at all.
+            const UINT syncInterval = m_Vsync ? (m_TearingSupported ? 0u : 1u) : 0u;
+            const UINT presentFlags = ((syncInterval == 0u) && m_TearingSupported)
+                ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING)
+                : 0u;
             if (FAILED(m_SwapChain->Present(syncInterval, presentFlags))) return false;
 
             // Signal this frame's completion without stalling: the CPU keeps

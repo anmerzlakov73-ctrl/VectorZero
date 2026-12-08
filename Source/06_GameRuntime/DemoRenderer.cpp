@@ -70,6 +70,10 @@ namespace VZ
         Shutdown();
 
         if (!device.IsValid() || !swapChain.IsValid()) return false;
+
+        // Every early return below records why, so the headless smoke run reports
+        // 50 + stage instead of a single opaque 45.
+        m_LastStage = InitStage::Shaders;
         if (!Rhi::ShaderLibrary::IsValid()) return false;      // dxc build step did not run
 
         m_Device = &device;
@@ -79,9 +83,11 @@ namespace VZ
         if (d3dDevice == nullptr) return false;
 
         // ---- bindless heap: the only descriptor heap the draw path touches ----
+        m_LastStage = InitStage::BindlessHeap;
         if (!m_Bindless.Initialize(d3dDevice, 64, L"VectorZero Bindless Heap")) return false;
 
         // ---- root signature: b0 root constants + b1 root CBV ------------------
+        m_LastStage = InitStage::RootSignature;
         if (!m_RootSignature.Initialize(d3dDevice, kRootConstantCount, true, L"VectorZero Root Signature"))
         {
             return false;
@@ -100,19 +106,23 @@ namespace VZ
         pipelineDesc.CullMode = D3D12_CULL_MODE_NONE;
         pipelineDesc.DepthEnable = true;
 
+        m_LastStage = InitStage::PipelineState;
         if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc, L"VectorZero Cube PSO"))
         {
             return false;
         }
 
         // ---- upload ring: per-frame matrices ---------------------------------
+        m_LastStage = InitStage::UploadRing;
         if (!m_UploadRing.Initialize(d3dDevice, 1ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
 
         // ---- cube vertices: default heap, filled once -------------------------
+        m_LastStage = InitStage::VertexBuffer;
         if (!m_CubeVertices.Initialize(d3dDevice, kVertexBufferSize, D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Cube Vertices"))
         {
             return false;
         }
+        m_LastStage = InitStage::VertexUpload;
         if (!m_CubeVertices.UploadSync(d3dDevice,
                                        device.CommandQueue(),
                                        kCubeVertices,
@@ -123,8 +133,12 @@ namespace VZ
         }
 
         // ---- bindless slot for the vertex buffer ------------------------------
+        m_LastStage = InitStage::Descriptor;
         m_VertexSlot = m_Bindless.CreateRawBufferSrv(m_CubeVertices);
-        return IsValid();
+        if (!IsValid()) return false;
+
+        m_LastStage = InitStage::Count;
+        return true;
     }
 
     void DemoRenderer::Shutdown() noexcept

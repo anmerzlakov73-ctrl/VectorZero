@@ -64,11 +64,26 @@ jobs:
           exit 1
         }
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--smoke' -PassThru
+        $stdout = "smoke-${{ matrix.configuration }}-stdout.txt"
+        $stderr = "smoke-${{ matrix.configuration }}-stderr.txt"
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke' -PassThru `
+          -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+
         if (-not $process.WaitForExit(120000)) {
           $process.Kill()
+          $process.WaitForExit()
           Write-Host "::error::--smoke did not finish within 120 s (hung render loop?)"
+          if (Test-Path $stderr) { Get-Content $stderr | ForEach-Object { Write-Host $_ } }
           exit 1
+        }
+
+        # The engine traces its startup stages to stderr, which is the only channel
+        # a /SUBSYSTEM:WINDOWS process has when nothing is visible.
+        $trace = ''
+        if (Test-Path $stderr) {
+          $trace = ((Get-Content $stderr) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $stderr | ForEach-Object { Write-Host $_ }
         }
 
         $code = $process.ExitCode
@@ -79,14 +94,21 @@ jobs:
             42 { 'swap chain creation' }
             43 { 'present' }
             44 { 'input initialisation' }
-            45 { 'cube pipeline creation' }
+            50 { 'embedded DXIL missing (dxc step)' }
+            51 { 'bindless descriptor heap' }
+            52 { 'root signature' }
+            53 { 'graphics pipeline state (SM 6.6 / bindless support?)' }
+            54 { 'upload ring' }
+            55 { 'vertex buffer' }
+            56 { 'vertex upload' }
+            57 { 'bindless SRV' }
             46 { 'message loop exited before the first frame' }
             default { 'unknown stage' }
           }
-          Write-Host "::error::--smoke exited with code $code ($hint)"
+          Write-Host "::error::--smoke exited with code $code ($hint). trace: $trace"
           exit 1
         }
-        Write-Host "--smoke OK: one frame presented, exit 0"
+        Write-Host "--smoke OK: one frame presented, exit 0. trace: $trace"
 
     # Belt and braces: even if a future edit loses /WX, any "warning C<nnnn>" in
     # the build log fails the job. Diagnostics are re-emitted as ::error::

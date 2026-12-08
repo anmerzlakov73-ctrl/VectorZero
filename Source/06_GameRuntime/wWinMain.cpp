@@ -116,9 +116,30 @@ namespace
         }
     }
 
+    // Writes an ASCII trace line to the debugger *and* to the inherited stderr.
+    // A /SUBSYSTEM:WINDOWS process has no console of its own, but a redirected run
+    // (CI, Start-Process -RedirectStandardError) still receives the handle - which
+    // is the only way to see where a headless launch stops.
     void Trace(const wchar_t* text) noexcept
     {
-        if (text != nullptr) (void)OutputDebugStringW(text);
+        if (text == nullptr) return;
+
+        (void)OutputDebugStringW(text);
+
+        const HANDLE errorHandle = GetStdHandle(STD_ERROR_HANDLE);
+        if ((errorHandle == nullptr) || (errorHandle == INVALID_HANDLE_VALUE)) return;
+
+        char utf8[512] = {};
+        VZ::u32 length = 0;
+        for (VZ::u32 i = 0; (text[i] != L'\0') && ((length + 4u) < sizeof(utf8)); ++i)
+        {
+            const wchar_t c = text[i];
+            utf8[length] = (c < 0x80) ? static_cast<char>(c) : '?';
+            ++length;
+        }
+
+        DWORD written = 0;
+        (void)WriteFile(errorHandle, utf8, length, &written, nullptr);
     }
 
     // Reports a startup/render failure: always to the debugger, and as a message
@@ -459,18 +480,26 @@ int WINAPI wWinMain(
         return 42;
     }
 
+    // A hidden window is never composited, so waiting for a vblank could block
+    // forever: the automated run presents without synchronisation.
+    if (!interactive) swapChain.SetVsyncEnabled(false);
+
     Trace(L"VectorZero: creating the bindless cube pipeline\n");
     VZ::DemoRenderer renderer;
     if (!renderer.Initialize(rhiDevice, swapChain))
     {
-        ReportFatal(L"cube pipeline creation (root signature / PSO / vertex upload)", 45, interactive);
+        const VZ::u32 failureCode = renderer.LastExitCode();     // 50 + InitStage
+        ReportFatal(L"cube pipeline creation (50 shaders, 51 heap, 52 root sig, "
+                    L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptor)",
+                    static_cast<VZ::i32>(failureCode),
+                    interactive);
         swapChain.WaitForGpu();
         swapChain.Shutdown();
         rhiDevice.Shutdown();
         window.AttachInput(nullptr);
         input.Shutdown();
         window.Destroy();
-        return 45;
+        return static_cast<int>(failureCode);
     }
 
     VZ::FlyCameraDesc cameraDesc;
@@ -487,6 +516,8 @@ int WINAPI wWinMain(
     f32 cubeAngle = 0.0f;
     VZ::u32 framesPresented = 0;
     bool presented = true;
+
+    Trace(L"VectorZero: entering the render loop\n");
 
     while (window.PumpMessages())
     {
@@ -537,6 +568,8 @@ int WINAPI wWinMain(
             break;
         }
     }
+
+    Trace(L"VectorZero: leaving the render loop\n");
 
     renderer.Shutdown();
     swapChain.WaitForGpu();     // flush before tearing the objects down
