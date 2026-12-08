@@ -304,14 +304,15 @@ namespace VZ
                                     : L"  bindless: direct heap indexing (ResourceDescriptorHeap)\n");
 
         // ---- bindless slots ---------------------------------------------------
+        // The cube and the object array get their descriptors here. The visible
+        // list cannot: the buffer does not exist until stage 60, so its descriptor
+        // is created together with the buffer (CreateIndirectResources).
         m_LastStage = InitStage::Descriptor;
-        VZ::StartupTrace::Write(L"  stage 57: bindless SRVs (cube, visible list, objects)\n");
+        VZ::StartupTrace::Write(L"  stage 57: bindless SRVs (cube, object array)\n");
         m_VertexSlot = m_Bindless.CreateRawBufferSrv(m_CubeVertices);
-        m_VisibleSlot = m_Bindless.CreateRawBufferSrv(m_VisibleList);
-        if ((m_VertexSlot == Rhi::BindlessHeap::kInvalidSlot) ||
-            (m_VisibleSlot == Rhi::BindlessHeap::kInvalidSlot))
+        if (m_VertexSlot == Rhi::BindlessHeap::kInvalidSlot)
         {
-            return WriteDiagnostic("bindless SRV creation failed (heap full)", nullptr);
+            return WriteDiagnostic("bindless SRV for the cube failed (heap full)", nullptr);
         }
 
         // The object array lives in the upload ring and moves every frame, so its
@@ -480,6 +481,13 @@ namespace VZ
                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
         {
             return WriteDiagnostic("visible list upload failed", nullptr);
+        }
+
+        // The vertex shader reads the compacted list through this slot.
+        m_VisibleSlot = m_Bindless.CreateRawBufferSrv(m_VisibleList);
+        if (m_VisibleSlot == Rhi::BindlessHeap::kInvalidSlot)
+        {
+            return WriteDiagnostic("bindless SRV for the visible list failed", nullptr);
         }
 
         // The counter starts at zero: the culling pass appends from there.
