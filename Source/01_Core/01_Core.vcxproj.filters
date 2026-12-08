@@ -16,6 +16,9 @@
     <Filter Include="Math">
       <UniqueIdentifier>{E4C0E1D2-3B4A-4c5d-9F01-2A3B4C5D6E7F}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Threading">
+      <UniqueIdentifier>{F1A2B3C4-5D6E-4f70-8A81-9B0C1D2E3F40}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Math\Math.h">
@@ -35,6 +38,18 @@
     </ClCompile>
     <ClCompile Include="Math\WorldPos.cpp">
       <Filter>Math</Filter>
+    </ClCompile>
+    <ClInclude Include="Threading\Atomics.h">
+      <Filter>Threading</Filter>
+    </ClInclude>
+    <ClInclude Include="Threading\LockFreeQueue.h">
+      <Filter>Threading</Filter>
+    </ClInclude>
+    <ClInclude Include="Threading\JobSystem.h">
+      <Filter>Threading</Filter>
+    </ClInclude>
+    <ClCompile Include="Threading\JobSystem.cpp">
+      <Filter>Threading</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>
