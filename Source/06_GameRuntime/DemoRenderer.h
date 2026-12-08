@@ -139,7 +139,23 @@ namespace VZ
         u32 LastExitCode() const noexcept { return kInitFailureExitCode + static_cast<u32>(m_LastStage); }
 
         // Clears the back buffer, draws the cube and presents.
-        bool RenderFrame(const f32 clearColor[4], const FrameMatrices& matrices) noexcept;
+        //
+        // `captureImage` additionally copies the finished back buffer into a
+        // readback buffer, so the caller can verify after the frame that the draw
+        // actually put pixels on screen (see ImagePixelCount()). That is the only
+        // way to tell a correct winding from one the rasterizer culled away: a
+        // compile-time normal check proves the geometry, not the rasterizer's
+        // interpretation of it.
+        bool RenderFrame(const f32 clearColor[4],
+                         const FrameMatrices& matrices,
+                         bool captureImage = false) noexcept;
+
+        // Results of the last captured frame. `pixels` is the back buffer size,
+        // `nonClear` the number of pixels that differ from the clear colour.
+        bool ImageCaptured() const noexcept { return m_ImageCaptured; }
+        u32  CapturedPixelCount() const noexcept { return m_CapturedPixels; }
+        u32  NonClearPixelCount() const noexcept { return m_NonClearPixels; }
+        const char* ImageCheckFailure() const noexcept { return m_ImageCheckFailure; }
 
         u32 BindlessSlot() const noexcept { return m_VertexSlot; }
 
@@ -173,6 +189,23 @@ namespace VZ
 
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
         InitStage m_LastStage = InitStage::Count;
+
+        // ---- image self-check state -----------------------------------------
+        bool CaptureBackBuffer(ID3D12GraphicsCommandList* commandList,
+                               const f32 clearColor[4]) noexcept;
+        bool ResolveCapture() noexcept;
+        bool EnsureCaptureResources() noexcept;
+
+        ID3D12Resource* m_CaptureBuffer = nullptr;      // READBACK heap
+        u32             m_CapturePitch = 0;
+        u32             m_CaptureWidth = 0;
+        u32             m_CaptureHeight = 0;
+        bool            m_CapturePending = false;
+        bool            m_ImageCaptured = false;
+        u8              m_ClearColorBytes[3] = { 0, 0, 0 };   // clear colour as RGBA8
+        u32             m_CapturedPixels = 0;
+        u32             m_NonClearPixels = 0;
+        char            m_ImageCheckFailure[128] = {};
 
         // Fixed-buffer diagnostics: no allocation on a failure path.
         static constexpr u32 kDiagnosticCapacity = 512;

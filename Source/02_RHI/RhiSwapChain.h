@@ -131,6 +131,14 @@ namespace VZ
             u32  CurrentFrameIndex() const noexcept { return m_FrameIndex; }
 
             IDXGISwapChain4* SwapChain() const noexcept { return m_SwapChain; }
+
+            // The back buffer BeginFrame() is recording into. Only valid between
+            // BeginFrame() and EndFrame(); used by the image self-check, which
+            // copies it while it is still in RENDER_TARGET state.
+            ID3D12Resource* CurrentBackBuffer() const noexcept
+            {
+                return (m_FrameIndex < kBufferCount) ? m_BackBuffers[m_FrameIndex] : nullptr;
+            }
             ID3D12DescriptorHeap* RtvHeap() const noexcept { return m_RtvHeap; }
             ID3D12Resource* DepthBuffer() const noexcept { return m_DepthBuffer; }
             DXGI_FORMAT RenderTargetFormat() const noexcept { return DXGI_FORMAT_R8G8B8A8_UNORM; }

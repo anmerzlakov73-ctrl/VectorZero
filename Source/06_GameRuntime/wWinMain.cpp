@@ -625,12 +625,57 @@ int WINAPI wWinMain(
         }
 
         // --- bindless vertex-pulling draw + present ---
-        if (!renderer.RenderFrame(clearColor, matrices))
+        // The automated run captures its frame and inspects it: with back-face
+        // culling enabled, a winding mistake draws nothing at all, and "nothing at
+        // all" looks exactly like a successful launch from the outside.
+        const bool captureThisFrame = options.SmokeTest && (framesPresented == 0u);
+
+        if (!renderer.RenderFrame(clearColor, matrices, captureThisFrame))
         {
             presented = false;
             break;
         }
         ++framesPresented;
+
+        if (captureThisFrame)
+        {
+            if (!renderer.ImageCaptured())
+            {
+                VZ::StartupTrace::Write(L"image: the frame could not be captured for verification\n");
+            }
+            else
+            {
+                const VZ::u32 total = renderer.CapturedPixelCount();
+                const VZ::u32 drawn = renderer.NonClearPixelCount();
+                const VZ::u32 percent = (total > 0u) ? ((drawn * 100u) / total) : 0u;
+
+                VZ::StartupTrace::Write(L"image: ");
+                {
+                    wchar_t numbers[64] = {};
+                    VZ::u32 length = 0;
+                    AppendUnsigned(numbers, 64, length, drawn);
+                    AppendText(numbers, 64, length, L" of ");
+                    AppendUnsigned(numbers, 64, length, total);
+                    AppendText(numbers, 64, length, L" pixels drawn (");
+                    AppendUnsigned(numbers, 64, length, percent);
+                    AppendText(numbers, 64, length, L"%)");
+                    VZ::StartupTrace::Write(numbers);
+                }
+                VZ::StartupTrace::Write(L"\n");
+
+                // Zero drawn pixels means the draw was culled away (or never
+                // reached the screen); almost nothing left untouched means we drew
+                // over the whole window, which a 2-unit cube cannot do.
+                if ((drawn == 0u) || (percent > 95u))
+                {
+                    VZ::StartupTrace::Write(drawn == 0u
+                                                ? L"image: nothing was drawn - everything was culled\n"
+                                                : L"image: the whole viewport changed - not the cube\n");
+                    presented = false;
+                    break;
+                }
+            }
+        }
 
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
         input.EndFrame();

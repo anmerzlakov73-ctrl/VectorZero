@@ -70,6 +70,62 @@ namespace VZ
         static_assert(sizeof(DemoRenderer::Vertex) == DemoRenderer::kVertexStride,
                       "Vertex struct must stay tightly packed at 24 bytes");
 
+        // ---- winding guard (compile time) --------------------------------------
+        // D3D12_CULL_MODE_BACK with FrontCounterClockwise = FALSE means: a triangle
+        // is front-facing when its vertices run clockwise as seen by the viewer.
+        // In this left-handed engine that is exactly "the right-hand-rule normal
+        // (v1 - v0) x (v2 - v0) points away from the object". Every triangle of the
+        // cube must satisfy it - otherwise the face is culled and the cube shows
+        // its inside out, which is invisible in a header and obvious on screen.
+        //
+        // The check runs at compile time, so no build can produce a cube that the
+        // rasterizer will cull backwards.
+        constexpr bool CubeWindingFacesOutward() noexcept
+        {
+            for (u32 triangle = 0; triangle < (DemoRenderer::kVertexCount / 3u); ++triangle)
+            {
+                const DemoRenderer::Vertex& a = kCubeVertices[(triangle * 3u) + 0u];
+                const DemoRenderer::Vertex& b = kCubeVertices[(triangle * 3u) + 1u];
+                const DemoRenderer::Vertex& c = kCubeVertices[(triangle * 3u) + 2u];
+
+                const f32 edge1[3] = { b.Position[0] - a.Position[0],
+                                       b.Position[1] - a.Position[1],
+                                       b.Position[2] - a.Position[2] };
+                const f32 edge2[3] = { c.Position[0] - a.Position[0],
+                                       c.Position[1] - a.Position[1],
+                                       c.Position[2] - a.Position[2] };
+
+                // Right-hand-rule normal.
+                const f32 normal[3] = {
+                    (edge1[1] * edge2[2]) - (edge1[2] * edge2[1]),
+                    (edge1[2] * edge2[0]) - (edge1[0] * edge2[2]),
+                    (edge1[0] * edge2[1]) - (edge1[1] * edge2[0])
+                };
+
+                // Degenerate triangles have no facing at all: they would vanish
+                // under culling, so they are a mistake too.
+                const f32 lengthSquared = (normal[0] * normal[0]) + (normal[1] * normal[1]) +
+                                          (normal[2] * normal[2]);
+                if (lengthSquared <= 0.0f) return false;
+
+                // The cube is centred on the origin, so "outward" is the direction
+                // of the triangle centroid.
+                const f32 centroid[3] = { (a.Position[0] + b.Position[0] + c.Position[0]) / 3.0f,
+                                          (a.Position[1] + b.Position[1] + c.Position[1]) / 3.0f,
+                                          (a.Position[2] + b.Position[2] + c.Position[2]) / 3.0f };
+
+                const f32 outward = (normal[0] * centroid[0]) + (normal[1] * centroid[1]) +
+                                    (normal[2] * centroid[2]);
+                if (outward <= 0.0f) return false;
+            }
+            return true;
+        }
+
+        static_assert(CubeWindingFacesOutward(),
+                      "cube triangles must be wound clockwise as seen from outside "
+                      "(right-hand-rule normal pointing away from the centre), or "
+                      "D3D12_CULL_MODE_BACK will cull the visible faces");
+
         namespace
         {
             // Minimal append-only text building for the diagnostic line: the failure
@@ -308,9 +364,13 @@ namespace VZ
                                                 : Rhi::ShaderLibrary::CubePixelShaderSize();
         pipelineDesc.RenderTargetFormat = swapChain.RenderTargetFormat();
         pipelineDesc.DepthStencilFormat = swapChain.DepthStencilFormat();
-        // No culling: the cube is convex, so the depth test alone resolves which
-        // face is visible, and the demo cannot be broken by a winding mistake.
-        pipelineDesc.CullMode = D3D12_CULL_MODE_NONE;
+        // Back-face culling with the D3D12 default winding: front faces run
+        // clockwise as seen from outside, which for this left-handed engine is the
+        // same as "the right-hand-rule normal points outwards". The cube data is
+        // checked at compile time below, so a winding mistake fails the build
+        // instead of silently showing the inside of the cube.
+        pipelineDesc.CullMode = D3D12_CULL_MODE_BACK;
+        pipelineDesc.FrontCounterClockwise = false;
         pipelineDesc.DepthEnable = true;
 
         if (!m_PipelineState.Initialize(d3dDevice, m_RootSignature.Get(), pipelineDesc,
@@ -340,6 +400,16 @@ namespace VZ
 
         if (m_SwapChain != nullptr) m_SwapChain->WaitForGpu();
 
+        if (m_CaptureBuffer != nullptr)
+        {
+            m_CaptureBuffer->Release();
+            m_CaptureBuffer = nullptr;
+        }
+        m_CaptureWidth = 0;
+        m_CaptureHeight = 0;
+        m_CapturePitch = 0;
+        m_ImageCaptured = false;
+
         m_CubeVertices.Shutdown();
         m_PipelineState.Shutdown();
         m_RootSignature.Shutdown();
@@ -350,7 +420,155 @@ namespace VZ
         m_SwapChain = nullptr;
     }
 
-    bool DemoRenderer::RenderFrame(const f32 clearColor[4], const FrameMatrices& matrices) noexcept
+    bool DemoRenderer::EnsureCaptureResources() noexcept
+    {
+        const u32 width = m_SwapChain->Width();
+        const u32 height = m_SwapChain->Height();
+        if ((width == 0u) || (height == 0u)) return false;
+
+        if ((m_CaptureBuffer != nullptr) && (m_CaptureWidth == width) && (m_CaptureHeight == height))
+        {
+            return true;
+        }
+
+        if (m_CaptureBuffer != nullptr)
+        {
+            m_CaptureBuffer->Release();
+            m_CaptureBuffer = nullptr;
+        }
+
+        // Rows of a texture copy must start on D3D12_TEXTURE_DATA_PITCH_ALIGNMENT.
+        constexpr u32 kPitchAlignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        const u32 rowBytes = width * 4u;
+        m_CapturePitch = (rowBytes + (kPitchAlignment - 1u)) & ~(kPitchAlignment - 1u);
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        heap.CreationNodeMask = 1;
+        heap.VisibleNodeMask = 1;
+
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = static_cast<u64>(m_CapturePitch) * static_cast<u64>(height);
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        if (FAILED(m_Device->Device()->CreateCommittedResource(&heap,
+                                                              D3D12_HEAP_FLAG_NONE,
+                                                              &desc,
+                                                              D3D12_RESOURCE_STATE_COPY_DEST,
+                                                              nullptr,
+                                                              IID_PPV_ARGS(&m_CaptureBuffer))))
+        {
+            m_CaptureBuffer = nullptr;
+            return false;
+        }
+
+        m_CaptureWidth = width;
+        m_CaptureHeight = height;
+        return true;
+    }
+
+    bool DemoRenderer::CaptureBackBuffer(ID3D12GraphicsCommandList* commandList,
+                                         const f32 clearColor[4]) noexcept
+    {
+        if ((commandList == nullptr) || (m_SwapChain == nullptr)) return false;
+
+        // Remember what the frame started as, in the same 8-bit encoding the swap
+        // chain uses (R8G8B8A8_UNORM): a pixel equal to it was never written.
+        for (u32 channel = 0; channel < 3u; ++channel)
+        {
+            f32 value = clearColor[channel];
+            if (value < 0.0f) value = 0.0f;
+            if (value > 1.0f) value = 1.0f;
+            m_ClearColorBytes[channel] = static_cast<u8>((value * 255.0f) + 0.5f);
+        }
+        if (!EnsureCaptureResources()) return false;
+
+        ID3D12Resource* backBuffer = m_SwapChain->CurrentBackBuffer();
+        if (backBuffer == nullptr) return false;
+
+        D3D12_RESOURCE_BARRIER toCopy{};
+        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy.Transition.pResource = backBuffer;
+        toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        commandList->ResourceBarrier(1, &toCopy);
+
+        D3D12_TEXTURE_COPY_LOCATION destination{};
+        destination.pResource = m_CaptureBuffer;
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint.Offset = 0;
+        destination.PlacedFootprint.Footprint.Format = m_SwapChain->RenderTargetFormat();
+        destination.PlacedFootprint.Footprint.Width = m_CaptureWidth;
+        destination.PlacedFootprint.Footprint.Height = m_CaptureHeight;
+        destination.PlacedFootprint.Footprint.Depth = 1;
+        destination.PlacedFootprint.Footprint.RowPitch = m_CapturePitch;
+
+        D3D12_TEXTURE_COPY_LOCATION source{};
+        source.pResource = backBuffer;
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        source.SubresourceIndex = 0;
+
+        commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+
+        D3D12_RESOURCE_BARRIER toRenderTarget = toCopy;
+        toRenderTarget.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        toRenderTarget.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        commandList->ResourceBarrier(1, &toRenderTarget);
+
+        return true;
+    }
+
+    bool DemoRenderer::ResolveCapture() noexcept
+    {
+        m_CapturePending = false;
+        m_ImageCaptured = false;
+
+        if (m_CaptureBuffer == nullptr) return false;
+
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(m_CaptureBuffer->GetDesc().Width) };
+        if (FAILED(m_CaptureBuffer->Map(0, &readRange, &mapped)) || (mapped == nullptr))
+        {
+            return false;
+        }
+
+        // Anything that differs from the clear colour was written by the draw.
+        const auto* pixels = static_cast<const u8*>(mapped);
+        u32 nonClear = 0;
+        for (u32 y = 0; y < m_CaptureHeight; ++y)
+        {
+            const u8* row = pixels + (static_cast<usize>(y) * m_CapturePitch);
+            for (u32 x = 0; x < m_CaptureWidth; ++x)
+            {
+                const u8* pixel = row + (static_cast<usize>(x) * 4u);
+                if (pixel[0] != m_ClearColorBytes[0] || pixel[1] != m_ClearColorBytes[1] ||
+                    pixel[2] != m_ClearColorBytes[2])
+                {
+                    ++nonClear;
+                }
+            }
+        }
+
+        m_CaptureBuffer->Unmap(0, nullptr);
+
+        m_CapturedPixels = m_CaptureWidth * m_CaptureHeight;
+        m_NonClearPixels = nonClear;
+        m_ImageCaptured = true;
+        return true;
+    }
+
+    bool DemoRenderer::RenderFrame(const f32 clearColor[4],
+                                   const FrameMatrices& matrices,
+                                   bool captureImage) noexcept
     {
         if (!IsValid() || (m_SwapChain == nullptr)) return false;
 
@@ -415,6 +633,13 @@ namespace VZ
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         commandList->DrawInstanced(kVertexCount, 1, 0, 0);
 
+        // The copy has to be recorded before Close, and the back buffer is still in
+        // RENDER_TARGET state here, so the capture flips it to COPY_SOURCE and back.
+        m_CapturePending = false;
+        m_ImageCaptured = false;
+        m_ImageCheckFailure[0] = '\0';
+        if (captureImage) m_CapturePending = CaptureBackBuffer(commandList, clearColor);
+
         VZ::StartupTrace::Write(L"  frame: draw recorded, presenting\n");
         const bool presented = m_SwapChain->EndFrame();
 
@@ -469,6 +694,14 @@ namespace VZ
         }
 
         m_UploadRing.EndFrame(m_SwapChain->LastSignalledFenceValue());
+
+        if (m_CapturePending)
+        {
+            // The GPU has to finish the copy before the readback buffer is mapped.
+            m_SwapChain->WaitForGpu();
+            (void)ResolveCapture();
+        }
+
         return presented;
     }
 }
