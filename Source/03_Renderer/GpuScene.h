@@ -47,7 +47,14 @@ namespace VZ
         f32 Scale;          // half-extent of the unit cube
     };
 
-    class GpuScene
+    // alignas(64) on the class, not only on the table below: the 160 KiB table is
+    // meant to sit on cache-line boundaries, and a class alignment that is inherited
+    // from a nested member array is exactly the kind of thing a compiler is free to
+    // compute differently (MSVC reported a smaller alignment for the enclosing
+    // DemoRenderer, which broke a static_assert in wWinMain). Saying it here makes
+    // alignof(GpuScene) - and therefore alignof(SceneRenderer) and
+    // alignof(DemoRenderer) - 64 on every compiler, by declaration.
+    class alignas(64) GpuScene
     {
     public:
         // Ten thousand instances, as required by the draw budget: this is the

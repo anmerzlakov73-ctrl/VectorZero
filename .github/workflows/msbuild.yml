@@ -7,7 +7,7 @@ on:
     branches: [ "main", "master" ]
 
 env:
-  SOLUTION_FILE: ApexCore.sln
+  SOLUTION_FILE: VectorZero.sln
 
 jobs:
   build:
@@ -32,8 +32,11 @@ jobs:
     # from the solution: a ProjectReference to a project the .sln does not list is
     # built with default global properties (Debug|x64), so a Release build of a
     # three-project VectorZero.sln died with MSB3073 / 9009 ("05_AssetCooker.exe is
-    # not recognized"). Both solutions must therefore list every project, map both
+    # not recognized"). The solution must therefore list every project, map both
     # configurations, and carry the explicit ProjectDependencies entry.
+    #
+    # Checked against $env:SOLUTION_FILE, so this gate follows whatever the build
+    # builds, so a stale duplicate solution cannot drift out of sync again.
     - name: Verify solution integrity (build order is guaranteed)
       shell: pwsh
       run: |
@@ -54,7 +57,7 @@ jobs:
         }
         Write-Host "projects: $(($projects.Keys | Sort-Object) -join ', ')"
 
-        foreach ($slnName in @('ApexCore.sln', 'VectorZero.sln')) {
+        foreach ($slnName in @($env:SOLUTION_FILE)) {
           $sln = Join-Path $root $slnName
           if (-not (Test-Path $sln)) {
             Write-Host "::error::$slnName is missing"
