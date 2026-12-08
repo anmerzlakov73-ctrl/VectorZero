@@ -471,8 +471,10 @@ namespace VZ
         // state it was asked for, so the state is established by an (empty) upload
         // barrier rather than assumed - a wrong assumed state is a device removal, not
         // a warning.
+        // COPY_DEST is the state UploadSync expects (it copies into the buffer and
+        // then barriers it to the state the shaders use).
         if (!m_VisibleList.Initialize(d3dDevice, kVisibleBufferBytes,
-                                      D3D12_RESOURCE_STATE_COMMON, L"VectorZero Visible List"))
+                                      D3D12_RESOURCE_STATE_COPY_DEST, L"VectorZero Visible List"))
         {
             return WriteDiagnostic("visible index buffer creation failed", nullptr);
         }
@@ -480,6 +482,10 @@ namespace VZ
         if (!m_VisibleList.UploadSync(d3dDevice, device.CommandQueue(), kZeroIndices, kVisibleBufferBytes,
                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
         {
+            VZ::StartupTrace::WriteHex(L"  visible list upload step=",
+                                       static_cast<unsigned long>(m_VisibleList.LastUploadStep()));
+            VZ::StartupTrace::WriteHex(L"  result=",
+                                       static_cast<unsigned long>(m_VisibleList.LastUploadResult()));
             return WriteDiagnostic("visible list upload failed", nullptr);
         }
 
@@ -492,7 +498,7 @@ namespace VZ
 
         // The counter starts at zero: the culling pass appends from there.
         const u32 zeroCounters[2] = { 0u, 0u };
-        if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COMMON,
+        if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COPY_DEST,
                                   L"VectorZero Cull Counter"))
         {
             return WriteDiagnostic("cull counter creation failed", nullptr);
@@ -500,14 +506,17 @@ namespace VZ
         if (!m_Counter.UploadSync(d3dDevice, device.CommandQueue(), zeroCounters, kCounterBytes,
                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
         {
-            return WriteDiagnostic("cull counter upload failed", nullptr);
+            VZ::StartupTrace::WriteHex(L"  counter upload step=",
+                                       static_cast<unsigned long>(m_Counter.LastUploadStep()));
+            VZ::StartupTrace::WriteHex(L"  result=", static_cast<unsigned long>(m_Counter.LastUploadResult()));
+            return WriteDiagnostic("cull counter upload failed - see the upload step in the trace", nullptr);
         }
 
         // Draw arguments: filled by BuildArguments, consumed by ExecuteIndirect.
         // The initial contents are irrelevant (the first frame overwrites them), but
         // the state has to be INDIRECT_ARGUMENT before the first draw.
         const u32 zeroArguments[4] = { 0u, 0u, 0u, 0u };
-        if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
+        if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COPY_DEST,
                                    L"VectorZero Draw Arguments"))
         {
             return WriteDiagnostic("indirect argument buffer creation failed", nullptr);
@@ -515,6 +524,9 @@ namespace VZ
         if (!m_Arguments.UploadSync(d3dDevice, device.CommandQueue(), zeroArguments, kArgumentBytes,
                                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
         {
+            VZ::StartupTrace::WriteHex(L"  argument upload step=",
+                                       static_cast<unsigned long>(m_Arguments.LastUploadStep()));
+            VZ::StartupTrace::WriteHex(L"  result=", static_cast<unsigned long>(m_Arguments.LastUploadResult()));
             return WriteDiagnostic("indirect argument buffer upload failed", nullptr);
         }
 
