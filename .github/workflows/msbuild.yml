@@ -774,12 +774,18 @@ jobs:
         }
 
         # --- diagnostics surfaced as CI annotations (cl logs are often cut) ---
-        $errors = @($lines | Select-String -Pattern 'error (C|LNK|MSB|RC)\d{4}')
+        # The job log itself is not readable from every auditor environment, so the
+        # failure has to be reconstructable from annotations alone: every distinct
+        # error line, which libraries were actually produced, and the tail.
+        $errors = @($lines | Select-String -Pattern ': (fatal )?error ')
         if ($errors.Count -gt 0) {
-          $head = ($errors | Select-Object -First 15 | ForEach-Object { $_.Line.Trim() }) -join ' || '
-          Write-Host "::error::$($errors.Count) compiler/linker error(s): $head"
+          $distinct = @($errors | ForEach-Object { $_.Line.Trim() } | Select-Object -Unique)
+          Write-Host "::error::$($errors.Count) error line(s), $($distinct.Count) distinct"
+          foreach ($line in ($distinct | Select-Object -First 12)) { Write-Host "::error::$line" }
           $tailLines = ($lines | Select-Object -Last 25 | ForEach-Object { $_.Trim() }) -join ' || '
           Write-Host "::error::log tail: $tailLines"
+          $libraries = @(Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "Build/Bin/x64/${{ matrix.configuration }}") -Filter *.lib -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Length)" })
+          Write-Host "::error::libraries built: $($libraries -join ', ')"
           exit 1
         }
 
