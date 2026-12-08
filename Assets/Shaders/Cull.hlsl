@@ -183,7 +183,7 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection)
     const float2 rectSize = max(rectMax - rectMin, float2(1.0f, 1.0f));
     const float mipLevel = clamp(ceil(log2(max(rectSize.x, rectSize.y))), 0.0f,
                                  max(g_Frame.HiZ.z - 1.0f, 0.0f));
-    const uint mip = static_cast<uint>(mipLevel);
+    const uint mip = (uint)mipLevel;
 
     const float2 mipScale = exp2(-mipLevel);
     const int2 mipExtent = int2(max(int2(baseExtent * mipScale), int2(1, 1)));

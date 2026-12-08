@@ -53,14 +53,14 @@ void CopyDepth(uint3 threadId : SV_DispatchThreadID)
     if ((threadId.x >= g_Build.DstWidth) || (threadId.y >= g_Build.DstHeight)) return;
 
     // The destination texel owns the source rectangle it was magnified from.
-    const float scaleX = static_cast<float>(g_Build.SrcWidth) / static_cast<float>(g_Build.DstWidth);
-    const float scaleY = static_cast<float>(g_Build.SrcHeight) / static_cast<float>(g_Build.DstHeight);
+    const float scaleX = (float)g_Build.SrcWidth / (float)g_Build.DstWidth;
+    const float scaleY = (float)g_Build.SrcHeight / (float)g_Build.DstHeight;
 
-    const uint x0 = static_cast<uint>(floor(static_cast<float>(threadId.x) * scaleX));
-    const uint y0 = static_cast<uint>(floor(static_cast<float>(threadId.y) * scaleY));
+    const uint x0 = (uint)floor((float)threadId.x * scaleX);
+    const uint y0 = (uint)floor((float)threadId.y * scaleY);
 
-    uint x1 = static_cast<uint>(ceil(static_cast<float>(threadId.x + 1u) * scaleX));
-    uint y1 = static_cast<uint>(ceil(static_cast<float>(threadId.y + 1u) * scaleY));
+    uint x1 = (uint)ceil((float)(threadId.x + 1u) * scaleX);
+    uint y1 = (uint)ceil((float)(threadId.y + 1u) * scaleY);
 
     // At least one texel, never past the source, never more than the tap budget.
     x1 = min(min(max(x1, x0 + 1u), x0 + kMaxFootprintTaps), g_Build.SrcWidth);
@@ -73,7 +73,7 @@ void CopyDepth(uint3 threadId : SV_DispatchThreadID)
         [loop]
         for (uint x = x0; x < x1; ++x)
         {
-            farthest = max(farthest, g_Depth.Load(int3(static_cast<int>(x), static_cast<int>(y), 0)));
+            farthest = max(farthest, g_Depth.Load(int3((int)x, (int)y, 0)));
         }
     }
 
