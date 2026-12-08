@@ -109,12 +109,20 @@ static const uint kCounterCandidates   = 4u;
 static const uint kCounterAppend2      = 5u;
 static const uint kCounterPhase1Count  = 6u;
 
-// Depth bias that makes a rejection harder, never easier. The pyramid stores the
-// farthest surface in a region; without a margin two surfaces a hair apart at the
-// far plane can compare equal and an object that pokes out by one depth count
-// disappears. 2e-4 of the depth range is far below a pixel of visible error and
-// far above the quantisation of a 12 km frustum.
-static const float kOcclusionDepthBias = 2.0e-4f;
+// Slack that makes a rejection harder, never easier - expressed in *metres*, then
+// converted to the depth units the pyramid stores.
+//
+// The first version used a constant 2e-4 of the depth range, which sounds tiny and
+// is in fact enormous: with near 0.1 m and far 12 km, depth = m22 + m23 / w, so
+// the whole range between 2 km and 2.1 km is about 2.4e-6. A 2e-4 bias therefore
+// demanded eight kilometres of separation, and the test rejected nothing at all -
+// the counts read 0 occluded on every frame while the pyramid was in fact correct.
+//
+// Two metres of slack keeps the float32 noise at the far plane from turning a tie
+// into a rejection, and is small enough that a building behind a 60 m wall is
+// still culled. The floor of 1e-7 is about two depth quanta near 1.0.
+static const float kOcclusionSlackMeters = 2.0f;
+static const float kOcclusionDepthFloor = 1.0e-7f;
 
 // A sphere is outside the plane when its centre is deeper than one radius behind
 // it. Planes arrive normalised, so `radius` can be added directly.
@@ -198,7 +206,12 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection)
     farthest = max(farthest, g_HiZ.Load(int3(low.x, high.y, mip)));
     farthest = max(farthest, g_HiZ.Load(int3(high.x, high.y, mip)));
 
-    return nearestDepth > (farthest + kOcclusionDepthBias);
+    // Depth per metre at this distance: d(depth)/dw = -m23 / w^2, evaluated at the
+    // sphere's near point so the slack can only grow with distance, never shrink.
+    const float depthPerMeter = abs(depthBias) / (nearDistance * nearDistance);
+    const float slack = max(depthPerMeter * kOcclusionSlackMeters, kOcclusionDepthFloor);
+
+    return nearestDepth > (farthest + slack);
 }
 
 // ---- phase 1 ----------------------------------------------------------------
