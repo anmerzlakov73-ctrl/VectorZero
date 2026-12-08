@@ -134,6 +134,17 @@ namespace VZ
         static constexpr u32 kVisibleProbeEntries = 8u;
         static constexpr u32 kVisibleProbeBytes = kVisibleProbeEntries * 4u;
 
+        // Depth probe, copied with the same telemetry request: one row of sixteen
+        // texels from pyramid mip 0 and the same row from the depth buffer. It is
+        // the only way to tell "the pyramid has no depth" from "the depth buffer
+        // has no depth" - both look like a culling pass that rejects nothing.
+        static constexpr u32 kProbeTexels = 16u;
+        static constexpr u32 kProbeRowPitch = 256u;         // texture rows are 256-aligned
+        static constexpr u32 kProbeOffset = 512u;           // placement alignment
+        static constexpr u32 kProbePyramidOffset = kProbeOffset;
+        static constexpr u32 kProbeDepthOffset = kProbeOffset + kProbeRowPitch;
+        static constexpr u32 kStatsBytes = kProbeDepthOffset + kProbeRowPitch;
+
         // D3D12_DRAW_ARGUMENTS is four 32-bit fields.
         static constexpr u32 kArgumentBytes = 16u;
 
@@ -278,6 +289,10 @@ namespace VZ
         // completed). The renderer never reads this to draw - it exists only for
         // the window title and the CI trace.
         u32 VisibleCount() const noexcept { return m_VisibleCount; }
+        // Values of the two probe rows (depth in [0,1]); -1 means "not read".
+        const f32* PyramidProbe() const noexcept { return m_PyramidProbe; }
+        const f32* DepthProbe() const noexcept { return m_DepthProbe; }
+
         // GPU list contents from the last ResolveStats(), for the smoke report only.
         const u32* VisibleProbe() const noexcept { return m_VisibleProbe; }
         bool StatsAvailable() const noexcept { return m_StatsAvailable; }
@@ -417,6 +432,8 @@ namespace VZ
         bool m_StatsAvailable = false;
         u32  m_VisibleCount = 0;
         u32  m_VisibleProbe[kVisibleProbeEntries] = {};
+        f32  m_PyramidProbe[kProbeTexels] = {};
+        f32  m_DepthProbe[kProbeTexels] = {};
 
         // Camera-relative object records are rebuilt every frame; this is the
         // scratch the ring is written through, so no allocation happens per frame.

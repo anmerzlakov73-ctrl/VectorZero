@@ -703,7 +703,7 @@ namespace VZ
 
         D3D12_RESOURCE_DESC readbackDesc{};
         readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        readbackDesc.Width = kCounterBytes + kVisibleProbeBytes;
+        readbackDesc.Width = kStatsBytes;
         readbackDesc.Height = 1;
         readbackDesc.DepthOrArraySize = 1;
         readbackDesc.MipLevels = 1;
@@ -1176,6 +1176,60 @@ namespace VZ
                 return WriteDiagnostic("Hi-Z build: ", m_HiZ.LastErrorText());
             }
 
+            // ---- depth probe (telemetry frames only) ---------------------------
+            //
+            // One row of sixteen texels out of pyramid mip 0 and the same row out of
+            // the depth buffer, both taken from the middle of the screen where the
+            // frame demonstrably drew something. A pyramid full of 1.0 with a depth
+            // buffer full of real values means the build is wrong; both full of 1.0
+            // means the draws never wrote depth. Without this the two are
+            // indistinguishable from the outside, and "nothing was occluded" is the
+            // only symptom either way.
+            if (m_StatsRequested && (m_StatsBuffer != nullptr))
+            {
+                const auto copyRow = [&](ID3D12Resource* source, u32 subresource, u32 x, u32 y,
+                                         u32 offset) noexcept
+                {
+                    D3D12_TEXTURE_COPY_LOCATION destination{};
+                    destination.pResource = m_StatsBuffer;
+                    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    destination.PlacedFootprint.Offset = offset;
+                    destination.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+                    destination.PlacedFootprint.Footprint.Width = kProbeTexels;
+                    destination.PlacedFootprint.Footprint.Height = 1;
+                    destination.PlacedFootprint.Footprint.Depth = 1;
+                    destination.PlacedFootprint.Footprint.RowPitch = kProbeRowPitch;
+
+                    D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
+                    sourceLocation.pResource = source;
+                    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    sourceLocation.SubresourceIndex = subresource;
+
+                    D3D12_BOX box{};
+                    box.left = x;
+                    box.top = y;
+                    box.front = 0;
+                    box.right = x + kProbeTexels;
+                    box.bottom = y + 1;
+                    box.back = 1;
+                    commandList->CopyTextureRegion(&destination, 0, 0, 0, &sourceLocation, &box);
+                };
+
+                TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const u32 pyramidX = (m_HiZ.BaseWidth() > kProbeTexels)
+                                         ? ((m_HiZ.BaseWidth() / 2u) - (kProbeTexels / 2u))
+                                         : 0u;
+                copyRow(m_HiZ.Resource(), 0u, pyramidX, m_HiZ.BaseHeight() / 2u, kProbePyramidOffset);
+                TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const u32 depthX = (static_cast<u32>(depthDesc.Width) > kProbeTexels)
+                                       ? ((static_cast<u32>(depthDesc.Width) / 2u) - (kProbeTexels / 2u))
+                                       : 0u;
+                copyRow(depth, 0u, depthX, static_cast<u32>(depthDesc.Height) / 2u, kProbeDepthOffset);
+                TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+
             // The pyramid is sampled by the culling dispatch of this frame and of
             // every frame until it is rebuilt, so it ends the build readable.
             TransitionTo(commandList, m_HiZ.Resource(), m_HiZState,
@@ -1261,7 +1315,7 @@ namespace VZ
         if (!m_StatsRequested || (m_StatsBuffer == nullptr)) return false;
 
         void* mapped = nullptr;
-        const D3D12_RANGE readRange{ 0, kCounterBytes + kVisibleProbeBytes };
+        const D3D12_RANGE readRange{ 0, kStatsBytes };
         if (FAILED(m_StatsBuffer->Map(0, &readRange, &mapped)) || (mapped == nullptr)) return false;
 
         const auto* counters = static_cast<const u32*>(mapped);
@@ -1275,6 +1329,16 @@ namespace VZ
         const auto* probe = reinterpret_cast<const u32*>(
             static_cast<const u8*>(mapped) + kCounterBytes);
         for (u32 index = 0; index < kVisibleProbeEntries; ++index) m_VisibleProbe[index] = probe[index];
+
+        const auto* pyramidRow = reinterpret_cast<const f32*>(
+            static_cast<const u8*>(mapped) + kProbePyramidOffset);
+        const auto* depthRow = reinterpret_cast<const f32*>(
+            static_cast<const u8*>(mapped) + kProbeDepthOffset);
+        for (u32 index = 0; index < kProbeTexels; ++index)
+        {
+            m_PyramidProbe[index] = pyramidRow[index];
+            m_DepthProbe[index] = depthRow[index];
+        }
 
         m_StatsBuffer->Unmap(0, nullptr);
 

@@ -318,7 +318,13 @@ namespace
         AppendUnsigned(line, 256, length, renderer.OccludedCount());
         AppendText(line, 256, length, L" occluded by Hi-Z | ");
         AppendUnsigned(line, 256, length, renderer.RescuedCount());
-        AppendText(line, 256, length, L" rescued by phase 2");
+        AppendText(line, 256, length, L" rescued by phase 2 | flags ");
+        AppendUnsigned(line, 256, length, renderer.LastCullFlags());
+        AppendText(line, 256, length, L" | hi-z: ");
+        AppendUnsigned(line, 256, length, renderer.HiZDepthRectCount());
+        AppendText(line, 256, length, L" rects with depth, ");
+        AppendUnsigned(line, 256, length, renderer.HiZBehindCount());
+        AppendText(line, 256, length, L" behind");
         if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
         if (renderer.CullFrozen()) AppendText(line, 256, length, L" | cull frozen");
         VZ::StartupTrace::Write(line);
@@ -1265,15 +1271,35 @@ int WINAPI wWinMain(
                 AppendFixed2(listLine, 256, listLength, instances[0].Center[2]);
                 AppendText(listLine, 256, listLength, L" | half-extent ");
                 AppendFixed2(listLine, 256, listLength, instances[0].Scale);
-                AppendText(listLine, 256, listLength, L" | flags ");
-                AppendUnsigned(listLine, 256, listLength, renderer->LastCullFlags());
-                AppendText(listLine, 256, listLength, L" | hi-z: ");
-                AppendUnsigned(listLine, 256, listLength, renderer->HiZDepthRectCount());
-                AppendText(listLine, 256, listLength, L" rects with depth, ");
-                AppendUnsigned(listLine, 256, listLength, renderer->HiZBehindCount());
-                AppendText(listLine, 256, listLength, L" behind");
                 VZ::StartupTrace::Write(listLine);
                 VZ::StartupTrace::Write(L"\n");
+
+                // Sixteen depths from the middle row of the screen, in millionths:
+                // 1000000 means "the far plane", i.e. nothing was drawn there. If the
+                // pyramid is all far while the depth buffer is not, the build is
+                // wrong; if both are far, the draws never wrote depth at all.
+                {
+                    const VZ::f32* const pyramidDepth = renderer->PyramidProbe();
+                    const VZ::f32* const sceneDepth = renderer->DepthProbe();
+                    wchar_t probeLine[224] = {};
+                    VZ::u32 probeLength = 0;
+                    AppendText(probeLine, 224, probeLength, L"depth probe: pyramid ");
+                    for (VZ::u32 index = 0; index < 4u; ++index)
+                    {
+                        if (index != 0u) AppendText(probeLine, 224, probeLength, L",");
+                        AppendUnsigned(probeLine, 224, probeLength,
+                                       static_cast<VZ::u32>(pyramidDepth[index] * 1000000.0f));
+                    }
+                    AppendText(probeLine, 224, probeLength, L" | depth buffer ");
+                    for (VZ::u32 index = 0; index < 4u; ++index)
+                    {
+                        if (index != 0u) AppendText(probeLine, 224, probeLength, L",");
+                        AppendUnsigned(probeLine, 224, probeLength,
+                                       static_cast<VZ::u32>(sceneDepth[index] * 1000000.0f));
+                    }
+                    VZ::StartupTrace::Write(probeLine);
+                    VZ::StartupTrace::Write(L"\n");
+                }
             }
 
             if (!renderer->ImageCaptured())
