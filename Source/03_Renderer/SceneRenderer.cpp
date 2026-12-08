@@ -1,5 +1,7 @@
 #include "03_Renderer/SceneRenderer.h"
 
+#include "02_RHI/DxilInfo.h"
+
 #include "02_RHI/RhiDevice.h"
 #include "02_RHI/RhiSwapChain.h"
 #include "01_Core/Diagnostics/StartupTrace.h"
@@ -22,6 +24,31 @@ namespace VZ
 {
     namespace
     {
+        // Unsigned decimal into the startup trace, without <cstdio>.
+        void WriteDecimal(u64 value) noexcept
+        {
+            char digits[21] = {};
+            u32 count = 0;
+            do
+            {
+                digits[count] = static_cast<char>('0' + (value % 10u));
+                ++count;
+                value /= 10u;
+            }
+            while ((value != 0u) && (count < 20u));
+
+            char text[21] = {};
+            u32 length = 0;
+            while (count > 0u)
+            {
+                --count;
+                text[length] = digits[count];
+                ++length;
+            }
+            text[length] = '\0';
+            VZ::StartupTrace::WriteAscii(text);
+        }
+
         // 36 vertices, position + flat per-face colour, 24 bytes each.
         constexpr SceneRenderer::Vertex kCubeVertices[SceneRenderer::kVertexCount] =
         {
@@ -220,6 +247,35 @@ namespace VZ
         VZ::StartupTrace::Write(L"  shaders: ");
         VZ::StartupTrace::Write(m_Shaders.Directory());
         VZ::StartupTrace::Write(L"\n");
+
+        // Every blob announces its own shader model. This is the line that turns
+        // "CreateComputePipelineState refused CullArgs.cs" into "the blob is
+        // cs_6_6 and the device is cs_6_5" without a debugger.
+        for (u32 id = 0; id < static_cast<u32>(ShaderCache::Id::Count); ++id)
+        {
+            const ShaderCache::Id shaderId = static_cast<ShaderCache::Id>(id);
+            const DxilBlobInfo info = DescribeDxilBlob(m_Shaders.Bytecode(shaderId),
+                                                       m_Shaders.Size(shaderId));
+            const wchar_t* const name = ShaderCache::FileName(shaderId);
+
+            VZ::StartupTrace::Write(L"  blob ");
+            VZ::StartupTrace::Write((name != nullptr) ? name : L"?");
+            VZ::StartupTrace::Write(L": ");
+
+            if (!info.Valid)
+            {
+                VZ::StartupTrace::WriteAscii("unreadable, ");
+                VZ::StartupTrace::WriteAscii((info.Problem != nullptr) ? info.Problem : "unknown");
+                VZ::StartupTrace::Write(L"\n");
+                continue;
+            }
+
+            char profile[16] = {};
+            VZ::StartupTrace::WriteAscii(WriteDxilProfile(info, profile, 16));
+            VZ::StartupTrace::Write(L", ");
+            WriteDecimal(info.SizeBytes);
+            VZ::StartupTrace::Write(L" bytes\n");
+        }
 
         // ---- bindless heap ----------------------------------------------------
         m_LastStage = InitStage::BindlessHeap;

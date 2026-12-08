@@ -120,7 +120,7 @@ namespace VZ
         char            m_ImageCheckFailure[128] = {};
 
         // Fixed-buffer diagnostics: no allocation on a failure path.
-        static constexpr u32 kDiagnosticCapacity = 512;
+        static constexpr u32 kDiagnosticCapacity = 1024;
         char m_Diagnostic[kDiagnosticCapacity] = {};
         bool m_DeviceRemoved = false;
     };

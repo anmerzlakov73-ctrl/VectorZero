@@ -200,7 +200,7 @@ namespace VZ
         const char* LastDiagnostic() const noexcept { return m_Diagnostic; }
 
     private:
-        static constexpr u32 kDiagnosticCapacity = 512;
+        static constexpr u32 kDiagnosticCapacity = 1024;      // see CullPipeline::kMaxErrorText
 
         // Which binding mode to build, and which stage refused it.
         bool CreateMeshPipeline(Rhi::RhiDevice& device,

@@ -6,10 +6,17 @@
 # heap indexing and the portable unbounded SRV table); the culling pass is split in
 # two entry points because the indirect arguments can only be filled after every
 # culling thread has finished.
+#
+# The culling entry points are deliberately cs_6_0, not cs_6_6: they use root
+# descriptors and root constants only, need no wave intrinsics and no heap
+# indexing, so 6.0 is enough - and a cs_6_0 blob (DXIL 1.0) is accepted by every
+# D3D12 runtime, while a cs_6_6 one is refused by anything older than SM 6.6.
+# CreateComputePipelineState answers E_INVALIDARG either way, which used to make a
+# perfectly good culling pass look broken on older drivers/runtimes.
 
 Mesh.hlsl       VSMain          vs_6_6  Mesh.vs.dxil
 Mesh.hlsl       PSMain          ps_6_6  Mesh.ps.dxil
 MeshTable.hlsl  VSMain          vs_6_0  MeshTable.vs.dxil
 MeshTable.hlsl  PSMain          ps_6_0  MeshTable.ps.dxil
-Cull.hlsl       CSMain          cs_6_6  Cull.cs.dxil
-Cull.hlsl       BuildArguments  cs_6_6  CullArgs.cs.dxil
+Cull.hlsl       CSMain          cs_6_0  Cull.cs.dxil
+Cull.hlsl       BuildArguments  cs_6_0  CullArgs.cs.dxil
