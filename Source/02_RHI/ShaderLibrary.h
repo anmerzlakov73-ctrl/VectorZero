@@ -12,8 +12,15 @@
 // headers - so the pipeline state gets its bytes from static storage and the
 // executable needs no .cso files beside it.
 //
-// Shader Model 6.6 is required (ResourceDescriptorHeap for the bindless fetch);
-// fxc cannot produce it, which is why the build step depends on dxc.
+// Two variants of the same cube exist, because bindless has two implementations:
+//
+//   * Cube.hlsl        - ResourceDescriptorHeap[], Shader Model 6.6 (fxc cannot
+//                        produce it, which is why the build step needs dxc);
+//   * CubeTable.hlsl   - an unbounded SRV descriptor table, Shader Model 6.0, for
+//                        devices and runtimes without SM 6.6 heap indexing.
+//
+// Both read the vertex buffer with the same slot number, so the choice is purely
+// a device-capability decision made in DemoRenderer.
 //
 
 namespace VZ
@@ -43,10 +50,20 @@ namespace VZ
             const void* CubePixelShader() noexcept;
             u32         CubePixelShaderSize() noexcept;
 
-            // True when both blobs are present (they always are once the build
-            // step ran; this exists so a broken step fails loudly instead of
-            // handing a nullptr to CreateGraphicsPipelineState).
+            // Portable variant: unbounded SRV descriptor table (SM 6.0).
+            const void* CubeTableVertexShader() noexcept;
+            u32         CubeTableVertexShaderSize() noexcept;
+
+            const void* CubeTablePixelShader() noexcept;
+            u32         CubeTablePixelShaderSize() noexcept;
+
+            // True when both blobs of the direct-heap variant are present (they
+            // always are once the build step ran; this exists so a broken step
+            // fails loudly instead of handing a nullptr to CreateGraphicsPipelineState).
             bool IsValid() noexcept;
+
+            // Same, for the descriptor-table variant.
+            bool IsTableValid() noexcept;
         }
     }
 }

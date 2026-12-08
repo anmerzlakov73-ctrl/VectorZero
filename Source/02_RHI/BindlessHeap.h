@@ -79,6 +79,11 @@ namespace VZ
             // was reset or a new PSO was set.
             void Bind(ID3D12GraphicsCommandList* commandList) const noexcept;
 
+            // GPU handle of slot 0: the base of the heap, which is what a root
+            // descriptor table spanning the whole heap is bound with (the classic
+            // bindless layout, see RootSignature::BindingMode::DescriptorTable).
+            D3D12_GPU_DESCRIPTOR_HANDLE TableStart() const noexcept;
+
             ID3D12DescriptorHeap* Heap() const noexcept { return m_Heap; }
             u32 DescriptorSize() const noexcept { return m_DescriptorSize; }
 

@@ -118,6 +118,48 @@ jobs:
         }
         Write-Host "--smoke OK: one frame presented, exit 0. trace: $trace"
 
+    # The portable bindless path (unbounded SRV descriptor table) is what every
+    # D3D12 part can run, so it gets its own one-frame run: a fallback nobody
+    # executes is a fallback that does not work.
+    - name: Run smoke test (--smoke --descriptor-table, portable bindless)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "table-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke','--descriptor-table' -PassThru `
+          -RedirectStandardOutput "table-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "table-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(120000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke --descriptor-table did not finish within 120 s. trace: $partial"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($process.ExitCode -ne 0) {
+          Write-Host "::error::--smoke --descriptor-table exited with code $($process.ExitCode). trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'bindless: descriptor table') {
+          Write-Host "::error::the descriptor-table path did not come up (the run silently used another one). trace: $trace"
+          exit 1
+        }
+        Write-Host "descriptor-table path OK: one frame presented, exit 0"
+
     # The default launch is the actual product: no arguments must mean a visible
     # window running the loop until the user closes it. That cannot be asserted by
     # waiting for an exit code - the process is supposed to keep running - so the

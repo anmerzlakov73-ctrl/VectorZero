@@ -42,6 +42,19 @@ namespace VZ
 
     namespace Rhi
     {
+        // What the device can actually do, as reported by CheckFeatureSupport.
+        // The draw path is chosen from this instead of being assumed: bindless
+        // through ResourceDescriptorHeap[] needs Shader Model 6.6 *and* resource
+        // binding tier 3, while an unbounded descriptor table works from tier 2.
+        struct DeviceCapabilities
+        {
+            u32  ShaderModelMajor = 5;
+            u32  ShaderModelMinor = 1;
+            u32  ResourceBindingTier = 1;       // 1, 2 or 3
+            bool DirectHeapIndexing = false;    // ResourceDescriptorHeap[] (SM 6.6 + tier 3)
+            bool DescriptorTable = false;       // unbounded SRV array (tier 2+)
+        };
+
         class RhiDevice
         {
         public:
@@ -66,6 +79,9 @@ namespace VZ
             // Adapter description as reported by DXGI (WARP adapter when IsWarp()).
             const wchar_t* AdapterName() const noexcept { return m_AdapterName; }
 
+            // Filled in by Initialize(); all false/1 until a device exists.
+            const DeviceCapabilities& Capabilities() const noexcept { return m_Capabilities; }
+
             IDXGIFactory6* Factory() const noexcept { return m_Factory; }
             ID3D12Device* Device() const noexcept { return m_Device; }
             ID3D12CommandQueue* CommandQueue() const noexcept { return m_CommandQueue; }
@@ -80,6 +96,10 @@ namespace VZ
             bool                m_IsWarp = false;
             bool                m_DebugLayer = false;
             wchar_t             m_AdapterName[kAdapterNameLength] = {};
+            DeviceCapabilities  m_Capabilities;
+
+            // Asks the device for its shader model and resource binding tier.
+            void QueryCapabilities() noexcept;
         };
     }
 }

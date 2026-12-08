@@ -22,6 +22,7 @@ namespace
     struct LaunchOptions
     {
         bool SmokeTest = false;         // --smoke: present one frame, then exit 0
+        bool ForceDescriptorTable = false;  // --descriptor-table: portable bindless path
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -67,6 +68,9 @@ namespace
     {
         LaunchOptions options;
         options.SmokeTest = HasArgument(commandLine, L"--smoke");
+        // Forces the portable bindless path (unbounded SRV descriptor table): the
+        // way to reproduce a machine without SM 6.6 heap indexing on one that has it.
+        options.ForceDescriptorTable = HasArgument(commandLine, L"--descriptor-table");
         return options;
     }
 
@@ -486,7 +490,7 @@ int WINAPI wWinMain(
 
     VZ::StartupTrace::Write(L"VectorZero: creating the bindless cube pipeline\n");
     VZ::DemoRenderer renderer;
-    if (!renderer.Initialize(rhiDevice, swapChain))
+    if (!renderer.Initialize(rhiDevice, swapChain, options.ForceDescriptorTable))
     {
         const VZ::u32 failureCode = renderer.LastExitCode();     // 50 + InitStage
         ReportFatal(L"cube pipeline creation (50 shaders, 51 heap, 52 root sig, "

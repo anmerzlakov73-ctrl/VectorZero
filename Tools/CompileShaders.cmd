@@ -1,19 +1,27 @@
 @echo off
 rem -----------------------------------------------------------------------------
-rem CompileShaders.cmd - turns 02_RHI/Shaders/*.hlsl into DXIL byte arrays that
-rem are compiled straight into the binary (dxc -Fh emits a C header holding the
-rem shader blob, so no runtime file loading and no .cso next to the .exe).
+rem CompileShaders.cmd - turns 02_RHI/Shaders/<Name>.hlsl into DXIL byte arrays
+rem that are compiled straight into the binary (dxc -Fh emits a C header holding
+rem the shader blob, so no runtime file loading and no .cso next to the .exe).
 rem
-rem Why dxc and not fxc: ResourceDescriptorHeap[] (bindless) needs Shader Model
-rem 6.6, and fxc tops out at 5.1.
+rem Output names follow the input stem, so the two bindless variants stay apart:
 rem
-rem usage: CompileShaders.cmd <input.hlsl> <outputDir>
-rem   -> writes <outputDir>\CubeVS.h  (g_CubeVS)  and  <outputDir>\CubePS.h (g_CubePS)
+rem   Cube.hlsl       -> <OutDir>\CubeVS.h       (g_CubeVS)       vs_6_6, ps_6_6
+rem   CubeTable.hlsl  -> <OutDir>\CubeTableVS.h  (g_CubeTableVS)  vs_6_0, ps_6_0
+rem
+rem The shader model is the third argument (default 6_6) because the fallback
+rem path must not need SM 6.6: it targets the oldest model that supports
+rem dynamic indexing of an unbounded descriptor array.
+rem
+rem usage: CompileShaders.cmd <input.hlsl> <outputDir> [shaderModel]
 rem -----------------------------------------------------------------------------
 setlocal EnableExtensions EnableDelayedExpansion
 
 set "INPUT=%~1"
 set "OUTDIR=%~2"
+set "SHADERMODEL=%~3"
+if "%SHADERMODEL%"=="" set "SHADERMODEL=6_6"
+
 if "%INPUT%"=="" goto :usage
 if "%OUTDIR%"=="" goto :usage
 
@@ -22,6 +30,13 @@ if not exist "%INPUT%" (
     exit /b 1
 )
 if not exist "%OUTDIR%" mkdir "%OUTDIR%" >nul 2>&1
+
+rem ---- name the outputs after the input stem ---------------------------------
+set "STEM=%~n1"
+set "VSVAR=g_%STEM%VS"
+set "PSVAR=g_%STEM%PS"
+set "VSHEADER=%OUTDIR%\%STEM%VS.h"
+set "PSHEADER=%OUTDIR%\%STEM%PS.h"
 
 rem ---- locate dxc.exe -------------------------------------------------------
 rem 1) the Windows SDK resolved by MSBuild for this project (dxc ships with
@@ -47,22 +62,22 @@ if not defined DXC (
 echo dxc: "%DXC%"
 
 rem ---- vertex shader --------------------------------------------------------
-"%DXC%" -nologo -HV 2021 -T vs_6_6 -E VSMain -O3 -Vn g_CubeVS -Fh "%OUTDIR%\CubeVS.h" "%INPUT%"
+"%DXC%" -nologo -HV 2021 -T vs_%SHADERMODEL% -E VSMain -O3 -Vn %VSVAR% -Fh "%VSHEADER%" "%INPUT%"
 if errorlevel 1 (
     echo error: failed to compile the vertex shader "%INPUT%"
     exit /b 1
 )
 
 rem ---- pixel shader ---------------------------------------------------------
-"%DXC%" -nologo -HV 2021 -T ps_6_6 -E PSMain -O3 -Vn g_CubePS -Fh "%OUTDIR%\CubePS.h" "%INPUT%"
+"%DXC%" -nologo -HV 2021 -T ps_%SHADERMODEL% -E PSMain -O3 -Vn %PSVAR% -Fh "%PSHEADER%" "%INPUT%"
 if errorlevel 1 (
     echo error: failed to compile the pixel shader "%INPUT%"
     exit /b 1
 )
 
-echo shaders compiled into "%OUTDIR%"
+echo shaders compiled into "%VSHEADER%" and "%PSHEADER%"
 exit /b 0
 
 :usage
-echo usage: CompileShaders.cmd ^<input.hlsl^> ^<outputDir^>
+echo usage: CompileShaders.cmd ^<input.hlsl^> ^<outputDir^> [shaderModel]
 exit /b 1

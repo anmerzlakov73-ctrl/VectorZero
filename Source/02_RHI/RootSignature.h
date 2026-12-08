@@ -5,22 +5,43 @@
 #include <d3d12.h>
 
 //
-// RootSignature.h - minimal root signature: 32-bit root constants only.
+// RootSignature.h - the two binding models the draw path can use.
 //
-// This milestone needs no descriptor tables at all: the vertex data is reached
-// through ResourceDescriptorHeap[] (bindless, Shader Model 6.6), so the whole
-// binding model is two root parameters:
+// Both models share the same two root parameters and differ only in how the
+// vertex buffer is reached:
 //
 //   [0] D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, register b0 - small per-draw
-//       values (bindless slot, vertex stride/count). These are copied into the
-//       command list while it is recorded, so they cost no GPU memory;
+//       values (bindless slot, vertex stride/count). Copied into the command list
+//       while it is recorded, so they cost no GPU memory;
 //   [1] D3D12_ROOT_PARAMETER_TYPE_CBV, register b1 - the matrices, which *are*
-//       GPU memory: they are written into UploadRingBuffer every frame and the
-//       root parameter stores a GPU virtual address (must be 256-byte aligned).
+//       GPU memory: written into UploadRingBuffer every frame.
 //
-// Both are D3D12_SHADER_VISIBILITY_ALL. No static samplers, no flags - vertex
-// pulling uses no input assembler layout, so
-// D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT is not needed.
+// BindingMode::DirectHeapIndexing (Shader Model 6.6, resource binding tier 3)
+//   The shader reads ResourceDescriptorHeap[slot] and the root signature carries
+//   D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED. There is no
+//   descriptor table at all. D3D12 rejects the PSO if the flag is missing, and
+//   older runtimes (or GPUs below tier 3) reject the flag itself.
+//
+// BindingMode::DescriptorTable (tier 2+, every D3D12 part in practice)
+//   [2] D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE holding one unbounded SRV
+//       range at t0/space0, declared with D3D12_DESCRIPTOR_RANGE_FLAG_
+//       DESCRIPTORS_VOLATILE. The shader indexes an unbounded array
+//       (ByteAddressBuffer g_Vertices[] : register(t0, space0)) with the same
+//       slot number, so the CPU side and the DrawConstants block are identical.
+//
+// Neither mode sets D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS or
+// DENY_PIXEL_SHADER_ROOT_ACCESS: the vertex shader reads b0/b1, and denying root
+// access on top of heap indexing produces a signature the validator refuses.
+//
+// Serialisation goes through D3D12SerializeVersionedRootSignature (1.1 first, so
+// the volatile/unbounded range flags are expressible, then plain 1.0) because
+// D3D12SerializeRootSignature with D3D_ROOT_SIGNATURE_VERSION_1 is what an older
+// d3d12.dll refuses outright for the heap-indexing flags - which is exactly the
+// "stage 52" failure this class used to report with no explanation.
+//
+// Any validator complaint is kept in LastErrorText() (the ID3DBlob the API
+// returns) and the HRESULT in LastResult(), so the caller can trace the reason
+// instead of guessing.
 //
 
 namespace VZ
@@ -47,6 +68,15 @@ namespace VZ
             // D3D12 allows at most 64 DWORDs of root constants per root parameter.
             static constexpr u32 kMaxRootConstants = 64;
 
+            // Longest validator message kept from the error blob.
+            static constexpr u32 kMaxErrorText = 512;
+
+            enum class BindingMode : u32
+            {
+                DirectHeapIndexing = 0,     // ResourceDescriptorHeap[] (SM 6.6, tier 3)
+                DescriptorTable = 1         // unbounded SRV table at t0/space0 (tier 2+)
+            };
+
             RootSignature() noexcept = default;
             ~RootSignature() noexcept { Shutdown(); }
 
@@ -57,6 +87,7 @@ namespace VZ
             // `withRootConstantBuffer` adds the b1 root CBV used for per-frame
             // data that lives in GPU-visible memory (see UploadRingBuffer).
             bool Initialize(ID3D12Device* device,
+                            BindingMode mode,
                             u32 rootConstantCount,
                             bool withRootConstantBuffer = true,
                             const wchar_t* debugName = nullptr) noexcept;
@@ -64,12 +95,21 @@ namespace VZ
 
             bool IsValid() const noexcept { return m_RootSignature != nullptr; }
             u32  RootConstantCount() const noexcept { return m_RootConstantCount; }
+            BindingMode Mode() const noexcept { return m_Mode; }
             ID3D12RootSignature* Get() const noexcept { return m_RootSignature; }
+
+            // Text of the ID3DBlob returned by the serialiser, NUL-terminated,
+            // empty when the last call had nothing to say. Never allocates.
+            const char* LastErrorText() const noexcept { return m_LastError; }
+            long        LastResult() const noexcept { return m_LastResult; }
 
         private:
             ID3D12RootSignature* m_RootSignature = nullptr;
             u32                  m_RootConstantCount = 0;
             bool                 m_HasRootConstantBuffer = false;
+            BindingMode          m_Mode = BindingMode::DirectHeapIndexing;
+            long                 m_LastResult = 0;
+            char                 m_LastError[kMaxErrorText] = {};
         };
     }
 }
