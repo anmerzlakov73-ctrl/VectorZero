@@ -133,21 +133,39 @@ namespace VZ
             return r;
         }
 
-        // Left-handed look-at view matrix for a camera at `eye` facing `target`.
-        static inline Mat4 LookAtLH(const Vec3& eye, const Vec3& target, const Vec3& up) noexcept
+        // Left-handed view matrix from an eye position and a *direction*.
+        //
+        // The basis is exactly the one RenderCamera::Forward()/Right() build, and it
+        // is left-handed by construction:
+        //
+        //   zAxis = normalize(direction)             forward, +Z into the screen
+        //   xAxis = normalize(Cross(up, zAxis))      right: Cross((0,1,0), (0,0,1)) = (1,0,0)
+        //   yAxis = Cross(zAxis, xAxis)              up:    Cross((0,0,1), (1,0,0)) = (0,1,0)
+        //
+        // Storage is the same as everywhere else in this class: column-vector maths,
+        // so row r of the matrix holds the r-th basis vector and column 3 holds the
+        // translation that moves the eye to the origin. Writing the basis vectors
+        // into *columns* instead (as this function used to) stores the transpose:
+        // that is the inverse rotation, so the world turned the wrong way and points
+        // came out at the wrong depth whenever the camera was not axis-aligned.
+        static inline Mat4 LookToLH(const Vec3& eye, const Vec3& direction, const Vec3& up) noexcept
         {
-            const Vec3 zAxis = (target - eye).Normalized();          // forward
+            const Vec3 zAxis = direction.Normalized();               // forward
             const Vec3 xAxis = up.Cross(zAxis).Normalized();         // right
             const Vec3 yAxis = zAxis.Cross(xAxis);                   // true up
 
-            // Row r holds the r-th basis axis; column 3 holds the translation
-            // that moves the eye to the origin.
-            Mat4 r;
-            r.m[0] = xAxis.x;  r.m[1] = yAxis.x;  r.m[2]  = zAxis.x;  r.m[3]  = -xAxis.Dot(eye);
-            r.m[4] = xAxis.y;  r.m[5] = yAxis.y;  r.m[6]  = zAxis.y;  r.m[7]  = -yAxis.Dot(eye);
-            r.m[8] = xAxis.z;  r.m[9] = yAxis.z;  r.m[10] = zAxis.z;  r.m[11] = -zAxis.Dot(eye);
+            Mat4 r = Identity();
+            r.m[0] = xAxis.x;  r.m[1] = xAxis.y;  r.m[2]  = xAxis.z;  r.m[3]  = -xAxis.Dot(eye);
+            r.m[4] = yAxis.x;  r.m[5] = yAxis.y;  r.m[6]  = yAxis.z;  r.m[7]  = -yAxis.Dot(eye);
+            r.m[8] = zAxis.x;  r.m[9] = zAxis.y;  r.m[10] = zAxis.z;  r.m[11] = -zAxis.Dot(eye);
             r.m[15] = 1.0f;
             return r;
+        }
+
+        // Left-handed look-at: same matrix, expressed with a target point.
+        static inline Mat4 LookAtLH(const Vec3& eye, const Vec3& target, const Vec3& up) noexcept
+        {
+            return LookToLH(eye, target - eye, up);
         }
 
         // ---- Arithmetic -------------------------------------------------------

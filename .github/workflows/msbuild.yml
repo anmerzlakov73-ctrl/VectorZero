@@ -199,6 +199,46 @@ jobs:
         & msbuild @msbuildArgs 2>&1 | Tee-Object -FilePath $log
         exit $LASTEXITCODE
 
+    # Convention gate: the camera maths is verified by a program, not by eye.
+    #
+    # The whole chain is one convention - DirectX left-handed, +X right, +Y up,
+    # +Z into the screen, NDC depth in [0, 1], column vectors with row-major
+    # storage, HLSL `row_major float4x4` + `mul(matrix, vector)`. A single
+    # transposed matrix still compiles and still draws something, only the world
+    # comes out mirrored and the depth order is wrong, which is exactly the bug
+    # this step exists to prevent. It compiles the same sources the renderer uses
+    # (01_Core/Math and 03_Renderer/RenderCamera.cpp), so it cannot drift from
+    # them, and it fails the build on any sign regression.
+    - name: Verify view/projection conventions (ViewMathTest, /W4 /WX)
+      if: success()
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
+        Import-Module (Join-Path $install 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+        Enter-VsDevShell -VsInstallPath $install -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+
+        # Built from the repository root as the working directory, with the objects
+        # kept in Build/ViewMathTest so nothing lands in the source tree.
+        $out = Join-Path $env:GITHUB_WORKSPACE 'Build\ViewMathTest'
+        New-Item -ItemType Directory -Force -Path $out | Out-Null
+        Push-Location $out
+        try {
+          cl /nologo /std:c++20 /W4 /WX /EHsc /O2 /I "$env:GITHUB_WORKSPACE\Source" `
+             "$env:GITHUB_WORKSPACE\Tools\ViewMathTest\ViewMathTest.cpp" `
+             "$env:GITHUB_WORKSPACE\Source\03_Renderer\RenderCamera.cpp" `
+             /Fe:ViewMathTest.exe
+          if ($LASTEXITCODE -ne 0) { throw "ViewMathTest did not compile clean under /W4 /WX" }
+
+          .\ViewMathTest.exe
+          if ($LASTEXITCODE -ne 0) { throw "view/projection convention test reported a failure" }
+        }
+        finally {
+          Pop-Location
+        }
+
     # Runtime check: the engine is not only compiled but actually started. The
     # window stays off-screen (--smoke) and the process has to present exactly one
     # bindless cube frame on whatever adapter is available (WARP on a runner) and
