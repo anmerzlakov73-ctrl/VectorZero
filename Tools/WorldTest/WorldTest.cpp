@@ -71,7 +71,7 @@ namespace
 
     // One 8 MiB block: the arena never allocates, and two worlds plus two streamers
     // plus the extraction buffers fit with room to spare.
-    alignas(64) u8 g_ArenaMemory[8u * 1024u * 1024u];
+    alignas(64) u8 g_ArenaMemory[24u * 1024u * 1024u];
 
     u32 g_Checks = 0;
     u32 g_Failures = 0;
@@ -98,11 +98,20 @@ namespace
     }
 
     // ---- 1. swap-and-pop ----------------------------------------------------
-    void TestSwapAndPop() noexcept
+    void TestSwapAndPop(ArenaAllocator& arena) noexcept
     {
         std::printf("swap-and-pop\n");
 
-        WorldStorage world;
+        // From the arena, not the stack: the store is ~1.1 MB of fixed rows, which is
+        // fine for a thread stack on Linux and not fine on the 1 MB MSVC stack.
+        WorldStorage* const storage = AllocateIn<WorldStorage>(arena);
+        if (storage == nullptr)
+        {
+            Check(false, "the arena could not hold a world store");
+            return;
+        }
+
+        WorldStorage& world = *storage;
         world.Initialize(8);
 
         EntityHandle handles[5] = {};
@@ -140,11 +149,18 @@ namespace
     }
 
     // ---- 2. bulk removal keeps the store packed -----------------------------
-    void TestBulkRemoval() noexcept
+    void TestBulkRemoval(ArenaAllocator& arena) noexcept
     {
         std::printf("bulk removal\n");
 
-        WorldStorage world;
+        WorldStorage* const storage = AllocateIn<WorldStorage>(arena);
+        if (storage == nullptr)
+        {
+            Check(false, "the arena could not hold a world store");
+            return;
+        }
+
+        WorldStorage& world = *storage;
         world.Initialize(1024);
 
         constexpr u32 kEntities = 1000;
@@ -193,11 +209,18 @@ namespace
     }
 
     // ---- 3. generational handles -------------------------------------------
-    void TestHandleGenerations() noexcept
+    void TestHandleGenerations(ArenaAllocator& arena) noexcept
     {
         std::printf("handle generations\n");
 
-        WorldStorage world;
+        WorldStorage* const storage = AllocateIn<WorldStorage>(arena);
+        if (storage == nullptr)
+        {
+            Check(false, "the arena could not hold a world store");
+            return;
+        }
+
+        WorldStorage& world = *storage;
         world.Initialize(4);
 
         EntityHandle previous = kInvalidHandle;
@@ -490,9 +513,12 @@ int main()
         return 1;
     }
 
-    TestSwapAndPop();
-    TestBulkRemoval();
-    TestHandleGenerations();
+    TestSwapAndPop(arena);
+    arena.Reset();
+    TestBulkRemoval(arena);
+    arena.Reset();
+    TestHandleGenerations(arena);
+    arena.Reset();
     TestChunkGrid();
     TestStreaming(arena);
     TestExtraction(arena);
