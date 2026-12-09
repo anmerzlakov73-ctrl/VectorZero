@@ -783,8 +783,8 @@ jobs:
         # anchor, and object 0 - camera position plus its camera-relative centre - has
         # to still be where it was. A frozen array makes those two numbers equal, which
         # is exactly the bug this step exists to catch.
-        if ($trace -notmatch 'frozen: render camera moved ([0-9.]+) m [|] object 0 moved in the world ([0-9.]+) m [|] frozen cull array ([0-9,]+) objects') {
-          Write-Host "::error::the run did not report the freeze comparison ('frozen: render camera moved <d> m | object 0 moved in the world <d> m | frozen cull array <n> objects'). trace: $trace"
+        if ($trace -notmatch 'frozen: render camera moved ([0-9.]+) m [|] object 0 moved in the world ([0-9.]+) m [|] the freeze frame listed ([0-9,]+) objects') {
+          Write-Host "::error::the run did not report the freeze comparison ('frozen: render camera moved <d> m | object 0 moved in the world <d> m | the freeze frame listed <n> objects'). trace: $trace"
           exit 1
         }
         $cameraMoved = [double]$Matches[1]
@@ -800,10 +800,10 @@ jobs:
           exit 1
         }
         if ($frozenObjects -le 0) {
-          Write-Host "::error::the frozen cull array is empty - the freeze captured nothing. trace: $trace"
+          Write-Host "::error::the freeze frame listed no objects - the freeze froze nothing. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::freeze: render camera moved $cameraMoved m, object 0 stayed put (moved $objectMoved m), $frozenObjects objects in the frozen cull array"
+        Write-Host "::notice::freeze: render camera moved $cameraMoved m, object 0 stayed put (moved $objectMoved m), the freeze frame listed $frozenObjects objects"
 
         # The frozen culling camera is re-dispatched every frame from bit-identical
         # input, so every reported frame has to produce the same numbers. Numbers that
@@ -814,12 +814,15 @@ jobs:
           Write-Host "::error::the frozen run reported $($cullLines.Count) cull line(s); need at least two to compare. trace: $trace"
           exit 1
         }
-        $distinct = $cullLines | Select-Object -Unique
+        # @(...) matters: one distinct line is a string in PowerShell, and indexing a
+        # string yields its first character - which is how the first version of this
+        # notice reported "identical cull numbers (5)".
+        $distinct = @($cullLines | Select-Object -Unique)
         if ($distinct.Count -ne 1) {
           Write-Host "::error::the culling numbers changed while the culling camera was frozen ($($cullLines -join ' / ')): the cull is following the render camera. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::freeze: $($cullLines.Count) frozen frames, identical cull numbers ($($distinct[0]))"
+        Write-Host "::notice::freeze: $($cullLines.Count) frozen frames, one set of cull numbers: $($distinct[0])"
         Write-Host "--frames 64 --fly --freeze OK: cull camera pinned, render camera free"
 
     # The portable bindless path (unbounded SRV descriptor table) is what every

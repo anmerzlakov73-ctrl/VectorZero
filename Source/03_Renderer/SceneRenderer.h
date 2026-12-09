@@ -303,7 +303,7 @@ namespace VZ
         // the anchor the streaming world has to be pinned to, so the instance array
         // the frozen index list points into keeps the same objects in the same order.
         const Vec3d& CullAnchor() const noexcept { return m_CullAnchor; }
-        u32 FrozenObjectCount() const noexcept { return m_FrozenCount; }
+        u32 FrozenObjectCount() const noexcept { return m_FrozenObjectCount; }
 
         // ---- telemetry -------------------------------------------------------
         // Two ExecuteIndirect calls now: the phase-1 list and the phase-2 rescues.
@@ -450,17 +450,18 @@ namespace VZ
         bool m_CullFrozen = false;
         f32  m_PrevViewProjection[16] = {};          // the matrix the pyramid was built with
 
-        // The cull camera's own copy of the instance array, taken on the frame the
-        // freeze was engaged (where render camera == cull camera, so the live array
-        // *is* already in cull space). Uploaded again every frame and handed to the
-        // cull passes instead of the live one: the culling dispatches then read
-        // bit-identical input, so the visible list they produce cannot drift while the
-        // player flies, and the mesh draw reads the live array at those same indices.
-        GpuObject m_FrozenObjects[kMaxFrameObjects] = {};
-        u32 m_FrozenCount = 0;
-        bool m_FreezeCaptured = false;
-        f32 m_FrozenViewProjection[16] = {};   // the cull camera's matrix
-        Vec3d m_CullAnchor = {};                // and where it stands, in world metres
+        // The cull camera's position, in world metres. The streaming world is pinned
+        // here while a freeze lasts, so the instance array the frozen index lists point
+        // into keeps the same objects in the same order.
+        Vec3d m_CullAnchor = {};
+
+        // Set on the first frozen frame: while it is true the culling dispatches are not
+        // recorded, so the visible lists, the draw arguments and the pyramid stay the
+        // ones that frame produced. m_FrozenObjectCount is how many objects that frame
+        // saw - a frozen list that suddenly reaches further than the live array means
+        // the streaming world moved underneath it, and the freeze has to be dropped.
+        bool  m_FrozenRecorded = false;
+        u32   m_FrozenObjectCount = 0;
 
         // Set when a freeze ends: the pyramid and the "previous" matrix describe the
         // frozen view, and phase 1 must not trust them against a camera that just

@@ -763,8 +763,9 @@ namespace VZ
         m_HasCullResults = false;
         m_OcclusionEnabled = true;
         m_CullFrozen = false;
-        m_FrozenCount = 0;
-        m_FreezeCaptured = false;
+        m_FrozenRecorded = false;
+        m_FrozenObjectCount = 0;
+        m_CullHistoryDirty = false;
         m_FrustumCount = 0;
         m_OccludedCount = 0;
         m_RescuedCount = 0;
@@ -991,84 +992,48 @@ namespace VZ
         // write, and the shaders keep using the slot number they were given.
         m_Bindless.UpdateRawBufferSrv(m_ObjectSlot, m_UploadRing.Resource(), objects.Offset, objects.Size);
 
-        // ---- the camera the culling passes run with ----------------------------
+        // ---- the culling camera ------------------------------------------------
         //
-        // Everything above is the *render* camera: the picture follows it, always.
-        // The culling passes get their own view of the same world - the same objects
-        // in the same order, but positions, matrix and pyramid frozen where the debug
-        // freeze was engaged. Two uploads, one world: the decision stays put while the
-        // camera flies, and the mesh draw still reads the live array at the frozen
-        // list's indices.
-        Mat4 cullViewProjection = viewProjection;
-        D3D12_GPU_VIRTUAL_ADDRESS cullObjects = objects.Gpu;
-        u32 cullObjectCount = frameObjectCount;
-
-        if (frozen && (frameObjectCount < m_FrozenCount))
+        // Everything above is the *render* camera: the picture follows it, always. The
+        // culling passes get a second camera, which is invisible as long as nothing is
+        // frozen - but a freeze stops it dead: from the frame 'F' was pressed the
+        // dispatches below are not recorded at all, so the visible lists, the draw
+        // arguments and the pyramid stay exactly as that frame left them, while the
+        // camera this frame is drawn with keeps flying. Each index in those frozen
+        // lists still names the same object, because the streaming world is pinned to
+        // CullAnchor() for the duration (see wWinMain).
+        if (frozen && !m_FrozenRecorded)
         {
-            // The frozen list points past the end of the live array - the streaming
+            m_FrozenObjectCount = frameObjectCount;
+            m_FrozenRecorded = true;
+            VZ::StartupTrace::Write(L"cull: frozen - the culling camera stops here, the render camera does not\n");
+        }
+        else if (!frozen && m_FrozenRecorded)
+        {
+            m_FrozenRecorded = false;
+            m_FrozenObjectCount = 0;
+        }
+
+        if (frozen && (frameObjectCount < m_FrozenObjectCount))
+        {
+            // The frozen list reaches past the end of the live array: the streaming
             // world was not pinned to the anchor, so those indices no longer name the
             // same objects. Losing the freeze for a frame is the only honest recovery.
             VZ::StartupTrace::Write(L"cull: the frozen list no longer fits the live array - unfreezing\n");
             m_CullFrozen = false;
+            m_FrozenRecorded = false;
+            m_FrozenObjectCount = 0;
             frozen = false;
-        }
-
-        if (frozen)
-        {
-            if (!m_FreezeCaptured)
-            {
-                u32 captured = 0;
-                if (m_FrameObjects != nullptr)
-                {
-                    const u32 count = (m_FrameObjectCount < kMaxFrameObjects) ? m_FrameObjectCount
-                                                                              : kMaxFrameObjects;
-                    for (u32 index = 0; index < count; ++index) m_FrozenObjects[index] = m_FrameObjects[index];
-                    captured = count;
-                }
-                else
-                {
-                    captured = m_Scene.WriteRelativeObjects(camera.WorldPosition(), m_FrozenObjects,
-                                                            kObjectsPerBatch);
-                }
-
-                // On this frame render camera == cull camera, so the live array is
-                // already expressed in the cull camera's space: no rebase needed.
-                m_FrozenCount = captured;
-                for (u32 index = 0; index < 16u; ++index) m_FrozenViewProjection[index] = viewProjection.m[index];
-                m_CullAnchor = camera.WorldPosition();
-                m_FreezeCaptured = true;
-                VZ::StartupTrace::Write(L"cull: frozen - the culling camera stops here, the render camera does not\n");
-            }
-
-            // Re-uploaded every frame because the ring rotates: an address from the
-            // freeze frame is not a valid read three frames later.
-            const u64 frozenBytes = static_cast<u64>(m_FrozenCount) * static_cast<u64>(sizeof(GpuObject));
-            const Rhi::UploadRingBuffer::Allocation frozenObjects =
-                m_UploadRing.Allocate(frozenBytes, Rhi::UploadRingBuffer::kDefaultAlignment);
-            if (!frozenObjects.IsValid())
-            {
-                return WriteDiagnostic("upload ring window cannot hold the frozen cull array", nullptr);
-            }
-            std::memcpy(frozenObjects.Cpu, m_FrozenObjects, static_cast<usize>(frozenBytes));
-
-            cullObjects = frozenObjects.Gpu;
-            cullObjectCount = m_FrozenCount;
-            for (u32 index = 0; index < 16u; ++index) cullViewProjection.m[index] = m_FrozenViewProjection[index];
-        }
-        else if (m_FreezeCaptured)
-        {
-            m_FreezeCaptured = false;
-            m_FrozenCount = 0;
         }
 
         // ---- cull constants ----------------------------------------------------
         // The "previous" matrix only means something when the pyramid describes the
         // same view, which is exactly what a freeze keeps true and an unfreeze breaks.
-        const f32* const previousProjection = historyValid ? m_PrevViewProjection : cullViewProjection.m;
+        const f32* const previousProjection = historyValid ? m_PrevViewProjection : viewProjection.m;
         for (u32 index = 0; index < 16u; ++index)
         {
             cullFrame->PrevViewProjection[index] = previousProjection[index];
-            cullFrame->ViewProjection[index] = cullViewProjection.m[index];
+            cullFrame->ViewProjection[index] = viewProjection.m[index];
         }
         cullFrame->HiZWidth = static_cast<f32>(m_HiZ.BaseWidth());
         cullFrame->HiZHeight = static_cast<f32>(m_HiZ.BaseHeight());
@@ -1150,10 +1115,14 @@ namespace VZ
 
         // ---- the cull dispatch ------------------------------------------------
         //
-        // Every frame, frozen or not. A frozen frame feeds it the frozen array, the
-        // frozen matrix and the frozen pyramid, so it recomputes the same lists it
-        // produced on the freeze frame: one code path for both cases, and the counters
-        // keep reporting through the debug view instead of going blank.
+        // Not while frozen. This is the whole mechanism of the debug view: the lists
+        // the draws read below are the ones the freeze frame produced, and nothing
+        // overwrites them until the freeze ends. Running the dispatches with frozen
+        // inputs instead would look equivalent and is not - phase 2 tests the *current*
+        // matrix against a pyramid from the previous frame, so with a pyramid that is
+        // never rebuilt it rescues almost everything phase 1 rejected and the "frozen
+        // decision" draws four times the objects the frame it was taken from drew.
+        if (!frozen)
         {
             // The append indices are cleared on the GPU every frame, never only on
             // the first one: a missing dispatch then costs one frame of culling, not
@@ -1161,7 +1130,7 @@ namespace VZ
             if (!ClearCounter(commandList)) return false;
 
             CullConstants cull{};
-            RenderCamera::ExtractFrustumPlanes(cullViewProjection, cull.Planes);
+            RenderCamera::ExtractFrustumPlanes(viewProjection, cull.Planes);
 
             for (u32 index = 0; index < 24u; ++index)
             {
@@ -1175,7 +1144,7 @@ namespace VZ
             // objects that are actually alive this frame - which is what makes the
             // streaming world (19 600 objects at the horizon, or 200 after a jump)
             // cost only what it holds.
-            cull.ObjectCount = cullObjectCount;
+            cull.ObjectCount = frameObjectCount;
             cull.VertexCount = kVertexCount;
             cull.Phase1Capacity = kMaxFrameObjects;
             cull.Phase2Capacity = kMaxFrameObjects;
@@ -1185,7 +1154,7 @@ namespace VZ
 
             m_CullPipeline.Bind(commandList, cull, cullAllocation.Gpu,
                                 m_Bindless.GpuHandleFor(m_HiZ.SrvSlot()),
-                                cullObjects,
+                                objects.Gpu,
                                 m_VisiblePhase1.GpuAddress(),
                                 m_Candidates.GpuAddress(),
                                 m_VisiblePhase2.GpuAddress(),
@@ -1193,7 +1162,7 @@ namespace VZ
                                 m_ArgumentsPhase1.GpuAddress(),
                                 m_ArgumentsPhase2.GpuAddress());
 
-            m_CullPipeline.DispatchPhase1(commandList, cullObjectCount);
+            m_CullPipeline.DispatchPhase1(commandList, frameObjectCount);
             m_CullPipeline.BuildArgumentsPhase1(commandList);
         }
 
@@ -1297,21 +1266,23 @@ namespace VZ
 
         }
 
-        // Phase 2 runs every frame, frozen or not. While frozen it reads the frozen
-        // pyramid, the frozen matrix and the frozen array, so it recomputes the same
-        // rescue list it produced on the freeze frame - and the counters keep telling
-        // the truth instead of going blank for the duration of the debug view.
-        if (occlusionActive)
+        // Phase 2 and its argument builder are part of the same frozen decision: while
+        // frozen the phase-2 list and its arguments are the freeze frame's, and the
+        // second ExecuteIndirect draws what that frame's phase 2 rescued - nothing at
+        // all in the common case.
+        if (!frozen)
         {
-            // Same bindings, new pyramid, current matrix: only what is *still* hidden
-            // stays hidden.
-            m_CullPipeline.DispatchPhase2(commandList, kMaxFrameObjects);
-        }
+            if (occlusionActive)
+            {
+                // Same bindings, new pyramid, current matrix: only what is *still*
+                // hidden stays hidden.
+                m_CullPipeline.DispatchPhase2(commandList, kMaxFrameObjects);
+            }
 
-        // The argument builder always runs: with occlusion off (or a freeze just
-        // ended) the second ExecuteIndirect must draw zero instances, not last
-        // frame's count.
-        m_CullPipeline.BuildArgumentsPhase2(commandList);
+            // With occlusion off (or a freeze that just ended) the second
+            // ExecuteIndirect must draw zero instances, not last frame's count.
+            m_CullPipeline.BuildArgumentsPhase2(commandList);
+        }
 
         // ---- telemetry readback (smoke runs only) ----------------------------
         if (m_StatsRequested && (m_StatsBuffer != nullptr))

@@ -1668,7 +1668,7 @@ int WINAPI wWinMain(
                 AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(objectMoved));
                 // Distances only: AppendFixed2 clamps at zero, so the anchor's signed
                 // world coordinates would print as "0.00" on the negative side.
-                AppendText(frozenLine, 256, frozenLength, L" m | frozen cull array ");
+                AppendText(frozenLine, 256, frozenLength, L" m | the freeze frame listed ");
                 AppendUnsigned(frozenLine, 256, frozenLength, renderer->FrozenObjectCount());
                 AppendText(frozenLine, 256, frozenLength, L" objects");
                 VZ::StartupTrace::Write(frozenLine);
