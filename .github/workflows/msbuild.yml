@@ -747,7 +747,11 @@ jobs:
 
         $code = $process.ExitCode
         if ($code -ne 0) {
-          Write-Host "::error::--frames 64 --fly --freeze exited with code $code. trace: $trace"
+          # The head of a trace is startup boilerplate; what a failure needs is the
+          # end of it, where the render loop said which frame failed and why.
+          $tailStart = [Math]::Max(0, $trace.Length - 1600)
+          $tail = $trace.Substring($tailStart)
+          Write-Host "::error::--frames 64 --fly --freeze exited with code $code. trace tail: $tail"
           exit 1
         }
 

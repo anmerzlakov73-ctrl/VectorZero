@@ -1346,6 +1346,26 @@ int WINAPI wWinMain(
             VZ::StartupTrace::Write(L"\n");
         }
 
+        // A frozen run says where it is every sixteen frames: a frame that fails while
+        // the cull camera is pinned is otherwise indistinguishable from a startup bug,
+        // and the trace is the only channel a CI run has.
+        if (renderer->CullFrozen() && ((framesPresented % 16u) == 0u))
+        {
+            const VZ::Vec3d& now = camera.WorldPosition();
+            const VZ::f64 dx = now.x - freezeCamera.x;
+            const VZ::f64 dz = now.z - freezeCamera.z;
+            wchar_t progress[160] = {};
+            VZ::u32 progressLength = 0;
+            AppendText(progress, 160, progressLength, L"frozen: frame ");
+            AppendUnsigned(progress, 160, progressLength, framesPresented);
+            AppendText(progress, 160, progressLength, L" presented, render camera ");
+            AppendFixed2(progress, 160, progressLength,
+                         static_cast<VZ::f32>(VZ::Math::Sqrt(dx * dx + dz * dz)));
+            AppendText(progress, 160, progressLength, L" m from the pinned cull camera");
+            VZ::StartupTrace::Write(progress);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
         if (captureAnyFrame)
         {
             // The GPU decided this: the CPU never read the draw count to draw. The
