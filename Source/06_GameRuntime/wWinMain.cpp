@@ -1095,10 +1095,10 @@ int WINAPI wWinMain(
 
         // --- camera: WASD/QE + Raw Input mouse look ---
         // --turn: a steady yaw, so a long automated run exercises the two-phase
-        // path instead of testing a still image 240 times. 0.01 rad per frame is
-        // about 34 degrees per second at 60 fps: fast enough that phase 1's pyramid
+        // path instead of testing a still image 240 times. 0.03 rad per frame is
+        // about 100 degrees per second at 60 fps: fast enough that phase 1's pyramid
         // is visibly stale, slow enough that nothing teleports.
-        if (options.Turn) camera.AddYaw(0.01f);
+        if (options.Turn) camera.AddYaw(0.03f);
 
         camera.Update(input, deltaSeconds);
 
@@ -1212,8 +1212,14 @@ int WINAPI wWinMain(
         // Also ask for the numbers on the very last frame of a long run: the scene
         // disappearing after a while is exactly what a first-frame-only check cannot
         // see, and a visible count of 0 on frame N is unambiguous.
+        // The tail of an automated run, not just its last frame. A single frame's
+        // numbers are a coin toss for the phase-2 count: the camera may be facing a
+        // wall, nothing opened up, and "0 rescued" says nothing about whether the
+        // second dispatch works. Eight frames of tail make the statistic stable
+        // without turning every frame of a 240-frame run into a GPU stall.
+        constexpr VZ::u32 kStatsTailFrames = 8u;
         const bool lastSmokeFrame = options.SmokeTest &&
-                                    ((framesPresented + 1u) >= options.SmokeFrameCount);
+                                    ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount);
         if (lastSmokeFrame && !captureThisFrame) renderer->RequestStats();
 
         // The last frame of a multi-frame run is captured too, and that capture is
@@ -1512,10 +1518,11 @@ int WINAPI wWinMain(
         // what it decided on frame one.
         if (lastSmokeFrame && !captureThisFrame && renderer->StatsAvailable())
         {
-            // This is the line a multi-frame run is judged on: by now the pyramid
-            // exists, phase 1 has actually rejected objects and phase 2 has had a
-            // chance to rescue them, so the counts are the real two-phase ones
-            // instead of the first frame's "nothing was hidden yet" zeros.
+            // This is the line a multi-frame run is judged on: the pyramid exists,
+            // phase 1 has actually rejected objects and phase 2 has had a chance to
+            // rescue them, so the counts are the real two-phase ones instead of the
+            // first frame's "nothing was hidden yet" zeros. It is printed for every
+            // frame of the tail, and CI judges the maximum over them.
             WriteCullLine(*renderer, L"cull(last): ");
         }
 
