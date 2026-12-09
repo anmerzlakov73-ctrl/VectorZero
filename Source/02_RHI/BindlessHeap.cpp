@@ -56,10 +56,18 @@ namespace VZ
                 m_Heap = nullptr;
             }
 
+            if (m_ClearHeap != nullptr)
+            {
+                m_ClearHeap->Release();
+                m_ClearHeap = nullptr;
+            }
+
             m_Device = nullptr;     // borrowed
             m_Capacity = 0;
             m_DescriptorSize = 0;
             m_Allocated = 0;
+            m_ClearDescriptorSize = 0;
+            m_ClearViews = 0;
             for (u32 i = 0; i < kWordCount; ++i) m_Occupied[i] = 0;
         }
 
@@ -121,6 +129,62 @@ namespace VZ
             desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 
             m_Device->CreateShaderResourceView(resource, &desc, CpuHandle(slot));
+        }
+
+        u32 BindlessHeap::CreateClearUav(ID3D12Resource* resource, u64 sizeBytes) noexcept
+        {
+            if ((m_Device == nullptr) || (resource == nullptr)) return kInvalidClearView;
+
+            const u64 dwordCount = sizeBytes / 4u;
+            if (dwordCount == 0) return kInvalidClearView;
+
+            if (m_ClearHeap == nullptr)
+            {
+                D3D12_DESCRIPTOR_HEAP_DESC desc{};
+                desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                // The whole point: no D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE. A
+                // shader-visible heap cannot be read by the CPU, and the clear needs a
+                // descriptor the CPU can hand to the runtime (error #646 otherwise).
+                desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+                desc.NumDescriptors = kMaxClearViews;
+                desc.NodeMask = 0;
+
+                if (FAILED(m_Device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&m_ClearHeap))) ||
+                    (m_ClearHeap == nullptr))
+                {
+                    m_ClearHeap = nullptr;
+                    return kInvalidClearView;
+                }
+
+                m_ClearDescriptorSize =
+                    m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+
+            if (m_ClearViews >= kMaxClearViews) return kInvalidClearView;
+
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_R32_TYPELESS;              // raw view
+            view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            view.Buffer.FirstElement = 0;
+            view.Buffer.NumElements = static_cast<UINT>(dwordCount);
+            view.Buffer.StructureByteStride = 0;
+            view.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+
+            const u32 clearIndex = m_ClearViews++;
+            m_Device->CreateUnorderedAccessView(resource, nullptr, &view, ClearCpuHandle(clearIndex));
+            return clearIndex;
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE BindlessHeap::ClearCpuHandle(u32 clearIndex) const noexcept
+        {
+            if ((m_ClearHeap == nullptr) || (clearIndex >= m_ClearViews))
+            {
+                return D3D12_CPU_DESCRIPTOR_HANDLE{ 0 };
+            }
+
+            D3D12_CPU_DESCRIPTOR_HANDLE handle = m_ClearHeap->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += static_cast<SIZE_T>(clearIndex) * static_cast<SIZE_T>(m_ClearDescriptorSize);
+            return handle;
         }
 
         u32 BindlessHeap::CreateRawBufferUav(const GpuBuffer& buffer) noexcept

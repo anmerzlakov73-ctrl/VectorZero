@@ -154,6 +154,13 @@ namespace VZ
         // Binds the whole culling state - root signature, constants, the CBV, the
         // pyramid table and every buffer - so the four dispatches below share one
         // binding path. `hiZTable` comes from HiZPyramid::SrvSlot()'s GPU handle.
+        //
+        // The state is *remembered*, not just written: every dispatch re-applies it,
+        // because the frame records a different compute root signature in between (the
+        // Hi-Z build) and D3D12 makes all root bindings undefined the moment the root
+        // signature changes. Without that, phase 2 and the argument builders dispatch
+        // against the Hi-Z signature, which the debug layer reports as
+        //     EXECUTION ERROR #953: COMMAND_LIST_DISPATCH_ROOT_SIGNATURE_MISMATCH.
         void Bind(ID3D12GraphicsCommandList* commandList,
                   const CullConstants& constants,
                   D3D12_GPU_VIRTUAL_ADDRESS frameConstants,
@@ -164,25 +171,47 @@ namespace VZ
                   D3D12_GPU_VIRTUAL_ADDRESS visiblePhase2,
                   D3D12_GPU_VIRTUAL_ADDRESS counters,
                   D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase1,
-                  D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase2) const noexcept;
+                  D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase2) noexcept;
 
         // Phase 1: the frustum + previous-frame occlusion test.
-        void DispatchPhase1(ID3D12GraphicsCommandList* commandList, u32 objectCount) const noexcept;
+        void DispatchPhase1(ID3D12GraphicsCommandList* commandList, u32 objectCount) noexcept;
 
         // Writes the phase-1 draw arguments. A separate dispatch, so every culling
         // thread has finished before the count is turned into arguments.
-        void BuildArgumentsPhase1(ID3D12GraphicsCommandList* commandList) const noexcept;
+        void BuildArgumentsPhase1(ID3D12GraphicsCommandList* commandList) noexcept;
 
         // Phase 2: re-tests the candidate list against this frame's pyramid.
         void DispatchPhase2(ID3D12GraphicsCommandList* commandList,
-                            u32 candidateCapacity) const noexcept;
+                            u32 candidateCapacity) noexcept;
 
-        void BuildArgumentsPhase2(ID3D12GraphicsCommandList* commandList) const noexcept;
+        void BuildArgumentsPhase2(ID3D12GraphicsCommandList* commandList) noexcept;
 
         // ceil(objectCount / kThreadGroupSize), clamped to the D3D12 limit.
         static u32 GroupCount(u32 objectCount) noexcept;
 
     private:
+        // Everything Bind() wrote, kept so each dispatch can restate it verbatim.
+        struct Bindings
+        {
+            CullConstants             Constants{};
+            D3D12_GPU_VIRTUAL_ADDRESS FrameConstants = 0;
+            D3D12_GPU_DESCRIPTOR_HANDLE HiZTable{};
+            D3D12_GPU_VIRTUAL_ADDRESS Objects = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS VisiblePhase1 = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS Candidates = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS VisiblePhase2 = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS Counters = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS ArgumentsPhase1 = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS ArgumentsPhase2 = 0;
+        };
+
+        // Root signature + all ten root parameters, in one place: the only way any of
+        // the four dispatches is ever recorded.
+        void ApplyBindings(ID3D12GraphicsCommandList* commandList) const noexcept;
+
+        Bindings m_Bindings{};
+        bool     m_BindingsValid = false;
+
         ID3D12RootSignature* m_RootSignature = nullptr;
 
         ID3D12PipelineState* m_Phase1PipelineState = nullptr;            // Cull.hlsl: CullPhase1

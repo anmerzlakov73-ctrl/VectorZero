@@ -660,6 +660,20 @@ namespace VZ
             return FailIndirect(device, "bindless UAV for the cull counter failed");
         }
 
+        // The clear needs the view twice: the GPU handle above (from the shader-visible
+        // heap, which the command list binds every frame) and a CPU handle from a heap
+        // the CPU may read. Both describe the same buffer; the second one lives in a
+        // D3D12_DESCRIPTOR_HEAP_FLAG_NONE heap, because a shader-visible heap is
+        // write-only for the CPU and the clear reads that descriptor while recording.
+        m_CounterClearView = m_Bindless.CreateClearUav(m_Counter.Resource(), m_Counter.Size());
+        if (m_CounterClearView == Rhi::BindlessHeap::kInvalidClearView)
+        {
+            return FailIndirect(device, "CPU-side UAV for the cull counter clear failed");
+        }
+
+        VZ::StartupTrace::Write(L"  indirect: the counter clear reads its view out of a separate "
+                                L"FLAG_NONE descriptor heap\n");
+
         if (!m_ArgumentsPhase1.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
                                           L"VectorZero Draw Arguments (phase 1)", true /* UAV */))
         {
@@ -759,6 +773,7 @@ namespace VZ
             m_Bindless.Release(m_VertexSlot);
         }
         m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
+        m_CounterClearView = Rhi::BindlessHeap::kInvalidClearView;
         m_IndirectReady = false;
         m_HasCullResults = false;
         m_OcclusionEnabled = true;
@@ -812,7 +827,8 @@ namespace VZ
     bool SceneRenderer::ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept
     {
         if ((commandList == nullptr) || !m_Counter.IsValid() ||
-            (m_CounterUavSlot == Rhi::BindlessHeap::kInvalidSlot))
+            (m_CounterUavSlot == Rhi::BindlessHeap::kInvalidSlot) ||
+            (m_CounterClearView == Rhi::BindlessHeap::kInvalidClearView))
         {
             return WriteDiagnostic("cull counter cannot be cleared", nullptr);
         }
@@ -824,9 +840,15 @@ namespace VZ
         // ClearUnorderedAccessViewUint repeats its four values across the whole
         // buffer, so four zeros clear all sixteen counters - append indices,
         // statistics and the reserved slots - in one call.
+        //
+        // Two handles, two heaps, and they are not interchangeable: the GPU handle
+        // identifies a view inside the bound shader-visible heap, the CPU handle has to
+        // come from a non-shader-visible heap because the runtime reads it on the CPU.
+        // Passing the shader-visible heap's CPU handle - which is what this used to do -
+        // is the debug layer's EXECUTION ERROR #646 INVALID_DESCRIPTOR_HANDLE.
         const UINT zeroes[4] = { 0u, 0u, 0u, 0u };
         commandList->ClearUnorderedAccessViewUint(m_Bindless.GpuHandleFor(m_CounterUavSlot),
-                                                  m_Bindless.CpuHandleFor(m_CounterUavSlot),
+                                                  m_Bindless.ClearCpuHandle(m_CounterClearView),
                                                   m_Counter.Resource(),
                                                   zeroes, 0, nullptr);
         return true;
@@ -1334,7 +1356,87 @@ namespace VZ
         m_HasCullResults = true;
         m_CullHistoryDirty = false;
 
+        // Everything this frame recorded has been through the debug layer by now, so
+        // this is where a validation error gets attributed to the frame that caused
+        // it instead of to a mysterious device removal later.
+        DrainDebugLayerErrors();
+
         return true;
+    }
+
+    void SceneRenderer::DrainDebugLayerErrors() noexcept
+    {
+#if defined(_MSC_VER) && defined(_DEBUG)
+        if ((m_Device == nullptr) || !m_Device->DebugLayerEnabled()) return;
+
+        ID3D12Device* d3dDevice = m_Device->Device();
+        if (d3dDevice == nullptr) return;
+
+        ID3D12InfoQueue* infoQueue = nullptr;
+        if (FAILED(d3dDevice->QueryInterface(IID_PPV_ARGS(&infoQueue))) || (infoQueue == nullptr)) return;
+
+        const UINT64 stored = infoQueue->GetNumStoredMessages();
+        if (stored > m_SeenDebugMessages)
+        {
+            alignas(16) static unsigned char messageBuffer[4096];
+
+            for (UINT64 index = m_SeenDebugMessages; index < stored; ++index)
+            {
+                SIZE_T size = 0;
+                if (FAILED(infoQueue->GetMessage(index, nullptr, &size)) || (size == 0)) continue;
+                if (size > sizeof(messageBuffer)) size = sizeof(messageBuffer);
+
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(messageBuffer);
+                if (FAILED(infoQueue->GetMessage(index, message, &size))) continue;
+
+                ++m_DebugLayerMessages;
+
+                // Severity is the number that matters: a run is clean only when no
+                // D3D12_MESSAGE_SEVERITY_ERROR (or CORRUPTION) was ever stored. The
+                // workflow gates on the printed count, not on this log text.
+                const bool isError = (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR) ||
+                                     (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION);
+                if (isError) ++m_DebugLayerErrors;
+
+                // Info-level chatter is counted but not printed: the layer emits a
+                // few of those per resource state change and they would bury the one
+                // line that matters. Warnings and errors are always printed.
+                if (message->Severity == D3D12_MESSAGE_SEVERITY_INFO) continue;
+                if (message->Severity == D3D12_MESSAGE_SEVERITY_MESSAGE) continue;
+
+                VZ::StartupTrace::Write(L"  D3D12 ");
+                if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION)
+                {
+                    VZ::StartupTrace::Write(L"ERROR (corruption)");
+                }
+                else if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR)
+                {
+                    VZ::StartupTrace::Write(L"ERROR");
+                }
+                else
+                {
+                    VZ::StartupTrace::Write(L"WARNING");
+                }
+
+                VZ::StartupTrace::Write(L" #");
+                WriteDecimal(static_cast<u64>(message->ID));
+                VZ::StartupTrace::Write(L": ");
+                if (message->pDescription != nullptr)
+                {
+                    VZ::StartupTrace::WriteAscii(message->pDescription);
+                }
+                VZ::StartupTrace::Write(L"\n");
+            }
+        }
+
+        // Drain means drain: the store has a fixed capacity and silently drops the
+        // oldest messages once it is full - which would eventually swallow the very
+        // error this exists to surface. Clearing it every frame keeps the count
+        // honest and the cursor at zero.
+        infoQueue->ClearStoredMessages();
+        m_SeenDebugMessages = 0;
+        infoQueue->Release();
+#endif
     }
 
     void SceneRenderer::EndFrame(u64 fenceValueForCurrentFrame) noexcept

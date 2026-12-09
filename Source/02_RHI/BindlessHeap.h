@@ -94,6 +94,25 @@ namespace VZ
                                  u32 mostDetailedMip, u32 mipLevels) noexcept;
             u32 CreateTextureUav(ID3D12Resource* resource, DXGI_FORMAT format, u32 mipSlice) noexcept;
 
+            // ---- the CPU-only heap a clear needs -------------------------------
+            //
+            // ClearUnorderedAccessViewUint takes the view twice: once as a GPU handle
+            // from the shader-visible heap (which has to be bound on the command list)
+            // and once as a CPU handle. That CPU handle may *not* come from the
+            // shader-visible heap: a shader-visible heap is write-only for the CPU, and
+            // the runtime reads this descriptor while recording, which the debug layer
+            // reports as
+            //     EXECUTION ERROR #646: INVALID_DESCRIPTOR_HANDLE
+            // and drivers are free to do something worse. This companion heap is a
+            // plain D3D12_DESCRIPTOR_HEAP_FLAG_NONE CBV/SRV/UAV heap - just big enough
+            // for the handful of views a clear needs - and nothing but the CPU ever
+            // looks at it.
+            static constexpr u32 kMaxClearViews = 8;
+            static constexpr u32 kInvalidClearView = 0xFFFFFFFFu;
+
+            u32 CreateClearUav(ID3D12Resource* resource, u64 sizeBytes) noexcept;
+            D3D12_CPU_DESCRIPTOR_HANDLE ClearCpuHandle(u32 clearIndex) const noexcept;
+
             // Rewrites an existing SRV slot in place: the depth buffer is recreated
             // when the client area changes, and the slot number must stay valid.
             void UpdateTextureSrv(u32 slot, ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
@@ -142,6 +161,11 @@ namespace VZ
             u32                   m_Capacity = 0;
             u32                   m_DescriptorSize = 0;
             u32                   m_Allocated = 0;
+
+            // CPU-only companion heap (see CreateClearUav).
+            ID3D12DescriptorHeap* m_ClearHeap = nullptr;
+            u32                   m_ClearDescriptorSize = 0;
+            u32                   m_ClearViews = 0;
 
             // One bit per slot: 1 = occupied.
             u64 m_Occupied[kWordCount] = {};

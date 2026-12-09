@@ -604,6 +604,39 @@ jobs:
           $imageLine = $Matches[0].Trim()
         }
         Write-Host "::notice::$imageLine"
+
+        # ---- D3D12 validation: the debug layer must have seen nothing ---------
+        #
+        # The engine drains the debug layer's message store at the end of every
+        # recorded frame and prints one verdict line per run. Two execution errors
+        # used to hide here - #646 (a CPU descriptor handle taken from the shader-
+        # visible heap for ClearUnorderedAccessViewUint) and #953 (Dispatch against a
+        # root signature the PSO was not built from) - and both rendered fine, which
+        # is exactly why the count has to gate the build instead of a human's eyes.
+        #
+        # The layer is a Windows optional feature ("Graphics Tools"); a runner
+        # without it cannot validate anything, so that case is a notice, not a pass
+        # that pretends otherwise.
+        if ($trace -notmatch 'd3d12: ([0-9]+) debug layer error[(]s[)], ([0-9]+) message[(]s[)], layer (active|off)') {
+          Write-Host "::error::the run did not report its D3D12 debug layer verdict (the d3d12: line is missing). trace: $trace"
+          exit 1
+        }
+        $layerErrors = [int]$Matches[1]
+        $layerMessages = [int]$Matches[2]
+        $layerMode = $Matches[3]
+        if ($layerMode -ne 'active') {
+          Write-Host "::notice::D3D12 debug layer not installed on this runner (Graphics Tools missing): no API validation was possible in ${{ matrix.configuration }}"
+        } elseif ($layerErrors -ne 0) {
+          Write-Host "::error::the D3D12 debug layer reported $layerErrors error(s) in ${{ matrix.configuration }} - see the 'D3D12 ERROR #' lines in the trace. trace: $trace"
+          exit 1
+        } else {
+          Write-Host "::notice::d3d12: debug layer active, 0 execution errors, $layerMessages message(s) in ${{ matrix.configuration }}"
+        }
+        if ($trace -match 'D3D12 ERROR #[0-9]+') {
+          Write-Host "::error::the trace contains a 'D3D12 ERROR #' line (a validation rule fired). trace: $trace"
+          exit 1
+        }
+
         Write-Host "--smoke OK: 3 frames presented, exit 0. trace: $trace"
 
     # Lifetime gate: 240 frames instead of one.
