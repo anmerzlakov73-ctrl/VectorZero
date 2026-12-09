@@ -253,6 +253,7 @@ namespace VZ
         if (!device.IsValid() || !swapChain.IsValid()) return false;
 
         m_Device = &device;
+        m_SwapChain = &swapChain;       // borrowed: the depth buffer the pyramid reads
         ID3D12Device* d3dDevice = device.Device();
         if (d3dDevice == nullptr) return false;
 
@@ -437,7 +438,7 @@ namespace VZ
         }
 
         m_LastStage = InitStage::Count;
-        VZ::StartupTrace::Write(L"  pipeline ready: 10 000 objects, 1 indirect draw\n");
+        VZ::StartupTrace::Write(L"  pipeline ready: two-phase cull - 2 indirect draws per frame\n");
         return true;
     }
 
@@ -525,10 +526,14 @@ namespace VZ
         stage = InitStage::CullPipeline;
 
         if (!m_CullPipeline.Initialize(d3dDevice,
-                                       m_Shaders.Bytecode(ShaderCache::Id::CullCS),
-                                       m_Shaders.Size(ShaderCache::Id::CullCS),
-                                       m_Shaders.Bytecode(ShaderCache::Id::CullArgumentsCS),
-                                       m_Shaders.Size(ShaderCache::Id::CullArgumentsCS),
+                                       m_Shaders.Bytecode(ShaderCache::Id::CullPhase1CS),
+                                       m_Shaders.Size(ShaderCache::Id::CullPhase1CS),
+                                       m_Shaders.Bytecode(ShaderCache::Id::CullArguments1CS),
+                                       m_Shaders.Size(ShaderCache::Id::CullArguments1CS),
+                                       m_Shaders.Bytecode(ShaderCache::Id::CullPhase2CS),
+                                       m_Shaders.Size(ShaderCache::Id::CullPhase2CS),
+                                       m_Shaders.Bytecode(ShaderCache::Id::CullArguments2CS),
+                                       m_Shaders.Size(ShaderCache::Id::CullArguments2CS),
                                        L"VectorZero Cull Pipeline"))
         {
             stage = InitStage::CullPipeline;
@@ -547,6 +552,44 @@ namespace VZ
 #endif
             return false;
         }
+
+        // ---- hierarchical depth pyramid --------------------------------------
+        // Created under the same stage as the culling pipeline because the two are
+        // one mechanism: a frame cannot cull without the pyramid and the pyramid
+        // has no purpose without the culling dispatches.
+        VZ::StartupTrace::Write(L"  stage 59: Hi-Z pyramid + build pipelines\n");
+        if (!m_HiZ.Initialize(d3dDevice, m_Bindless,
+                              m_Shaders.Bytecode(ShaderCache::Id::HiZCopyCS),
+                              m_Shaders.Size(ShaderCache::Id::HiZCopyCS),
+                              m_Shaders.Bytecode(ShaderCache::Id::HiZDownsampleCS),
+                              m_Shaders.Size(ShaderCache::Id::HiZDownsampleCS),
+                              HiZPyramid::kBaseWidth, HiZPyramid::kBaseHeight,
+                              L"VectorZero Hi-Z"))
+        {
+            VZ::StartupTrace::WriteHex(L"  Hi-Z hresult=",
+                                       static_cast<unsigned long>(m_HiZ.LastResult()));
+            if (m_HiZ.LastErrorText()[0] != '\0')
+            {
+                VZ::StartupTrace::WriteAscii("  Hi-Z: ");
+                VZ::StartupTrace::WriteAscii(m_HiZ.LastErrorText());
+                VZ::StartupTrace::WriteAscii("\n");
+                WriteDiagnostic("Hi-Z pyramid: ", m_HiZ.LastErrorText());
+            }
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
+            return false;
+        }
+
+        VZ::StartupTrace::Write(L"  Hi-Z: ");
+        WriteDecimal(m_HiZ.BaseWidth());
+        VZ::StartupTrace::Write(L"x");
+        WriteDecimal(m_HiZ.BaseHeight());
+        VZ::StartupTrace::Write(L", ");
+        WriteDecimal(m_HiZ.MipCount());
+        VZ::StartupTrace::Write(L" mips, ");
+        WriteDecimal(m_HiZ.DispatchCount());
+        VZ::StartupTrace::Write(L" build dispatches\n");
 
         return true;
     }
@@ -567,21 +610,46 @@ namespace VZ
         // would mean a staging buffer, a second command list and a fence for eight
         // bytes, which is exactly the kind of fragile startup plumbing this engine
         // keeps trying to lose.
-        if (!m_VisibleList.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
-                                      L"VectorZero Visible List", true /* written as a UAV */))
+        // Three index lists, two argument buffers and one counter block. None of
+        // them is uploaded: nothing is read before a dispatch writes it, and the
+        // only value that must start at zero - the append indices - is cleared on
+        // the GPU in every frame. A CPU-side copy at startup would mean a staging
+        // buffer, a second command list and a fence, which is exactly the fragile
+        // startup plumbing this engine keeps trying to lose.
+        if (!m_VisiblePhase1.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
+                                        L"VectorZero Visible List (phase 1)", true /* UAV */))
         {
-            return FailIndirect(device, "visible index buffer creation failed");
+            return FailIndirect(device, "phase-1 visible list creation failed");
         }
 
-        // The vertex shader reads the compacted list through this slot.
-        m_VisibleSlot = m_Bindless.CreateRawBufferSrv(m_VisibleList);
+        // The vertex shader reads each list through a bindless slot, one per phase,
+        // because the two ExecuteIndirect calls read different buffers.
+        m_VisibleSlot = m_Bindless.CreateRawBufferSrv(m_VisiblePhase1);
         if (m_VisibleSlot == Rhi::BindlessHeap::kInvalidSlot)
         {
-            return FailIndirect(device, "bindless SRV for the visible list failed");
+            return FailIndirect(device, "bindless SRV for the phase-1 list failed");
+        }
+
+        if (!m_Candidates.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
+                                     L"VectorZero Occlusion Candidates", true /* UAV */))
+        {
+            return FailIndirect(device, "candidate list creation failed");
+        }
+
+        if (!m_VisiblePhase2.Initialize(d3dDevice, kVisibleBufferBytes, D3D12_RESOURCE_STATE_COMMON,
+                                        L"VectorZero Visible List (phase 2)", true /* UAV */))
+        {
+            return FailIndirect(device, "phase-2 visible list creation failed");
+        }
+
+        m_VisiblePhase2Slot = m_Bindless.CreateRawBufferSrv(m_VisiblePhase2);
+        if (m_VisiblePhase2Slot == Rhi::BindlessHeap::kInvalidSlot)
+        {
+            return FailIndirect(device, "bindless SRV for the phase-2 list failed");
         }
 
         if (!m_Counter.Initialize(d3dDevice, kCounterBytes, D3D12_RESOURCE_STATE_COMMON,
-                                  L"VectorZero Cull Counter", true /* UAV: atomic append + clear */))
+                                  L"VectorZero Cull Counters", true /* UAV: atomics + clear */))
         {
             return FailIndirect(device, "cull counter creation failed");
         }
@@ -592,13 +660,21 @@ namespace VZ
             return FailIndirect(device, "bindless UAV for the cull counter failed");
         }
 
-        if (!m_Arguments.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
-                                   L"VectorZero Draw Arguments", true /* UAV: filled on the GPU */))
+        if (!m_ArgumentsPhase1.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
+                                          L"VectorZero Draw Arguments (phase 1)", true /* UAV */))
         {
-            return FailIndirect(device, "indirect argument buffer creation failed");
+            return FailIndirect(device, "phase-1 argument buffer creation failed");
+        }
+
+        if (!m_ArgumentsPhase2.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
+                                          L"VectorZero Draw Arguments (phase 2)", true /* UAV */))
+        {
+            return FailIndirect(device, "phase-2 argument buffer creation failed");
         }
 
         // A DRAW command signature: one argument, D3D12_DRAW_ARGUMENTS (16 bytes).
+        // Both ExecuteIndirect calls share it; they differ only in which buffer they
+        // read the arguments from.
         D3D12_INDIRECT_ARGUMENT_DESC argumentDesc{};
         argumentDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
 
@@ -617,7 +693,7 @@ namespace VZ
         }
         (void)m_CommandSignature->SetName(L"VectorZero Draw Signature");
 
-        // Telemetry readback: the counter of the last frame, copied on request.
+        // Telemetry readback: the counter block of the last frame, copied on request.
         D3D12_HEAP_PROPERTIES readbackHeap{};
         readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
         readbackHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
@@ -627,7 +703,7 @@ namespace VZ
 
         D3D12_RESOURCE_DESC readbackDesc{};
         readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        readbackDesc.Width = kCounterBytes;
+        readbackDesc.Width = kStatsBytes;
         readbackDesc.Height = 1;
         readbackDesc.DepthOrArraySize = 1;
         readbackDesc.MipLevels = 1;
@@ -659,11 +735,16 @@ namespace VZ
             m_CommandSignature->Release();
             m_CommandSignature = nullptr;
         }
-        m_Arguments.Shutdown();
+        m_ArgumentsPhase1.Shutdown();
+        m_ArgumentsPhase2.Shutdown();
         m_Counter.Shutdown();
-        m_VisibleList.Shutdown();
+        m_Candidates.Shutdown();
+        m_VisiblePhase2.Shutdown();
+        m_VisiblePhase1.Shutdown();
         m_CubeVertices.Shutdown();
 
+        if (m_Bindless.IsValid()) m_HiZ.ReleaseDescriptors(m_Bindless);
+        m_HiZ.Shutdown();
         m_CullPipeline.Shutdown();
         m_PipelineState.Shutdown();
         m_RootSignature.Shutdown();
@@ -674,12 +755,33 @@ namespace VZ
             m_Bindless.Release(m_ObjectSlot);
             m_Bindless.Release(m_CounterUavSlot);
             m_Bindless.Release(m_VisibleSlot);
+            m_Bindless.Release(m_VisiblePhase2Slot);
             m_Bindless.Release(m_VertexSlot);
         }
         m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
         m_IndirectReady = false;
+        m_HasCullResults = false;
+        m_OcclusionEnabled = true;
+        m_CullFrozen = false;
+        m_FrozenCount = 0;
+        m_FreezeCaptured = false;
+        m_FrustumCount = 0;
+        m_OccludedCount = 0;
+        m_RescuedCount = 0;
+        m_DepthResource = nullptr;
+        m_DepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        m_Visible1State = D3D12_RESOURCE_STATE_COMMON;
+        m_Visible2State = D3D12_RESOURCE_STATE_COMMON;
+        m_CandidatesState = D3D12_RESOURCE_STATE_COMMON;
+        m_CounterState = D3D12_RESOURCE_STATE_COMMON;
+        m_Arguments1State = D3D12_RESOURCE_STATE_COMMON;
+        m_Arguments2State = D3D12_RESOURCE_STATE_COMMON;
+        m_HiZState = D3D12_RESOURCE_STATE_COMMON;
+        for (u32 index = 0; index < 16u; ++index) m_PrevViewProjection[index] = 0.0f;
+        m_SwapChain = nullptr;
         m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
         m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;
+        m_VisiblePhase2Slot = Rhi::BindlessHeap::kInvalidSlot;
         m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
 
         m_Bindless.Shutdown();
@@ -706,33 +808,6 @@ namespace VZ
         return WriteDiagnostic(message, nullptr);
     }
 
-    bool SceneRenderer::InitializeIndirectStates(ID3D12GraphicsCommandList* commandList) noexcept
-    {
-        if ((commandList == nullptr) || !m_Counter.IsValid() || !m_Arguments.IsValid() ||
-            !m_VisibleList.IsValid())
-        {
-            return WriteDiagnostic("indirect buffers are not valid", nullptr);
-        }
-
-        D3D12_RESOURCE_BARRIER barriers[3] = {};
-        ID3D12Resource* resources[3] = { m_VisibleList.Resource(), m_Counter.Resource(), m_Arguments.Resource() };
-
-        for (u32 index = 0; index < 3u; ++index)
-        {
-            barriers[index].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[index].Transition.pResource = resources[index];
-            barriers[index].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[index].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-            barriers[index].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        }
-
-        commandList->ResourceBarrier(3, barriers);
-
-        m_IndirectReady = true;
-        VZ::StartupTrace::Write(L"  indirect buffers: states established\n");
-        return true;
-    }
-
     bool SceneRenderer::ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept
     {
         if ((commandList == nullptr) || !m_Counter.IsValid() ||
@@ -745,9 +820,9 @@ namespace VZ
         // the heap has to be bound on this command list first.
         m_Bindless.Bind(commandList);
 
-        // counter[0] = last frame's visible count (telemetry, rewritten by
-        // BuildArguments before anything reads it), counter[1] = the atomic append
-        // index, which must be zero before the culling dispatch of every frame.
+        // ClearUnorderedAccessViewUint repeats its four values across the whole
+        // buffer, so four zeros clear all sixteen counters - append indices,
+        // statistics and the reserved slots - in one call.
         const UINT zeroes[4] = { 0u, 0u, 0u, 0u };
         commandList->ClearUnorderedAccessViewUint(m_Bindless.GpuHandleFor(m_CounterUavSlot),
                                                   m_Bindless.CpuHandleFor(m_CounterUavSlot),
@@ -756,12 +831,64 @@ namespace VZ
         return true;
     }
 
+    void SceneRenderer::TransitionTo(ID3D12GraphicsCommandList* commandList,
+                                     ID3D12Resource* resource,
+                                     D3D12_RESOURCE_STATES& current,
+                                     D3D12_RESOURCE_STATES next) noexcept
+    {
+        if ((commandList == nullptr) || (resource == nullptr) || (current == next)) return;
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = current;
+        barrier.Transition.StateAfter = next;
+
+        commandList->ResourceBarrier(1, &barrier);
+        current = next;
+    }
+
+    void SceneRenderer::RecordDraw(ID3D12GraphicsCommandList* commandList,
+                                   ID3D12Resource* arguments,
+                                   u32 visibleSlot,
+                                   D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept
+    {
+        m_Bindless.Bind(commandList);        // SetDescriptorHeaps
+        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
+        commandList->SetPipelineState(m_PipelineState.Get());
+
+        if (UsingDescriptorTable())
+        {
+            commandList->SetGraphicsRootDescriptorTable(kDescriptorTableRootParameter, m_Bindless.TableStart());
+        }
+
+        commandList->SetGraphicsRootConstantBufferView(1, frameConstants);
+
+        DrawConstants draw{};
+        draw.VertexSlot = m_VertexSlot;
+        draw.VisibleSlot = visibleSlot;
+        draw.ObjectSlot = m_ObjectSlot;
+        draw.VertexCount = kVertexCount;
+        commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+
+        // Vertex pulling: the input assembler only needs a topology.
+        commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        commandList->ExecuteIndirect(m_CommandSignature,
+                                     1,                              // one draw command
+                                     arguments,
+                                     0,                              // argument offset
+                                     nullptr,                        // count buffer
+                                     0);                             // count offset
+    }
+
     bool SceneRenderer::RecordFrame(ID3D12GraphicsCommandList* commandList,
                                     const RenderCamera& camera,
                                     f32 aspect,
                                     u64 completedFenceValue) noexcept
     {
-        if ((commandList == nullptr) || !IsValid()) return false;
+        if ((commandList == nullptr) || !IsValid() || (m_SwapChain == nullptr)) return false;
 
         // Recycle the oldest ring segment (its frame is done) before writing.
         m_UploadRing.BeginFrame(completedFenceValue);
@@ -784,14 +911,95 @@ namespace VZ
         FrameConstants* frame = static_cast<FrameConstants*>(constants.Cpu);
         for (u32 index = 0; index < 16u; ++index) frame->ViewProjection[index] = viewProjection.m[index];
 
-        // ---- camera-relative object array ------------------------------------
-        // The array the GPU culls. With a world attached it is already rebased
-        // (04_World subtracted in double); otherwise GpuScene does the rebasing
-        // pass here. Either way the ring only sees this frame's real size, so a
-        // 200-entity world after a jump does not write 640 KiB.
-        const u32 frameObjectCount = (m_FrameObjects != nullptr) ? m_FrameObjectCount : GpuScene::kObjectCount;
-        const u64 frameObjectBytes = static_cast<u64>(frameObjectCount) * static_cast<u64>(sizeof(GpuObject));
+        // The culling pass needs both matrices: the one the pyramid was rasterised
+        // with (previous frame) and this frame's. They travel in a root CBV because
+        // two 4x4 matrices plus the six frustum planes do not fit the 64-DWORD
+        // root-constant budget.
+        const Rhi::UploadRingBuffer::Allocation cullAllocation =
+            m_UploadRing.Allocate(sizeof(CullFrameConstants), Rhi::UploadRingBuffer::kDefaultAlignment);
+        if (!cullAllocation.IsValid())
+        {
+            char text[160] = {};
+            char* end = text + sizeof(text) - 1;
+            char* out = AppendText(text, end, "upload ring window is too small (cull constants): window ");
+            out = AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
+            out = AppendText(out, end, " bytes, this frame already used ");
+            (void)AppendNumber(out, end, m_UploadRing.FrameUsedBytes());
+            return WriteDiagnostic(text, nullptr);
+        }
 
+        const bool frozen = m_CullFrozen && m_HasCullResults;
+
+        CullFrameConstants* cullFrame = static_cast<CullFrameConstants*>(cullAllocation.Cpu);
+        const f32* const previousProjection = m_HasCullResults ? m_PrevViewProjection : viewProjection.m;
+        for (u32 index = 0; index < 16u; ++index)
+        {
+            cullFrame->PrevViewProjection[index] = previousProjection[index];
+            cullFrame->ViewProjection[index] = viewProjection.m[index];
+        }
+        cullFrame->HiZWidth = static_cast<f32>(m_HiZ.BaseWidth());
+        cullFrame->HiZHeight = static_cast<f32>(m_HiZ.BaseHeight());
+        cullFrame->HiZMipCount = static_cast<f32>(m_HiZ.MipCount());
+        cullFrame->Reserved = 0.0f;
+
+        // A NaN anywhere in the matrix turns every "inside the frustum" test false
+        // and the frame goes black while everything else keeps running: the failure
+        // looks like a rendering bug and is actually a camera bug. Refuse the frame
+        // and say which of the two went non-finite.
+        for (u32 index = 0; index < 16u; ++index)
+        {
+            if (!Math::IsFinite(viewProjection.m[index]))
+            {
+                return WriteDiagnostic("camera produced a non-finite view-projection matrix", nullptr);
+            }
+        }
+
+        // ---- the objects this frame draws -------------------------------------
+        //
+        // Normally these are the live world records: 04_World already subtracted the
+        // camera in double, so the copy is a memcpy. A debug freeze replaces them
+        // with the array captured when the freeze was engaged - otherwise the
+        // streaming world would unload chunks underneath a frozen index list and the
+        // frame would draw entities that no longer exist.
+        const GpuObject* objectSource = m_FrameObjects;
+        u32 frameObjectCount = (m_FrameObjects != nullptr) ? m_FrameObjectCount : GpuScene::kObjectCount;
+
+        if (m_CullFrozen && m_HasCullResults)
+        {
+            if (!m_FreezeCaptured)
+            {
+                u32 captured = 0;
+                if (m_FrameObjects != nullptr)
+                {
+                    const u32 count = (m_FrameObjectCount < kMaxFrameObjects) ? m_FrameObjectCount
+                                                                              : kMaxFrameObjects;
+                    for (u32 index = 0; index < count; ++index) m_FrozenObjects[index] = m_FrameObjects[index];
+                    captured = count;
+                }
+                else
+                {
+                    captured = m_Scene.WriteRelativeObjects(camera.WorldPosition(), m_FrozenObjects,
+                                                            kObjectsPerBatch);
+                }
+                m_FrozenCount = captured;
+                m_FreezeCaptured = true;
+            }
+
+            objectSource = m_FrozenObjects;
+            frameObjectCount = m_FrozenCount;
+        }
+        else
+        {
+            m_FreezeCaptured = false;
+            m_FrozenCount = 0;
+        }
+
+        if ((objectSource == nullptr) || (frameObjectCount == 0u))
+        {
+            return WriteDiagnostic("scene rejected the object buffer", nullptr);
+        }
+
+        const u64 frameObjectBytes = static_cast<u64>(frameObjectCount) * static_cast<u64>(sizeof(GpuObject));
         const Rhi::UploadRingBuffer::Allocation objects =
             m_UploadRing.Allocate(frameObjectBytes, Rhi::UploadRingBuffer::kDefaultAlignment);
         if (!objects.IsValid())
@@ -812,173 +1020,287 @@ namespace VZ
             VZ::StartupTrace::Write(L"  upload ring: window reused while still in flight\n");
         }
 
-        // Where the frame's objects come from: 04_World supplies records that are
-        // already camera-relative (it subtracted in double), so the copy is a plain
-        // memcpy; without a world the built-in GpuScene rebases here instead.
-        u32 written = 0;
-        if (m_FrameObjects != nullptr)
-        {
-            const u64 bytes = static_cast<u64>(m_FrameObjectCount) * static_cast<u64>(sizeof(GpuObject));
-            if (bytes > objects.Size)
-            {
-                return WriteDiagnostic("frame object array is larger than its ring window", nullptr);
-            }
-            std::memcpy(objects.Cpu, m_FrameObjects, static_cast<usize>(bytes));
-            written = m_FrameObjectCount;
-        }
-        else
-        {
-            written = m_Scene.WriteRelativeObjects(camera.WorldPosition(),
-                                                   static_cast<GpuObject*>(objects.Cpu),
-                                                   kObjectsPerBatch);
-        }
-        if (written == 0u) return WriteDiagnostic("scene rejected the object buffer", nullptr);
+        std::memcpy(objects.Cpu, objectSource, static_cast<usize>(frameObjectBytes));
 
         // Re-point the bindless slot at this frame's segment: one descriptor
         // write, and the shaders keep using the slot number they were given.
         m_Bindless.UpdateRawBufferSrv(m_ObjectSlot, m_UploadRing.Resource(), objects.Offset, objects.Size);
 
-        // ---- resource states for the culling pass ----------------------------
-        if (!m_IndirectReady)
+        // ---- the depth buffer and the pyramid ---------------------------------
+        ID3D12Resource* const depth = m_SwapChain->DepthBuffer();
+        if (depth == nullptr) return WriteDiagnostic("the swap chain has no depth buffer", nullptr);
+
+        if (depth != m_DepthResource)
         {
-            // First frame: bring the three indirect buffers up from COMMON.
-            if (!InitializeIndirectStates(commandList)) return false;
-        }
-        else
-        {
-            // Visible list: SRV (last frame's draw) -> UAV (this frame's append).
-            // Draw arguments: INDIRECT_ARGUMENT (last frame's draw) -> UAV.
-            D3D12_RESOURCE_BARRIER barriers[2] = {};
-
-            barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[0].Transition.pResource = m_VisibleList.Resource();
-            barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
-            barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[1].Transition.pResource = m_Arguments.Resource();
-            barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-            barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-
-            commandList->ResourceBarrier(2, barriers);
+            // A resize reallocated it: a fresh depth buffer starts in DEPTH_WRITE,
+            // and the pyramid's SRV has to point at the new resource.
+            m_DepthResource = depth;
+            m_DepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
         }
 
-        // The append index is cleared on the GPU every frame, not only on the first
-        // one: BuildArguments already resets it at the end of each frame, but that
-        // makes the culling pass depend on the argument builder having run. A clear
-        // here is two counters' worth of bandwidth and removes the failure mode in
-        // which one missing dispatch turns the scene into an empty frame.
-        if (!ClearCounter(commandList)) return false;
-
-        // ---- cull ------------------------------------------------------------
-        CullConstants cull{};
-        RenderCamera::ExtractFrustumPlanes(viewProjection, cull.Planes);
-
-        // A NaN anywhere in the matrix turns every "inside the frustum" test false
-        // and the frame goes black while everything else keeps running: the failure
-        // looks like a rendering bug and is actually a camera bug. Refuse the frame
-        // and say which of the two went non-finite.
-        for (u32 index = 0; index < 16u; ++index)
+        const D3D12_RESOURCE_DESC depthDesc = depth->GetDesc();
+        if (!m_HiZ.PrepareDepthSource(depth, static_cast<u32>(depthDesc.Width),
+                                      static_cast<u32>(depthDesc.Height), m_Bindless))
         {
-            if (!Math::IsFinite(viewProjection.m[index]))
+            return WriteDiagnostic("Hi-Z depth source: ", m_HiZ.LastErrorText());
+        }
+
+        // One line, once: the numbers a bindless bug shows up in. Two passes sharing
+        // a slot is invisible in a shader and unmissable here.
+        if (!m_SlotsReported)
+        {
+            m_SlotsReported = true;
+            VZ::StartupTrace::Write(L"  bindless slots: vertex ");
+            wchar_t numbers[96] = {};
+            VZ::u32 length = 0;
+            auto appendSlot = [&](u32 value)
             {
-                return WriteDiagnostic("camera produced a non-finite view-projection matrix", nullptr);
-            }
+                if (length != 0u) numbers[length++] = L',';
+                wchar_t digits[12] = {};
+                VZ::u32 count = 0;
+                do { digits[count++] = static_cast<wchar_t>(L'0' + (value % 10u)); value /= 10u; }
+                while ((value != 0u) && (count < 12u));
+                while ((count > 0u) && (length < 95u)) numbers[length++] = digits[--count];
+            };
+            appendSlot(m_VertexSlot);
+            appendSlot(m_ObjectSlot);
+            appendSlot(m_VisibleSlot);
+            appendSlot(m_VisiblePhase2Slot);
+            appendSlot(m_CounterUavSlot);
+            appendSlot(m_HiZ.DepthSrvSlot());
+            appendSlot(m_HiZ.SrvSlot());
+            numbers[length] = L'\0';
+            VZ::StartupTrace::Write(numbers);
+            VZ::StartupTrace::Write(L" (vertex, objects, phase1 list, phase2 list, counter, "
+                                    L"depth SRV, pyramid SRV)\n");
         }
-        for (u32 index = 0; index < 24u; ++index)
-        {
-            if (!Math::IsFinite(cull.Planes[index]))
-            {
-                return WriteDiagnostic("camera produced a non-finite frustum plane", nullptr);
-            }
-        }
-        // The dispatch, the append cap and the visible list all follow the number of
-        // entities that are actually alive this frame - which is what makes the
-        // streaming world (19 600 objects at the horizon, or 200 after a jump) cost
-        // only what it holds.
-        cull.ObjectCount = written;
-        cull.VertexCount = kVertexCount;
-        cull.VisibleCapacity = kMaxFrameObjects;
 
-        m_CullPipeline.Dispatch(commandList, cull,
+        // ---- every buffer back to UAV ----------------------------------------
+        //
+        // One line per buffer, all through TransitionTo(): the first frame goes
+        // COMMON -> UNORDERED_ACCESS, every later frame goes from whatever the last
+        // frame left behind, and a state that already matches costs nothing. That is
+        // what keeps the resize path, the very first frame and a mid-run toggle of
+        // the occlusion key on one code path.
+        TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, m_Candidates.Resource(), m_CandidatesState,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, m_Counter.Resource(), m_CounterState,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, m_ArgumentsPhase2.Resource(), m_Arguments2State,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        // Occlusion needs a pyramid that describes a real frame; the first frame
+        // builds one and gets to use it from the second frame on.
+        const bool occlusionActive = m_OcclusionEnabled && m_HasCullResults;
+
+        if (!frozen)
+        {
+            // The append indices are cleared on the GPU every frame, never only on
+            // the first one: a missing dispatch then costs one frame of culling, not
+            // a permanently full list.
+            if (!ClearCounter(commandList)) return false;
+
+            CullConstants cull{};
+            RenderCamera::ExtractFrustumPlanes(viewProjection, cull.Planes);
+
+            for (u32 index = 0; index < 24u; ++index)
+            {
+                if (!Math::IsFinite(cull.Planes[index]))
+                {
+                    return WriteDiagnostic("camera produced a non-finite frustum plane", nullptr);
+                }
+            }
+
+            // The dispatch, the append caps and the lists all follow the number of
+            // objects that are actually alive this frame - which is what makes the
+            // streaming world (19 600 objects at the horizon, or 200 after a jump)
+            // cost only what it holds.
+            cull.ObjectCount = frameObjectCount;
+            cull.VertexCount = kVertexCount;
+            cull.Phase1Capacity = kMaxFrameObjects;
+            cull.Phase2Capacity = kMaxFrameObjects;
+            cull.CandidateCapacity = kMaxFrameObjects;
+            cull.Flags = occlusionActive ? kCullFlagOcclusion : 0u;
+            m_LastCullFlags = cull.Flags;
+
+            m_CullPipeline.Bind(commandList, cull, cullAllocation.Gpu,
+                                m_Bindless.GpuHandleFor(m_HiZ.SrvSlot()),
                                 objects.Gpu,
-                                m_VisibleList.GpuAddress(),
+                                m_VisiblePhase1.GpuAddress(),
+                                m_Candidates.GpuAddress(),
+                                m_VisiblePhase2.GpuAddress(),
                                 m_Counter.GpuAddress(),
-                                m_Arguments.GpuAddress());
+                                m_ArgumentsPhase1.GpuAddress(),
+                                m_ArgumentsPhase2.GpuAddress());
 
-        // ---- states for the mesh pass ----------------------------------------
+            m_CullPipeline.DispatchPhase1(commandList, frameObjectCount);
+            m_CullPipeline.BuildArgumentsPhase1(commandList);
+        }
+
+        // ---- draw 1: everything phase 1 kept ---------------------------------
         {
-            D3D12_RESOURCE_BARRIER barriers[3] = {};
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            uav.UAV.pResource = nullptr;
+            commandList->ResourceBarrier(1, &uav);
+        }
 
-            // The culling pass wrote the visible list and the arguments; the draw
-            // below reads them, so the UAV work has to be visible first.
-            barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            barriers[0].UAV.pResource = nullptr;      // all UAV work in the list
+        TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
+                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
-            barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[1].Transition.pResource = m_VisibleList.Resource();
-            barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        RecordDraw(commandList, m_ArgumentsPhase1.Resource(), m_VisibleSlot, constants.Gpu);
 
-            barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barriers[2].Transition.pResource = m_Arguments.Resource();
-            barriers[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        // The list is written again by the next frame's phase 1; keeping it a UAV
+        // between the draws means the phase-2 binding sees the same states as the
+        // phase-1 one.
+        TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-            commandList->ResourceBarrier(3, barriers);
+        // ---- rebuild the pyramid from the depth draw 1 just wrote -------------
+        if (!frozen && m_OcclusionEnabled)
+        {
+            TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            if (!m_HiZ.Build(commandList, m_Bindless))
+            {
+                return WriteDiagnostic("Hi-Z build: ", m_HiZ.LastErrorText());
+            }
+
+            // ---- depth probe (telemetry frames only) ---------------------------
+            //
+            // One row of sixteen texels out of pyramid mip 0 and the same row out of
+            // the depth buffer, both taken from the middle of the screen where the
+            // frame demonstrably drew something. A pyramid full of 1.0 with a depth
+            // buffer full of real values means the build is wrong; both full of 1.0
+            // means the draws never wrote depth. Without this the two are
+            // indistinguishable from the outside, and "nothing was occluded" is the
+            // only symptom either way.
+            if (m_StatsRequested && (m_StatsBuffer != nullptr))
+            {
+                const auto copyRow = [&](ID3D12Resource* source, u32 subresource, u32 x, u32 y,
+                                         u32 offset) noexcept
+                {
+                    D3D12_TEXTURE_COPY_LOCATION destination{};
+                    destination.pResource = m_StatsBuffer;
+                    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    destination.PlacedFootprint.Offset = offset;
+                    destination.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+                    destination.PlacedFootprint.Footprint.Width = kProbeTexels;
+                    destination.PlacedFootprint.Footprint.Height = 1;
+                    destination.PlacedFootprint.Footprint.Depth = 1;
+                    destination.PlacedFootprint.Footprint.RowPitch = kProbeRowPitch;
+
+                    D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
+                    sourceLocation.pResource = source;
+                    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    sourceLocation.SubresourceIndex = subresource;
+
+                    D3D12_BOX box{};
+                    box.left = x;
+                    box.top = y;
+                    box.front = 0;
+                    box.right = x + kProbeTexels;
+                    box.bottom = y + 1;
+                    box.back = 1;
+                    commandList->CopyTextureRegion(&destination, 0, 0, 0, &sourceLocation, &box);
+                };
+
+                TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const u32 pyramidX = (m_HiZ.BaseWidth() > kProbeTexels)
+                                         ? ((m_HiZ.BaseWidth() / 2u) - (kProbeTexels / 2u))
+                                         : 0u;
+                copyRow(m_HiZ.Resource(), 0u, pyramidX, m_HiZ.BaseHeight() / 2u, kProbePyramidOffset);
+                TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                const u32 depthX = (static_cast<u32>(depthDesc.Width) > kProbeTexels)
+                                       ? ((static_cast<u32>(depthDesc.Width) / 2u) - (kProbeTexels / 2u))
+                                       : 0u;
+                copyRow(depth, 0u, depthX, static_cast<u32>(depthDesc.Height) / 2u, kProbeDepthOffset);
+                TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+
+            // The pyramid is sampled by the culling dispatch of this frame and of
+            // every frame until it is rebuilt, so it ends the build readable.
+            TransitionTo(commandList, m_HiZ.Resource(), m_HiZState,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+            if (occlusionActive)
+            {
+                // Same bindings, new pyramid, current matrix: only what is *still*
+                // hidden stays hidden.
+                m_CullPipeline.DispatchPhase2(commandList, kMaxFrameObjects);
+            }
+
+            m_CullPipeline.BuildArgumentsPhase2(commandList);
+        }
+        else if (!frozen)
+        {
+            // Occlusion is off, so there is nothing to rescue; the argument builder
+            // still runs so the second ExecuteIndirect draws zero instances instead
+            // of last frame's count.
+            m_CullPipeline.BuildArgumentsPhase2(commandList);
         }
 
         // ---- telemetry readback (smoke runs only) ----------------------------
-        if (m_StatsRequested && (m_StatsBuffer != nullptr))
+        if (!frozen && m_StatsRequested && (m_StatsBuffer != nullptr))
         {
-            D3D12_RESOURCE_BARRIER toCopy{};
-            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            toCopy.Transition.pResource = m_Counter.Resource();
-            toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            commandList->ResourceBarrier(1, &toCopy);
+            TransitionTo(commandList, m_Counter.Resource(), m_CounterState,
+                         D3D12_RESOURCE_STATE_COPY_SOURCE);
 
             commandList->CopyBufferRegion(m_StatsBuffer, 0, m_Counter.Resource(), 0, kCounterBytes);
 
-            D3D12_RESOURCE_BARRIER toUav = toCopy;
-            toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-            toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            commandList->ResourceBarrier(1, &toUav);
+            TransitionTo(commandList, m_Counter.Resource(), m_CounterState,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+            // Same request, second buffer: the head of the phase-1 list. Both copies
+            // are read back together, so the counters and the list they describe
+            // can never come from different frames.
+            TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                         D3D12_RESOURCE_STATE_COPY_SOURCE);
+            commandList->CopyBufferRegion(m_StatsBuffer, kCounterBytes, m_VisiblePhase1.Resource(), 0,
+                                          kVisibleProbeBytes);
+            TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
+                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
-        // ---- mesh pass: one ExecuteIndirect for the whole visible set --------
-        m_Bindless.Bind(commandList);        // SetDescriptorHeaps
-        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
-        commandList->SetPipelineState(m_PipelineState.Get());
-
-        if (UsingDescriptorTable())
+        // ---- draw 2: whatever phase 2 rescued --------------------------------
         {
-            commandList->SetGraphicsRootDescriptorTable(kDescriptorTableRootParameter, m_Bindless.TableStart());
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            uav.UAV.pResource = nullptr;
+            commandList->ResourceBarrier(1, &uav);
         }
 
-        commandList->SetGraphicsRootConstantBufferView(1, constants.Gpu);
+        TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
+                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        TransitionTo(commandList, m_ArgumentsPhase2.Resource(), m_Arguments2State,
+                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
-        DrawConstants draw{};
-        draw.VertexSlot = m_VertexSlot;
-        draw.VisibleSlot = m_VisibleSlot;
-        draw.ObjectSlot = m_ObjectSlot;
-        draw.VertexCount = kVertexCount;
-        commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+        RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, constants.Gpu);
 
-        // Vertex pulling: the input assembler only needs a topology.
-        commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        // The matrix the pyramid was just built with becomes "previous" for the next
+        // frame's phase 1. It is deliberately not updated when the pyramid was not
+        // rebuilt (frozen or occlusion off): phase 1 would then compare this frame's
+        // objects against an older depth with a matrix that depth never saw.
+        if (!frozen && m_OcclusionEnabled)
+        {
+            for (u32 index = 0; index < 16u; ++index) m_PrevViewProjection[index] = viewProjection.m[index];
+        }
 
-        commandList->ExecuteIndirect(m_CommandSignature,
-                                     1,                              // one draw command
-                                     m_Arguments.Resource(),
-                                     0,                              // argument offset
-                                     nullptr,                        // count buffer
-                                     0);                             // count offset
+        if (!frozen) m_HasCullResults = true;
 
         return true;
     }
@@ -993,11 +1315,33 @@ namespace VZ
         if (!m_StatsRequested || (m_StatsBuffer == nullptr)) return false;
 
         void* mapped = nullptr;
-        const D3D12_RANGE readRange{ 0, kCounterBytes };
+        const D3D12_RANGE readRange{ 0, kStatsBytes };
         if (FAILED(m_StatsBuffer->Map(0, &readRange, &mapped)) || (mapped == nullptr)) return false;
 
         const auto* counters = static_cast<const u32*>(mapped);
-        m_VisibleCount = counters[0];
+        m_VisibleCount = counters[static_cast<u32>(CullCounter::Visible)];
+        m_FrustumCount = counters[static_cast<u32>(CullCounter::FrustumPassed)];
+        m_OccludedCount = counters[static_cast<u32>(CullCounter::OccludedPhase1)];
+        m_RescuedCount = counters[static_cast<u32>(CullCounter::AppendPhase2)];
+        m_HiZDepthRects = counters[static_cast<u32>(CullCounter::HiZFarRects)];
+        m_HiZBehind = counters[static_cast<u32>(CullCounter::HiZBehind)];
+        m_HiZNearestSum = counters[static_cast<u32>(CullCounter::HiZNearestSum)];
+        m_HiZFarthestSum = counters[static_cast<u32>(CullCounter::HiZFarthestSum)];
+
+        const auto* probe = reinterpret_cast<const u32*>(
+            static_cast<const u8*>(mapped) + kCounterBytes);
+        for (u32 index = 0; index < kVisibleProbeEntries; ++index) m_VisibleProbe[index] = probe[index];
+
+        const auto* pyramidRow = reinterpret_cast<const f32*>(
+            static_cast<const u8*>(mapped) + kProbePyramidOffset);
+        const auto* depthRow = reinterpret_cast<const f32*>(
+            static_cast<const u8*>(mapped) + kProbeDepthOffset);
+        for (u32 index = 0; index < kProbeTexels; ++index)
+        {
+            m_PyramidProbe[index] = pyramidRow[index];
+            m_DepthProbe[index] = depthRow[index];
+        }
+
         m_StatsBuffer->Unmap(0, nullptr);
 
         m_StatsAvailable = true;

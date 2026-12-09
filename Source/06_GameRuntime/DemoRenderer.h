@@ -82,6 +82,22 @@ namespace VZ
         bool ImageCaptured() const noexcept { return m_ImageCaptured; }
         u32  CapturedPixelCount() const noexcept { return m_CapturedPixels; }
         u32  NonClearPixelCount() const noexcept { return m_NonClearPixels; }
+
+        // How many distinct shades the captured frame contains (each channel
+        // quantised to three bits). One or two shades means a flat clear or a
+        // single unshaded slab; a streamed world with towers and haze sits far
+        // above that. Coverage alone cannot tell those apart any more - the
+        // world legitimately fills the whole viewport from the demo camera.
+        u32  DistinctColorCount() const noexcept { return m_DistinctColors; }
+
+        // Five sampled pixels from the captured frame, in the buffer's own byte
+        // order, so a "flat" report can name the colour instead of describing it.
+        // Four corners plus the centre is enough to tell a sky/ground split from a
+        // single slab covering everything.
+        const u8* SamplePixels() const noexcept { return m_SampledPixels; }
+        u32  ClearColorRed() const noexcept { return m_ClearColorBytes[0]; }
+        u32  ClearColorGreen() const noexcept { return m_ClearColorBytes[1]; }
+        u32  ClearColorBlue() const noexcept { return m_ClearColorBytes[2]; }
         const char* ImageCheckFailure() const noexcept { return m_ImageCheckFailure; }
 
         // Hands the frame's camera-relative instances to the renderer. 04_World
@@ -93,8 +109,29 @@ namespace VZ
             return m_Scene.SetFrameObjects(objects, count);
         }
 
+        // ---- occlusion culling controls --------------------------------------
+        // 'O' toggles the Hi-Z test, 'F' freezes the culling decision (and the
+        // object array it refers to) so the culled geometry can be inspected.
+        bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
+        bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
+        bool ToggleCullFrozen() noexcept { return m_Scene.ToggleCullFrozen(); }
+        bool CullFrozen() const noexcept { return m_Scene.CullFrozen(); }
+
         // ---- telemetry -------------------------------------------------------
         u32 ObjectCount() const noexcept { return m_Scene.ObjectCount(); }
+        u32 FrustumPassedCount() const noexcept { return m_Scene.FrustumPassedCount(); }
+        u32 OccludedCount() const noexcept { return m_Scene.OccludedCount(); }
+        u32 RescuedCount() const noexcept { return m_Scene.RescuedCount(); }
+        u32 HiZDepthRectCount() const noexcept { return m_Scene.HiZDepthRectCount(); }
+        u32 HiZBehindCount() const noexcept { return m_Scene.HiZBehindCount(); }
+        u32 HiZNearestSum() const noexcept { return m_Scene.HiZNearestSum(); }
+        u32 HiZFarthestSum() const noexcept { return m_Scene.HiZFarthestSum(); }
+        u32 LastCullFlags() const noexcept { return m_Scene.LastCullFlags(); }
+        const f32* PyramidProbe() const noexcept { return m_Scene.PyramidProbe(); }
+        const f32* DepthProbe() const noexcept { return m_Scene.DepthProbe(); }
+
+        // The GPU's own visible list, head only, from the last telemetry readback.
+        const u32* VisibleProbe() const noexcept { return m_Scene.VisibleProbe(); }
         u32 IndirectDrawCount() const noexcept { return m_Scene.IndirectDrawCount(); }
         u32 VisibleCount() const noexcept { return m_Scene.VisibleCount(); }
         bool StatsAvailable() const noexcept { return m_Scene.StatsAvailable(); }
@@ -130,6 +167,8 @@ namespace VZ
         bool            m_ImageCaptured = false;
         u8              m_ClearColorBytes[3] = { 0, 0, 0 };   // clear colour as RGBA8
         u32             m_CapturedPixels = 0;
+        u32             m_DistinctColors = 0;
+        u8              m_SampledPixels[20] = {};   // TL, TR, BL, BR, centre (RGBA)
         u32             m_NonClearPixels = 0;
         char            m_ImageCheckFailure[128] = {};
 

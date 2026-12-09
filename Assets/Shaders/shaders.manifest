@@ -18,5 +18,16 @@ Mesh.hlsl       VSMain          vs_6_6  Mesh.vs.dxil
 Mesh.hlsl       PSMain          ps_6_6  Mesh.ps.dxil
 MeshTable.hlsl  VSMain          vs_6_0  MeshTable.vs.dxil
 MeshTable.hlsl  PSMain          ps_6_0  MeshTable.ps.dxil
-Cull.hlsl       CSMain          cs_6_0  Cull.cs.dxil
-Cull.hlsl       BuildArguments  cs_6_0  CullArgs.cs.dxil
+# Two-phase occlusion culling: phase 1 tests the previous frame's pyramid, phase 2
+# re-tests the candidates against this frame's. The argument builders stay separate
+# entry points because the draw count can only be derived once every culling thread
+# has finished.
+Cull.hlsl       CullPhase1         cs_6_0  Cull.cs.dxil
+Cull.hlsl       BuildArgumentsPhase1 cs_6_0  CullArgs.cs.dxil
+Cull.hlsl       CullPhase2         cs_6_0  CullAgain.cs.dxil
+Cull.hlsl       BuildArgumentsPhase2 cs_6_0  CullArgsAgain.cs.dxil
+
+# The hierarchical depth pyramid: mip 0 copies the depth buffer, every further mip
+# is the max of a 2x2 block of the one below.
+BuildHiZ.hlsl   CopyDepth          cs_6_0  BuildHiZ.cs.dxil
+BuildHiZ.hlsl   DownsampleMip      cs_6_0  BuildHiZMips.cs.dxil

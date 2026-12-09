@@ -55,7 +55,7 @@ namespace VZ
     {
         Unknown = 0,
         W, A, S, D,
-        Q, E, R, F,
+        Q, E, R, F, O,
         Space,
         LeftShift,
         LeftControl,

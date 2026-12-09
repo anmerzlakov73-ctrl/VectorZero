@@ -31,6 +31,7 @@
     <ClInclude Include="GpuScene.h" />
     <ClInclude Include="ShaderCache.h" />
     <ClInclude Include="CullPipeline.h" />
+    <ClInclude Include="HiZPyramid.h" />
     <ClInclude Include="SceneRenderer.h" />
     <ClCompile Include="RenderCamera.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -39,6 +40,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="ShaderCache.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="HiZPyramid.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="CullPipeline.cpp">

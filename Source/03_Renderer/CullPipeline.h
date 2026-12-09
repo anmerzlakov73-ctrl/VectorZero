@@ -5,32 +5,35 @@
 #include <d3d12.h>
 
 //
-// CullPipeline.h - the compute pass that decides what the frame draws.
+// CullPipeline.h - the compute pass that decides what the frame draws, in two phases.
 //
-// One dispatch tests all 10 000 object bounding spheres against the camera's six
-// frustum planes (Assets/Shaders/Cull.hlsl, CSMain), and a single-thread dispatch
-// turns the surviving count into D3D12_DRAW_ARGUMENTS (BuildArguments). The
-// renderer then issues that buffer through ExecuteIndirect without ever reading it
-// back, which is what "GPU-driven" means here: the visibility decision and the
-// draw count both stay on the GPU.
+// Phase 1 (CullPhase1) tests every object's bounding sphere against the six frustum
+// planes and then, with the *previous* frame's depth pyramid and the previous
+// frame's view-projection, decides which survivors are hidden behind geometry that
+// is already on screen. Survivors go to the phase-1 visible list, provably hidden
+// ones to a candidate list. BuildArgumentsPhase1 turns that count into
+// D3D12_DRAW_ARGUMENTS, which the renderer hands straight to ExecuteIndirect.
 //
-// Binding model: root descriptors only. The culling pass needs no descriptor heap
-// at all - the object array arrives as a root SRV, the visible list, the counter
-// and the draw arguments as root UAVs. Root descriptors are legal from resource
-// binding tier 1 upwards and need no shader model 6.6, so this pass behaves
-// identically whether the mesh pass is running the direct-heap or the
-// descriptor-table variant.
+// Phase 2 (CullPhase2) re-tests *only the candidates* against the pyramid rebuilt
+// from this frame's own depth with this frame's matrix. Whatever opened up is
+// appended to the phase-2 list and drawn by a second ExecuteIndirect in the same
+// frame - which is what removes the one-frame pop that a single-phase Hi-Z cull is
+// famous for.
 //
-// The two entry points are compiled from one HLSL file by 05_AssetCooker
-// (Cull.cs.dxil, CullArgs.cs.dxil), so a change to the culling rule cannot drift
-// between them. Both are cs_6_0 on purpose: root descriptors need no shader model
-// 6.6, and a lower target is accepted by more runtimes.
+// The CPU never reads any of these buffers to draw: every count is produced on the
+// GPU and consumed by ExecuteIndirect. The only readback is the smoke test's
+// telemetry, on request.
 //
-// Failure text is worth as much as the code here. CreateComputePipelineState
-// returns E_INVALIDARG for an unsupported blob, a mismatched blob and a driver
-// quirk alike, so Initialize() first reads the blob's own header (02_RHI/DxilInfo),
-// compares it with the device's shader model, and on refusal appends the debug
-// layer's explanation in a debug build.
+// Binding model: root constants (b0), one root CBV (b1) and root SRV/UAV
+// descriptors for the buffers - plus exactly one one-descriptor table at t0,
+// because the depth pyramid is a texture and no root descriptor can describe one.
+// The table is bound from the renderer's bindless heap, which both mesh variants
+// already use, so the pass needs no second heap and no changes when the mesh pass
+// switches between direct heap indexing and the descriptor table.
+//
+// All four entry points are compiled from Assets/Shaders/Cull.hlsl by
+// 05_AssetCooker as cs_6_0: nothing here needs wave intrinsics or heap indexing,
+// and a lower target is accepted by more runtimes.
 //
 
 namespace VZ
@@ -50,14 +53,52 @@ namespace VZ
     using usize = std::size_t;
 
     // b0 of the culling pass. Mirrored by CullConstants in Cull.hlsl; the
-    // static_assert pins the size to the 28 DWORDs the shader expects.
+    // static_assert pins the size to the 32 DWORDs the root signature exposes.
     struct CullConstants
     {
-        f32 Planes[24];          // six planes: xyz = inward normal, w = distance
+        f32 Planes[24];              // six frustum planes: xyz = inward normal, w = distance
         u32 ObjectCount = 0;
         u32 VertexCount = 36;
-        u32 VisibleCapacity = 0;
-        u32 Reserved = 0;
+        u32 Phase1Capacity = 0;      // size of the phase-1 visible list
+        u32 Phase2Capacity = 0;      // size of the phase-2 visible list
+        u32 CandidateCapacity = 0;   // size of the candidate list
+        u32 Flags = 0;               // bit 0: occlusion culling enabled
+        u32 Reserved0 = 0;
+        u32 Reserved1 = 0;
+    };
+
+    // b1 of the culling pass: the two matrices and the pyramid's shape. A root CBV
+    // rather than more constants, because the root-constant budget is 64 DWORDs and
+    // two 4x4 matrices plus the six planes would leave nothing for the scalars.
+    struct CullFrameConstants
+    {
+        f32 PrevViewProjection[16];  // the matrix the pyramid was rasterised with
+        f32 ViewProjection[16];      // this frame's matrix
+        f32 HiZWidth = 0.0f;         // pyramid base extent
+        f32 HiZHeight = 0.0f;
+        f32 HiZMipCount = 0.0f;
+        f32 Reserved = 0.0f;
+    };
+
+    // Bit 0 of CullConstants::Flags.
+    static constexpr u32 kCullFlagOcclusion = 1u;
+
+    // Counter slots in the buffer the passes share (mirrored by the kCounter*
+    // constants in Cull.hlsl and read back by SceneRenderer::ResolveStats).
+    enum class CullCounter : u32
+    {
+        Visible = 0,        // phase 1 + phase 2: what the two draws cover
+        AppendPhase1,       // phase-1 append index
+        FrustumPassed,      // objects that survived the six planes
+        OccludedPhase1,     // objects the pyramid rejected
+        AppendCandidates,   // candidate append index
+        AppendPhase2,       // phase-2 append index
+        Phase1Count,        // resolved phase-1 count (written by the argument builder)
+        HiZFarRects,        // diagnostic: footprints whose maximum is the far plane
+        HiZBehind,          // diagnostic: objects deeper than their rect, slack excluded
+        HiZNearestSum,      // diagnostic: sum of nearest depths, millionths
+        HiZFarthestSum,     // diagnostic: sum of footprint maxima, millionths
+        Count = 16          // buffer size; the rest is reserved
     };
 
     class CullPipeline
@@ -66,13 +107,13 @@ namespace VZ
         // Threads per group in Cull.hlsl ([numthreads(64, 1, 1)]).
         static constexpr u32 kThreadGroupSize = 64;
 
-        // Two dispatches per frame: the cull itself, then the argument builder.
-        static constexpr u32 kDispatchCount = 2;
+        // Two dispatches per phase: the cull itself, then the argument builder.
+        static constexpr u32 kDispatchCount = 4;
 
-        static constexpr u32 kRootConstantCount = 28;
+        static constexpr u32 kRootConstantCount = 32;
 
         // 1 KiB: the failure text carries the HRESULT, the blob's shader model, the
-        // device's shader model and, in a debug build, the debug layer's own words.
+        // device's shader model and, in a debug build, the debug layer's words.
         static constexpr u32 kMaxErrorText = 1024;
 
         CullPipeline() noexcept = default;
@@ -81,21 +122,21 @@ namespace VZ
         CullPipeline(const CullPipeline&) = delete;
         CullPipeline& operator=(const CullPipeline&) = delete;
 
-        // `cullShader` / `argumentsShader` are the cooked DXIL blobs.
-        // Returns true when both the root signature and the pipeline state were
-        // created; Step() says which call refused otherwise.
+        // The four cooked DXIL blobs, all from Assets/Shaders/Cull.hlsl.
         bool Initialize(ID3D12Device* device,
-                        const void* cullShader,
-                        u32 cullShaderSize,
-                        const void* argumentsShader,
-                        u32 argumentsShaderSize,
+                        const void* cullPhase1Shader, u32 cullPhase1Size,
+                        const void* argumentsPhase1Shader, u32 argumentsPhase1Size,
+                        const void* cullPhase2Shader, u32 cullPhase2Size,
+                        const void* argumentsPhase2Shader, u32 argumentsPhase2Size,
                         const wchar_t* debugName = nullptr) noexcept;
         void Shutdown() noexcept;
 
         bool IsValid() const noexcept
         {
-            return (m_RootSignature != nullptr) && (m_PipelineState != nullptr) &&
-                   (m_ArgumentsPipelineState != nullptr);
+            return (m_RootSignature != nullptr) && (m_Phase1PipelineState != nullptr) &&
+                   (m_Phase1ArgumentsPipelineState != nullptr) &&
+                   (m_Phase2PipelineState != nullptr) &&
+                   (m_Phase2ArgumentsPipelineState != nullptr);
         }
 
         enum class Step : u32
@@ -110,28 +151,52 @@ namespace VZ
         long LastResult() const noexcept { return m_LastResult; }
         const char* LastErrorText() const noexcept { return m_LastError; }
 
-        // Records both dispatches: cull over `objectCount`, then the single-thread
-        // argument builder. Caller is responsible for the resource states
-        // (UNORDERED_ACCESS for the three UAVs) and for the barriers around them.
-        void Dispatch(ID3D12GraphicsCommandList* commandList,
-                      const CullConstants& constants,
-                      D3D12_GPU_VIRTUAL_ADDRESS objects,
-                      D3D12_GPU_VIRTUAL_ADDRESS visible,
-                      D3D12_GPU_VIRTUAL_ADDRESS counter,
-                      D3D12_GPU_VIRTUAL_ADDRESS arguments) const noexcept;
+        // Binds the whole culling state - root signature, constants, the CBV, the
+        // pyramid table and every buffer - so the four dispatches below share one
+        // binding path. `hiZTable` comes from HiZPyramid::SrvSlot()'s GPU handle.
+        void Bind(ID3D12GraphicsCommandList* commandList,
+                  const CullConstants& constants,
+                  D3D12_GPU_VIRTUAL_ADDRESS frameConstants,
+                  D3D12_GPU_DESCRIPTOR_HANDLE hiZTable,
+                  D3D12_GPU_VIRTUAL_ADDRESS objects,
+                  D3D12_GPU_VIRTUAL_ADDRESS visiblePhase1,
+                  D3D12_GPU_VIRTUAL_ADDRESS candidates,
+                  D3D12_GPU_VIRTUAL_ADDRESS visiblePhase2,
+                  D3D12_GPU_VIRTUAL_ADDRESS counters,
+                  D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase1,
+                  D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase2) const noexcept;
+
+        // Phase 1: the frustum + previous-frame occlusion test.
+        void DispatchPhase1(ID3D12GraphicsCommandList* commandList, u32 objectCount) const noexcept;
+
+        // Writes the phase-1 draw arguments. A separate dispatch, so every culling
+        // thread has finished before the count is turned into arguments.
+        void BuildArgumentsPhase1(ID3D12GraphicsCommandList* commandList) const noexcept;
+
+        // Phase 2: re-tests the candidate list against this frame's pyramid.
+        void DispatchPhase2(ID3D12GraphicsCommandList* commandList,
+                            u32 candidateCapacity) const noexcept;
+
+        void BuildArgumentsPhase2(ID3D12GraphicsCommandList* commandList) const noexcept;
 
         // ceil(objectCount / kThreadGroupSize), clamped to the D3D12 limit.
         static u32 GroupCount(u32 objectCount) noexcept;
 
     private:
         ID3D12RootSignature* m_RootSignature = nullptr;
-        ID3D12PipelineState* m_PipelineState = nullptr;            // Cull.cs       (CSMain)
-        ID3D12PipelineState* m_ArgumentsPipelineState = nullptr;    // CullArgs.cs   (BuildArguments)
-        Step                 m_LastStep = Step::None;
-        long                 m_LastResult = 0;
-        char                 m_LastError[kMaxErrorText] = {};
+
+        ID3D12PipelineState* m_Phase1PipelineState = nullptr;            // Cull.hlsl: CullPhase1
+        ID3D12PipelineState* m_Phase1ArgumentsPipelineState = nullptr;   // BuildArgumentsPhase1
+        ID3D12PipelineState* m_Phase2PipelineState = nullptr;            // CullPhase2
+        ID3D12PipelineState* m_Phase2ArgumentsPipelineState = nullptr;   // BuildArgumentsPhase2
+
+        Step m_LastStep = Step::None;
+        long m_LastResult = 0;
+        char m_LastError[kMaxErrorText] = {};
     };
 
     static_assert(sizeof(CullConstants) == (CullPipeline::kRootConstantCount * 4u),
-                  "CullConstants must be exactly the 28 DWORDs the root signature exposes");
+                  "CullConstants must be exactly the 32 DWORDs the root signature exposes");
+    static_assert((sizeof(CullFrameConstants) % 16u) == 0u,
+                  "CullFrameConstants is a constant buffer: its size must be a multiple of 16");
 }

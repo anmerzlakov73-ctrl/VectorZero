@@ -278,7 +278,11 @@ namespace VZ
             desc.Height = height;
             desc.DepthOrArraySize = 1;
             desc.MipLevels = 1;
-            desc.Format = DXGI_FORMAT_D32_FLOAT;
+            // Typeless, not D32_FLOAT: the Hi-Z pass reads the depth buffer as a
+            // shader resource, and a D32_FLOAT resource cannot be cast to R32_FLOAT
+            // by a view. The DSV and the PSO still use D32_FLOAT, so nothing about
+            // the depth test changes.
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
             desc.SampleDesc.Count = 1;
             desc.SampleDesc.Quality = 0;
             desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -289,8 +293,8 @@ namespace VZ
             clearValue.DepthStencil.Depth = 1.0f;
             clearValue.DepthStencil.Stencil = 0;
 
-            // Created already in DEPTH_WRITE: the buffer is written every frame and
-            // never read as a texture, so it needs no transition at all.
+            // Created already in DEPTH_WRITE: the buffer is written every frame, and
+            // the one reader (the Hi-Z mip-0 copy) transitions it explicitly.
             if (FAILED(device->CreateCommittedResource(&heap,
                                                        D3D12_HEAP_FLAG_NONE,
                                                        &desc,

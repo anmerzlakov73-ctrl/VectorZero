@@ -1,35 +1,50 @@
 // -----------------------------------------------------------------------------
-// Cull.hlsl - GPU frustum culling for the whole scene, in one dispatch.
+// Cull.hlsl - GPU frustum and hierarchical-depth occlusion culling, two phases.
 //
-// 10 000 objects live in a structured array of camera-relative records. Each
-// thread tests one object's bounding sphere against the six frustum planes, and a
-// survivor atomically appends its index to the visible list.
+// Phase 1 (CullPhase1) runs against the *previous* frame's depth pyramid and the
+// previous frame's view-projection. Every object is tested against the six
+// frustum planes first; a survivor that the pyramid proves to be behind already
+// drawn geometry is parked in the candidate list instead of the visible list.
+// BuildArgumentsPhase1 turns the phase-1 count into D3D12_DRAW_ARGUMENTS.
 //
-// BuildArguments then turns the counter into D3D12_DRAW_ARGUMENTS for the mesh
-// pass: VertexCountPerInstance = 36 (the unit cube), InstanceCount = the number of
-// objects that survived. The runtime hands that memory straight to ExecuteIndirect,
-// so the CPU never learns how many objects are visible: one dispatch in, one
-// indirect draw out, no readback, no stall.
+// The frame then draws the phase-1 list, rebuilds the pyramid from the depth it
+// just wrote (BuildHiZ.hlsl), and phase 2 (CullPhase2) re-tests *only the
+// candidates* against that new pyramid with the current view-projection. Anything
+// that turned out to be visible after all is appended to the phase-2 list and
+// drawn by the second ExecuteIndirect. That is what removes the classic Hi-Z
+// artefact: an object that pops out from behind a wall during a fast camera turn
+// is drawn in the same frame, one dispatch later, instead of one frame late.
 //
-// Bindings are root descriptors, not heap slots: a compute pass that lives
-// entirely in the cull pipeline needs no descriptor heap at all, and root
-// descriptors work from resource binding tier 1 upwards with any shader model.
-// That is what lets the same culling shader serve both bindless variants of the
-// mesh pass.
+// Why the two phases need two different matrices, which is the part that is easy
+// to get wrong:
 //
-// Both entry points are compiled from this file by 05_AssetCooker into
-// Assets/Cooked/Shaders/Cull.cs.dxil and CullArgs.cs.dxil, both as cs_6_0.
+//   phase 1 sees the pyramid of frame N-1, so it must test with frame N-1's
+//   view-projection - the one the depth was rasterised with. Testing it with the
+//   current matrix would compare a point against a projection it was never
+//   rendered under, and objects would disappear at the screen edges.
 //
-// Why 6.0 and not 6.6: nothing in this file needs more. Root descriptors and root
-// constants are a D3D12 feature, not a shader-model one, there are no wave
-// intrinsics and no ResourceDescriptorHeap[] access. Targeting 6.0 keeps the blob
-// acceptable to every D3D12 runtime; a cs_6_6 blob is refused outright by a
-// device (or OS) that tops out lower, and the refusal is E_INVALIDARG - the same
-// code as a genuinely broken pipeline, which is a bad diagnostic to leave lying
-// around for a pass that gains nothing from it.
+//   phase 2 sees the pyramid built from frame N's own depth, so it uses frame N's
+//   matrix. Both are passed in one constant buffer (CullFrameConstants).
 //
-// Layouts are mirrored by 03_Renderer/GpuScene.h and 03_Renderer/CullPipeline.h;
-// keep them in sync.
+// Bindings: b0 root constants (scalars), b1 a root CBV (matrices + pyramid
+// metadata), one one-descriptor table at t0 for the pyramid (a texture cannot be
+// reached through a root descriptor), and root SRV/UAV descriptors for the
+// buffers - the same model the frustum-only pass used, so this shader runs on
+// both the direct-heap and the descriptor-table variants of the mesh pass.
+//
+// Counters (RWStructuredBuffer at u3) - the layout is mirrored by
+// CullPipeline::CounterIndex and read back by the smoke test's telemetry:
+//
+//   [0]  visible, phase 1 + phase 2   (what the mesh pass draws)
+//   [1]  phase-1 append index         [2]  objects that passed the frustum
+//   [3]  objects the pyramid rejected [4]  candidate append index
+//   [5]  phase-2 append index         [6]  phase-1 count, resolved
+//
+// All four entry points are compiled from this file by 05_AssetCooker as cs_6_0:
+// no wave intrinsics, no heap indexing, nothing a 6.0 target cannot express.
+//
+// Layouts are mirrored by 03_Renderer/CullPipeline.h and GpuScene.h; keep them in
+// sync.
 // -----------------------------------------------------------------------------
 
 struct GpuObject
@@ -49,24 +64,78 @@ struct DrawArguments
 };
 
 // b0: 32-bit root constants (see CullPipeline::CullConstants).
-//   6 planes * 4 floats = 24 DWORDs, plus four scalars = 28, well inside the
-//   D3D12 limit of 64 DWORDs per root parameter.
+//   6 planes * 4 floats = 24 DWORDs, plus eight scalars.
 struct CullConstants
 {
     float4 FrustumPlanes[6];    // xyz = inward normal, w = distance
     uint   ObjectCount;
     uint   VertexCount;         // vertices per object (36)
-    uint   VisibleCapacity;     // size of the visible list, as a safety clamp
-    uint   Reserved;
+    uint   Phase1Capacity;      // size of the phase-1 visible list
+    uint   Phase2Capacity;      // size of the phase-2 visible list
+    uint   CandidateCapacity;   // size of the candidate list
+    uint   Flags;               // bit 0: occlusion culling enabled
+    uint   Reserved0;
+    uint   Reserved1;
 };
 
-ConstantBuffer<CullConstants> g_Cull : register(b0);
+static const uint kFlagOcclusion = 1u;
 
-StructuredBuffer<GpuObject> g_Objects  : register(t0);   // camera-relative input
+// b1: root CBV, rewritten every frame (see CullPipeline::CullFrameConstants).
+struct CullFrame
+{
+    row_major float4x4 PrevViewProjection;  // the matrix the pyramid was built with
+    row_major float4x4 ViewProjection;      // this frame's matrix
+    float4 HiZ;                             // xy = mip 0 extent, z = mip count, w = unused
+};
 
-RWStructuredBuffer<uint>    g_Visible  : register(u0);   // compacted object indices
-RWStructuredBuffer<uint>    g_Counter  : register(u1);   // [0] = last visible count, [1] = append index
-RWStructuredBuffer<DrawArguments> g_Args : register(u2); // what ExecuteIndirect consumes
+ConstantBuffer<CullConstants> g_Cull  : register(b0);
+ConstantBuffer<CullFrame>     g_Frame : register(b1);
+
+Texture2D<float>            g_HiZ       : register(t0);   // one table descriptor, all mips
+StructuredBuffer<GpuObject> g_Objects   : register(t1);   // camera-relative input
+
+RWStructuredBuffer<uint>    g_Visible1  : register(u0);   // phase-1 survivors
+RWStructuredBuffer<uint>    g_Candidates: register(u1);   // occluded, worth a second look
+RWStructuredBuffer<uint>    g_Visible2  : register(u2);   // rescued by phase 2
+RWStructuredBuffer<uint>    g_Counters  : register(u3);   // see the header
+RWStructuredBuffer<DrawArguments> g_Args1 : register(u4);
+RWStructuredBuffer<DrawArguments> g_Args2 : register(u5);
+
+static const uint kCounterVisible      = 0u;
+static const uint kCounterAppend1      = 1u;
+static const uint kCounterFrustum      = 2u;
+static const uint kCounterOccluded     = 3u;
+static const uint kCounterCandidates   = 4u;
+static const uint kCounterAppend2      = 5u;
+static const uint kCounterPhase1Count  = 6u;
+// Diagnostic pair, read back with the rest when telemetry is requested. They exist
+// because "nothing was occluded" has two very different causes: the pyramid holds
+// no depth in these rectangles (the build or the depth buffer is wrong), or it
+// does and the object is still not behind it. Guessing between them cost several
+// CI runs; two counters answer it in one.
+static const uint kCounterHiZFarRects   = 7u;   // footprints that reached the far plane
+static const uint kCounterHiZBehind     = 8u;   // objects deeper than their footprint
+// Sums in millionths, divided by the object count on the CPU: the mean depth of
+// what the footprints see versus the mean depth of the objects themselves. If the
+// two are the same the geometry is simply not hiding anything; if the footprints
+// see the far plane the pyramid is being sampled wrong.
+static const uint kCounterHiZNearestSum = 9u;
+static const uint kCounterHiZFarthestSum = 10u;
+
+// Slack that makes a rejection harder, never easier - expressed in *metres*, then
+// converted to the depth units the pyramid stores.
+//
+// The first version used a constant 2e-4 of the depth range, which sounds tiny and
+// is in fact enormous: with near 0.1 m and far 12 km, depth = m22 + m23 / w, so
+// the whole range between 2 km and 2.1 km is about 2.4e-6. A 2e-4 bias therefore
+// demanded eight kilometres of separation, and the test rejected nothing at all -
+// the counts read 0 occluded on every frame while the pyramid was in fact correct.
+//
+// Two metres of slack keeps the float32 noise at the far plane from turning a tie
+// into a rejection, and is small enough that a building behind a 60 m wall is
+// still culled. The floor of 1e-7 is about two depth quanta near 1.0.
+static const float kOcclusionSlackMeters = 2.0f;
+static const float kOcclusionDepthFloor = 1.0e-7f;
 
 // A sphere is outside the plane when its centre is deeper than one radius behind
 // it. Planes arrive normalised, so `radius` can be added directly.
@@ -75,13 +144,8 @@ bool SphereInsidePlane(float4 plane, float3 center, float radius)
     return (dot(plane.xyz, center) + plane.w + radius) >= 0.0f;
 }
 
-[numthreads(64, 1, 1)]
-void CSMain(uint3 threadId : SV_DispatchThreadID)
+bool FrustumVisible(const GpuObject object)
 {
-    if (threadId.x >= g_Cull.ObjectCount) return;
-
-    const GpuObject object = g_Objects[threadId.x];
-
     // Reject as soon as one plane proves the sphere is outside: the common case
     // for a camera looking at a small part of a ten-kilometre field is failing on
     // the first or second plane, so the early out matters.
@@ -90,37 +154,212 @@ void CSMain(uint3 threadId : SV_DispatchThreadID)
     {
         if (!SphereInsidePlane(g_Cull.FrustumPlanes[planeIndex], object.Center, object.Radius))
         {
-            return;
+            return false;
         }
+    }
+    return true;
+}
+
+// True when the pyramid proves the sphere is completely behind what was drawn.
+//
+// The test is conservative by construction: it takes the *farthest* surface over
+// the whole screen rectangle the sphere covers (four taps at a mip whose texel is
+// about that size), and rejects only when the sphere's *nearest* depth is still
+// beyond it. A false "visible" costs one draw; a false "occluded" would be a hole
+// in the picture, so every approximation in this function leans that way.
+bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection,
+                   out float farthestOut, out float nearestOut)
+{
+    farthestOut = -1.0f;
+    nearestOut = -1.0f;
+
+    const float4 clip = mul(viewProjection, float4(center, 1.0f));
+    if (clip.w <= 0.0f) return false;                     // at or behind the camera
+
+    const float nearDistance = clip.w - radius;
+    if (nearDistance <= 1.0f) return false;               // touches the near plane
+
+    // A standard perspective matrix gives clip.z = A * w + B with the view-space
+    // distance w in clip.w, so ndc.z = A + B / w. Both constants have to come out of
+    // the matrix, because the near/far pair is the camera's business and duplicating
+    // it here is how the two drift apart.
+    //
+    // B is row 2, column 3 of the view-projection: the view matrix is affine, so it
+    // leaves the constant column alone. A is *not* row 2, column 2 - that element is
+    // A multiplied by the view's z row (row 3), which is 1 only while the camera
+    // looks straight down the world axis. A pitched camera folds cos(pitch) into it:
+    // the previous version read 0.9439 where the depth range needed 1.0000 and
+    // compared objects at depth 0.9999 against it, so nothing was ever occluded and
+    // the whole pass silently did nothing. Row 2 is exactly A times row 3 for the
+    // rotated matrix, so projecting one onto the other recovers A for any camera.
+    const float3 depthRow = float3(viewProjection._m20, viewProjection._m21, viewProjection._m22);
+    const float3 wRow = float3(viewProjection._m30, viewProjection._m31, viewProjection._m32);
+    const float wRowLengthSquared = dot(wRow, wRow);
+    const float depthScale = (wRowLengthSquared > 1.0e-12f)
+                                 ? (dot(depthRow, wRow) / wRowLengthSquared)
+                                 : viewProjection._m22;
+    const float depthBias = viewProjection._m23;
+    const float nearestDepth = depthScale + (depthBias / nearDistance);
+    if (nearestDepth <= 0.0f) return false;               // in front of the near plane
+
+    const float2 ndc = clip.xy / clip.w;
+    const float2 radiusNdc = float2(abs(radius * viewProjection._m00),
+                                    abs(radius * viewProjection._m11)) / clip.w;
+
+    const float2 minNdc = ndc - radiusNdc;
+    const float2 maxNdc = ndc + radiusNdc;
+    if ((maxNdc.x < -1.0f) || (minNdc.x > 1.0f) || (maxNdc.y < -1.0f) || (minNdc.y > 1.0f))
+    {
+        return false;                                     // off screen: not ours to cull
+    }
+
+    // NDC y grows upwards; texture row 0 is the *top* row. Mirroring y is what makes
+    // the footprint land on the object instead of on the sky above it - the first
+    // version forgot, and every tap was taken from the wrong half of the screen, so
+    // the maximum was almost always the far plane and nothing was ever culled.
+    const float2 baseExtent = g_Frame.HiZ.xy;
+    const float2 uvMin = float2(saturate(minNdc.x * 0.5f + 0.5f), saturate(0.5f - maxNdc.y * 0.5f));
+    const float2 uvMax = float2(saturate(maxNdc.x * 0.5f + 0.5f), saturate(0.5f - minNdc.y * 0.5f));
+    const float2 rectMin = uvMin * baseExtent;
+    const float2 rectMax = uvMax * baseExtent;
+
+    // Pick the mip whose texel is about as large as the rectangle: one tap then
+    // covers everything the sphere can touch, and the tap is already a maximum.
+    const float2 rectSize = max(rectMax - rectMin, float2(1.0f, 1.0f));
+    const float mipLevel = clamp(ceil(log2(max(rectSize.x, rectSize.y))), 0.0f,
+                                 max(g_Frame.HiZ.z - 1.0f, 0.0f));
+    const uint mip = (uint)mipLevel;
+
+    const float2 mipScale = exp2(-mipLevel);
+    const int2 mipExtent = int2(max(int2(baseExtent * mipScale), int2(1, 1)));
+    const int maxX = mipExtent.x - 1;
+    const int maxY = mipExtent.y - 1;
+
+    const int2 low = clamp(int2(floor(rectMin * mipScale)), int2(0, 0), int2(maxX, maxY));
+    const int2 high = clamp(int2(ceil(rectMax * mipScale)) - 1, int2(0, 0), int2(maxX, maxY));
+
+    float farthest = g_HiZ.Load(int3(low.x, low.y, mip));
+    farthest = max(farthest, g_HiZ.Load(int3(high.x, low.y, mip)));
+    farthest = max(farthest, g_HiZ.Load(int3(low.x, high.y, mip)));
+    farthest = max(farthest, g_HiZ.Load(int3(high.x, high.y, mip)));
+
+    // Depth per metre at this distance: d(depth)/dw = -m23 / w^2, evaluated at the
+    // sphere's near point so the slack can only grow with distance, never shrink.
+    const float depthPerMeter = abs(depthBias) / (nearDistance * nearDistance);
+    const float slack = max(depthPerMeter * kOcclusionSlackMeters, kOcclusionDepthFloor);
+
+    farthestOut = farthest;
+    nearestOut = nearestDepth;
+
+    return nearestDepth > (farthest + slack);
+}
+
+// ---- phase 1 ----------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void CullPhase1(uint3 threadId : SV_DispatchThreadID)
+{
+    if (threadId.x >= g_Cull.ObjectCount) return;
+
+    const GpuObject object = g_Objects[threadId.x];
+    if (!FrustumVisible(object)) return;
+
+    InterlockedAdd(g_Counters[kCounterFrustum], 1u);
+
+    float farthest = -1.0f;
+    float nearest = -1.0f;
+    const bool occluded =
+        ((g_Cull.Flags & kFlagOcclusion) != 0u) &&
+        OccludedByHiZ(object.Center, object.Radius, g_Frame.PrevViewProjection, farthest, nearest);
+
+    if ((g_Cull.Flags & kFlagOcclusion) != 0u)
+    {
+        if (farthest >= 0.99999f) InterlockedAdd(g_Counters[kCounterHiZFarRects], 1u);
+        if ((farthest >= 0.0f) && (nearest > farthest)) InterlockedAdd(g_Counters[kCounterHiZBehind], 1u);
+        if (nearest > 0.0f)
+        {
+            InterlockedAdd(g_Counters[kCounterHiZNearestSum], (uint)(nearest * 1000000.0f));
+            InterlockedAdd(g_Counters[kCounterHiZFarthestSum], (uint)(max(farthest, 0.0f) * 1000000.0f));
+        }
+    }
+
+    if (occluded)
+    {
+        InterlockedAdd(g_Counters[kCounterOccluded], 1u);
+
+        uint candidateSlot;
+        InterlockedAdd(g_Counters[kCounterCandidates], 1u, candidateSlot);
+        if (candidateSlot < g_Cull.CandidateCapacity)
+        {
+            g_Candidates[candidateSlot] = threadId.x;
+        }
+        return;
     }
 
     // Atomic append: the slot in the compacted list becomes SV_InstanceID.
     uint slot;
-    InterlockedAdd(g_Counter[1], 1u, slot);
-    if (slot < g_Cull.VisibleCapacity)
+    InterlockedAdd(g_Counters[kCounterAppend1], 1u, slot);
+    if (slot < g_Cull.Phase1Capacity)
     {
-        g_Visible[slot] = threadId.x;
+        g_Visible1[slot] = threadId.x;
     }
 }
 
 // A separate dispatch, so every culling thread has already finished: the draw
 // arguments are derived from the final counter value, not from a race.
 [numthreads(1, 1, 1)]
-void BuildArguments(uint3 threadId : SV_DispatchThreadID)
+void BuildArgumentsPhase1(uint3 threadId : SV_DispatchThreadID)
 {
     if ((threadId.x != 0u) || (threadId.y != 0u) || (threadId.z != 0u)) return;
 
-    const uint visibleCount = min(g_Counter[1], g_Cull.VisibleCapacity);
+    const uint count = min(g_Counters[kCounterAppend1], g_Cull.Phase1Capacity);
+    g_Counters[kCounterPhase1Count] = count;
 
     DrawArguments output;
     output.VertexCountPerInstance = g_Cull.VertexCount;
-    output.InstanceCount = visibleCount;      // everything the culling pass kept
+    output.InstanceCount = count;
     output.StartVertexLocation = 0;
     output.StartInstanceLocation = 0;
-    g_Args[0] = output;
+    g_Args1[0] = output;
+}
 
-    // Hand the count to the telemetry readback, and reset the append index so the
-    // next frame starts from an empty list without a second CPU-side clear.
-    g_Counter[0] = visibleCount;
-    g_Counter[1] = 0u;
+// ---- phase 2 ----------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void CullPhase2(uint3 threadId : SV_DispatchThreadID)
+{
+    const uint candidateCount = min(g_Counters[kCounterCandidates], g_Cull.CandidateCapacity);
+    if (threadId.x >= candidateCount) return;
+
+    const uint objectIndex = g_Candidates[threadId.x];
+    const GpuObject object = g_Objects[objectIndex];
+
+    // Same test, new pyramid, current matrix: only what is *still* hidden stays
+    // hidden, and everything else is drawn later in this very frame.
+    float farthest = -1.0f;
+    float nearest = -1.0f;
+    if (OccludedByHiZ(object.Center, object.Radius, g_Frame.ViewProjection, farthest, nearest)) return;
+
+    uint slot;
+    InterlockedAdd(g_Counters[kCounterAppend2], 1u, slot);
+    if (slot < g_Cull.Phase2Capacity)
+    {
+        g_Visible2[slot] = objectIndex;
+    }
+}
+
+[numthreads(1, 1, 1)]
+void BuildArgumentsPhase2(uint3 threadId : SV_DispatchThreadID)
+{
+    if ((threadId.x != 0u) || (threadId.y != 0u) || (threadId.z != 0u)) return;
+
+    const uint count = min(g_Counters[kCounterAppend2], g_Cull.Phase2Capacity);
+
+    DrawArguments output;
+    output.VertexCountPerInstance = g_Cull.VertexCount;
+    output.InstanceCount = count;
+    output.StartVertexLocation = 0;
+    output.StartInstanceLocation = 0;
+    g_Args2[0] = output;
+
+    // The number the telemetry readback reports: everything the two draws cover.
+    g_Counters[kCounterVisible] = g_Counters[kCounterPhase1Count] + count;
 }

@@ -170,7 +170,8 @@ namespace VZ
             ID3D12Fence*            m_Fence = nullptr;
             void*                   m_FenceEvent = nullptr;      // HANDLE
 
-            // Depth target, kept in DEPTH_WRITE for the swap chain's lifetime so
+            // Depth target (R32_TYPELESS, so the Hi-Z pass can view it as an SRV),
+            // kept in DEPTH_WRITE except while the pyramid is copied out, so
             // no per-frame barrier is needed for it.
             ID3D12Resource*         m_DepthBuffer = nullptr;
             ID3D12DescriptorHeap*   m_DsvHeap = nullptr;

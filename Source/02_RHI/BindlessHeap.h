@@ -84,6 +84,20 @@ namespace VZ
             // resource can own both an SRV and a UAV slot.
             u32 CreateRawBufferUav(const GpuBuffer& buffer) noexcept;
 
+            // Texture views. The hierarchical depth pyramid needs three shapes of
+            // descriptor: one SRV over a whole mip chain (the culling pass samples
+            // any level through Texture2D::Load), one UAV per mip (the build writes
+            // them one level at a time), and an SRV over the depth buffer for the
+            // mip-0 copy. A texture cannot be reached through a root descriptor, so
+            // these slots are the only way a compute pass can see one.
+            u32 CreateTextureSrv(ID3D12Resource* resource, DXGI_FORMAT format,
+                                 u32 mostDetailedMip, u32 mipLevels) noexcept;
+            u32 CreateTextureUav(ID3D12Resource* resource, DXGI_FORMAT format, u32 mipSlice) noexcept;
+
+            // Rewrites an existing SRV slot in place: the depth buffer is recreated
+            // when the client area changes, and the slot number must stay valid.
+            void UpdateTextureSrv(u32 slot, ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
+
             // Handles of an existing slot. A clear needs one of each: the GPU handle
             // identifies the view inside a shader-visible heap, the CPU handle is
             // where the view itself lives.

@@ -281,6 +281,65 @@ namespace
         }
     }
 
+    // "#RRGGBB" of one captured pixel, so a flat frame names its own colour.
+    void AppendHexColor(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length,
+                        const VZ::u8* pixel) noexcept
+    {
+        static const wchar_t kDigits[] = L"0123456789abcdef";
+        AppendText(buffer, capacity, length, L"#");
+        for (VZ::u32 channel = 0; channel < 3u; ++channel)
+        {
+            const VZ::u8 value = (pixel != nullptr) ? pixel[channel] : 0u;
+            wchar_t pair[3] = { kDigits[(value >> 4u) & 0x0Fu], kDigits[value & 0x0Fu], L'\0' };
+            AppendText(buffer, capacity, length, pair);
+        }
+    }
+
+    // One line for everything the GPU decided, written by whoever asks for it.
+    //
+    // The smoke report and the `--frames` run have to produce byte-identical text,
+    // so the four two-phase numbers live in exactly one place: how many objects the
+    // frustum kept, how many of those the previous frame's pyramid proved hidden,
+    // how many phase 2 had to rescue once this frame's depth existed, and how many
+    // indirect draws the two lists turned into.
+    void WriteCullLine(const VZ::DemoRenderer& renderer, const wchar_t* prefix) noexcept
+    {
+        wchar_t line[256] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 256, length, prefix);
+        AppendUnsigned(line, 256, length, renderer.VisibleCount());
+        AppendText(line, 256, length, L" of ");
+        AppendUnsigned(line, 256, length, renderer.ObjectCount());
+        AppendText(line, 256, length, L" objects visible, ");
+        AppendUnsigned(line, 256, length, renderer.IndirectDrawCount());
+        AppendText(line, 256, length, L" indirect draws | ");
+        AppendUnsigned(line, 256, length, renderer.FrustumPassedCount());
+        AppendText(line, 256, length, L" passed the frustum | ");
+        AppendUnsigned(line, 256, length, renderer.OccludedCount());
+        AppendText(line, 256, length, L" occluded by Hi-Z | ");
+        AppendUnsigned(line, 256, length, renderer.RescuedCount());
+        AppendText(line, 256, length, L" rescued by phase 2 | flags ");
+        AppendUnsigned(line, 256, length, renderer.LastCullFlags());
+        AppendText(line, 256, length, L" | hi-z: ");
+        AppendUnsigned(line, 256, length, renderer.HiZDepthRectCount());
+        AppendText(line, 256, length, L" footprints reaching the far plane, ");
+        AppendUnsigned(line, 256, length, renderer.HiZBehindCount());
+        AppendText(line, 256, length, L" behind | mean nearest/farthest (1e-6): ");
+        AppendUnsigned(line, 256, length,
+                       (renderer.FrustumPassedCount() > 0u)
+                           ? (renderer.HiZNearestSum() / renderer.FrustumPassedCount())
+                           : 0u);
+        AppendText(line, 256, length, L"/");
+        AppendUnsigned(line, 256, length,
+                       (renderer.FrustumPassedCount() > 0u)
+                           ? (renderer.HiZFarthestSum() / renderer.FrustumPassedCount())
+                           : 0u);
+        if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
+        if (renderer.CullFrozen()) AppendText(line, 256, length, L" | cull frozen");
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+    }
+
     // Reports a startup/render failure: always to the debugger, and as a message
     // box in the interactive run.
     void ReportFatal(const wchar_t* stage,
@@ -648,13 +707,18 @@ int WINAPI wWinMain(
     // The camera's starting point is also the world's starting point, so the first
     // streamed square is the one the first frame draws.
     //
-    // 45 m above a 10 km field: high enough to read the settlements, low enough that
-    // the towers still have height. 60 m/s is a comfortable walk; Shift multiplies it
-    // by 15, which is 900 m/s - fast enough to cross a chunk every 0.28 s, i.e. fast
-    // enough to see streaming work instead of reading about it.
+    // 110 m above a 10 km field: above every wall in it (they top out around 90 m
+    // including the terrain under them), so the first frame is a landscape of walls
+    // and settlements instead of the inside of one 60 m slab. The pitch looks down
+    // over the wall rows - which is also the angle at which they hide what stands
+    // behind them, i.e. the angle the Hi-Z test is measured at.
+    //
+    // 60 m/s is a comfortable walk; Shift multiplies it by 15, which is 900 m/s -
+    // fast enough to cross a chunk every 0.28 s, i.e. fast enough to see streaming
+    // work instead of reading about it.
     VZ::RenderCameraDesc cameraDesc;
-    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 45.0, -900.0);
-    cameraDesc.Pitch = -0.12f;                  // angled slightly down at the field
+    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 110.0, -900.0);
+    cameraDesc.Pitch = -0.35f;                  // looking down over the wall rows
     cameraDesc.MoveSpeed = 60.0f;               // metres per second
     cameraDesc.FastMultiplier = 15.0f;          // Shift: 900 m/s, a chunk every 0.28 s
     cameraDesc.FarZ = 12000.0f;
@@ -1002,6 +1066,8 @@ int WINAPI wWinMain(
 
     const f32 clearColor[4] = { 0.04f, 0.05f, 0.07f, 1.0f };   // dark blue-grey
     VZ::u32 framesPresented = 0;
+    VZ::u32 baselineDrawn = 0;      // coverage of the first frame (occlusion off)
+    VZ::u32 baselineTotal = 0;
     bool presented = true;
 
     // An automated run asks for the visible count once: it costs a readback and a
@@ -1027,6 +1093,28 @@ int WINAPI wWinMain(
 
         // --- camera: WASD/QE + Raw Input mouse look ---
         camera.Update(input, deltaSeconds);
+
+        // --- debug keys: occlusion culling and a frozen cull -------------------
+        //
+        // 'O' turns the Hi-Z test off and on. With it off the frame still runs the
+        // same two phases, so the difference on screen is exactly what the pyramid
+        // removed - which is the only honest way to look at a culling bug.
+        //
+        // 'F' freezes the decision *and* the object array it was taken on: the frame
+        // keeps drawing that exact set while the camera flies on, so the culled
+        // geometry shows up as empty space behind the walls. It is a debug view, not
+        // a game feature; pressing it again resumes live culling on the next frame.
+        if (input.WasPressed(VZ::Key::O))
+        {
+            const bool enabled = renderer->ToggleOcclusion();
+            VZ::StartupTrace::Write(enabled ? L"occlusion: on\n" : L"occlusion: off\n");
+        }
+
+        if (input.WasPressed(VZ::Key::F))
+        {
+            const bool frozen = renderer->ToggleCullFrozen();
+            VZ::StartupTrace::Write(frozen ? L"cull: frozen\n" : L"cull: live\n");
+        }
 
         // --- world: stream the square, then rebase the live entities -----------
         //
@@ -1066,6 +1154,46 @@ int WINAPI wWinMain(
             break;
         }
 
+        // --- what the GPU is about to be handed ------------------------------
+        //
+        // A frame that fills the viewport with one flat colour has two possible
+        // causes: the geometry is wrong (a scale of kilometres), or the draw reads
+        // the wrong buffer. The numbers below separate them, and the smoke run is
+        // the only place they are cheap enough to print.
+        if (options.SmokeTest && (framesPresented == 0u))
+        {
+            VZ::f32 maxScale = 0.0f;
+            VZ::f32 maxRadius = 0.0f;
+            VZ::u32 giants = 0;
+            for (VZ::u32 index = 0; index < instanceCount; ++index)
+            {
+                const VZ::WorldRenderInstance& instance = instances[index];
+                if (instance.Scale > maxScale) maxScale = instance.Scale;
+                if (instance.Radius > maxRadius) maxRadius = instance.Radius;
+                if (instance.Scale > 200.0f) ++giants;
+            }
+
+            wchar_t line[192] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 192, length, L"objects: ");
+            AppendUnsigned(line, 192, length, instanceCount);
+            AppendText(line, 192, length, L" | max half-extent ");
+            AppendFixed2(line, 192, length, maxScale);
+            AppendText(line, 192, length, L" m | max radius ");
+            AppendFixed2(line, 192, length, maxRadius);
+            AppendText(line, 192, length, L" m | larger than 200 m: ");
+            AppendUnsigned(line, 192, length, giants);
+            AppendText(line, 192, length, L" | first centre (");
+            AppendFixed2(line, 192, length, instances[0].Center[0]);
+            AppendText(line, 192, length, L", ");
+            AppendFixed2(line, 192, length, instances[0].Center[1]);
+            AppendText(line, 192, length, L", ");
+            AppendFixed2(line, 192, length, instances[0].Center[2]);
+            AppendText(line, 192, length, L")");
+            VZ::StartupTrace::Write(line);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
         // --- GPU-driven frame: culling dispatch + one indirect draw ---
         // The automated run captures its frame and inspects it: with back-face
         // culling enabled a winding mistake draws nothing at all, and with GPU-side
@@ -1080,7 +1208,16 @@ int WINAPI wWinMain(
                                     ((framesPresented + 1u) >= options.SmokeFrameCount);
         if (lastSmokeFrame && !captureThisFrame) renderer->RequestStats();
 
-        if (!renderer->RenderFrame(camera, clearColor, captureThisFrame))
+        // The last frame of a multi-frame run is captured too, and that capture is
+        // the proof that the occlusion pass is *conservative*: frame one is drawn
+        // with occlusion off (no pyramid exists yet), the last one with it on, and
+        // correct culling removes geometry nobody can see - so the two pictures must
+        // cover the same pixels. A drop means the Hi-Z test rejected something that
+        // was visible, which is the one failure mode a visible-count cannot show.
+        const bool captureLastFrame = options.SmokeTest && lastSmokeFrame && !captureThisFrame;
+        const bool captureAnyFrame = captureThisFrame || captureLastFrame;
+
+        if (!renderer->RenderFrame(camera, clearColor, captureAnyFrame))
         {
             // The old code broke out of the loop and said nothing, so "the window
             // went black after a second" arrived here as a screenshot instead of a
@@ -1124,22 +1261,65 @@ int WINAPI wWinMain(
             VZ::StartupTrace::Write(L"\n");
         }
 
-        if (captureThisFrame)
+        if (captureAnyFrame)
         {
-            if (renderer->StatsAvailable())
+            // The GPU decided this: the CPU never read the draw count to draw. The
+            // four numbers are the story of the frame - how many objects survived the
+            // frustum, how many of those the *previous* frame's pyramid proved hidden,
+            // how many of those phase 2 had to rescue once this frame's depth existed,
+            // and how many indirect draws the two lists became.
+            if (captureThisFrame && renderer->StatsAvailable())
             {
-                // The GPU decided this: the CPU never read the draw count to draw.
-                wchar_t cullLine[96] = {};
-                VZ::u32 cullLength = 0;
-                AppendText(cullLine, 96, cullLength, L"cull: ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer->VisibleCount());
-                AppendText(cullLine, 96, cullLength, L" of ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer->ObjectCount());
-                AppendText(cullLine, 96, cullLength, L" objects visible, ");
-                AppendUnsigned(cullLine, 96, cullLength, renderer->IndirectDrawCount());
-                AppendText(cullLine, 96, cullLength, L" indirect draw");
-                VZ::StartupTrace::Write(cullLine);
+                WriteCullLine(*renderer, L"cull: ");
+
+                // The head of the GPU's visible list: the indices the vertex shader
+                // will turn into objects. A list of zeros draws object 0 for every
+                // instance and fills the screen with one colour, which is exactly
+                // what a bindless slot mix-up looks like from the outside.
+                const VZ::u32* const probe = renderer->VisibleProbe();
+                wchar_t listLine[256] = {};
+                VZ::u32 listLength = 0;
+                AppendText(listLine, 256, listLength, L"cull list: ");
+                for (VZ::u32 index = 0; index < 8u; ++index)
+                {
+                    if (index != 0u) AppendText(listLine, 256, listLength, L",");
+                    AppendUnsigned(listLine, 256, listLength, probe[index]);
+                }
+                AppendText(listLine, 256, listLength, L" | object 0: centre ");
+                AppendFixed2(listLine, 256, listLength, instances[0].Center[0]);
+                AppendText(listLine, 256, listLength, L", ");
+                AppendFixed2(listLine, 256, listLength, instances[0].Center[2]);
+                AppendText(listLine, 256, listLength, L" | half-extent ");
+                AppendFixed2(listLine, 256, listLength, instances[0].Scale);
+                VZ::StartupTrace::Write(listLine);
                 VZ::StartupTrace::Write(L"\n");
+
+                // Sixteen depths from the middle row of the screen, in millionths:
+                // 1000000 means "the far plane", i.e. nothing was drawn there. If the
+                // pyramid is all far while the depth buffer is not, the build is
+                // wrong; if both are far, the draws never wrote depth at all.
+                {
+                    const VZ::f32* const pyramidDepth = renderer->PyramidProbe();
+                    const VZ::f32* const sceneDepth = renderer->DepthProbe();
+                    wchar_t probeLine[224] = {};
+                    VZ::u32 probeLength = 0;
+                    AppendText(probeLine, 224, probeLength, L"depth probe: pyramid ");
+                    for (VZ::u32 index = 0; index < 4u; ++index)
+                    {
+                        if (index != 0u) AppendText(probeLine, 224, probeLength, L",");
+                        AppendUnsigned(probeLine, 224, probeLength,
+                                       static_cast<VZ::u32>(pyramidDepth[index] * 1000000.0f));
+                    }
+                    AppendText(probeLine, 224, probeLength, L" | depth buffer ");
+                    for (VZ::u32 index = 0; index < 4u; ++index)
+                    {
+                        if (index != 0u) AppendText(probeLine, 224, probeLength, L",");
+                        AppendUnsigned(probeLine, 224, probeLength,
+                                       static_cast<VZ::u32>(sceneDepth[index] * 1000000.0f));
+                    }
+                    VZ::StartupTrace::Write(probeLine);
+                    VZ::StartupTrace::Write(L"\n");
+                }
             }
 
             if (!renderer->ImageCaptured())
@@ -1152,7 +1332,7 @@ int WINAPI wWinMain(
                 const VZ::u32 drawn = renderer->NonClearPixelCount();
                 const VZ::u32 percent = (total > 0u) ? ((drawn * 100u) / total) : 0u;
 
-                VZ::StartupTrace::Write(L"image: ");
+                VZ::StartupTrace::Write(captureThisFrame ? L"image: " : L"image(last): ");
                 {
                     wchar_t numbers[64] = {};
                     VZ::u32 length = 0;
@@ -1166,14 +1346,93 @@ int WINAPI wWinMain(
                 }
                 VZ::StartupTrace::Write(L"\n");
 
-                // Zero drawn pixels means the draw was culled away (or never
-                // reached the screen); almost nothing left untouched means we drew
-                // over the whole window, which a 2-unit cube cannot do.
-                if ((drawn == 0u) || (percent > 95u))
+                // An empty frame is still the unambiguous failure it always was: a
+                // winding mistake, a bad plane or a lost draw leaves the clear colour
+                // everywhere. Full coverage, on the other hand, is now the *expected*
+                // result - the streamed world has towers on the horizon and a ground
+                // plane under the camera, so a single cube's "it must not fill the
+                // viewport" rule would fail a correct frame. What separates a real
+                // picture from a flat one is shading: a clear colour is one shade, a
+                // shader-lit world is hundreds.
+                const VZ::u32 shades = renderer->DistinctColorCount();
                 {
-                    VZ::StartupTrace::Write(drawn == 0u
-                                                ? L"image: nothing was drawn - everything was culled\n"
-                                                : L"image: the whole viewport changed - not the cube\n");
+                    wchar_t detail[64] = {};
+                    VZ::u32 detailLength = 0;
+                    AppendUnsigned(detail, 64, detailLength, shades);
+                    AppendText(detail, 64, detailLength, L" distinct shades");
+                    VZ::StartupTrace::Write(L"image: ");
+                    VZ::StartupTrace::Write(detail);
+                    VZ::StartupTrace::Write(L"\n");
+                }
+
+                {
+                    // The colour samples ride in the trace: a flat frame that names
+                    // its own colour is diagnosable from an annotation, a percentage
+                    // is not.
+                    const VZ::u8* const samples = renderer->SamplePixels();
+                    wchar_t colours[160] = {};
+                    VZ::u32 coloursLength = 0;
+                    AppendText(colours, 160, coloursLength, L"image: corners ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 0);
+                    AppendText(colours, 160, coloursLength, L" ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 4);
+                    AppendText(colours, 160, coloursLength, L" ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 8);
+                    AppendText(colours, 160, coloursLength, L" ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 12);
+                    AppendText(colours, 160, coloursLength, L" | centre ");
+                    AppendHexColor(colours, 160, coloursLength, samples + 16);
+                    VZ::StartupTrace::Write(colours);
+                    VZ::StartupTrace::Write(L"\n");
+                }
+
+                if (drawn == 0u)
+                {
+                    VZ::StartupTrace::Write(L"image: nothing was drawn - everything was culled\n");
+                    presented = false;
+                    break;
+                }
+
+                // Frame one is the reference: it was drawn with occlusion off, so its
+                // coverage is what the frame looks like when nothing is culled.
+                if (captureThisFrame)
+                {
+                    baselineDrawn = drawn;
+                    baselineTotal = total;
+                }
+                else if ((baselineDrawn > 0u) && (baselineTotal > 0u))
+                {
+                    wchar_t compare[128] = {};
+                    VZ::u32 compareLength = 0;
+                    AppendText(compare, 128, compareLength, L"image: occlusion kept ");
+                    // 64-bit: 740 160 pixels times 10 000 is past 2^32, and the
+                    // first version wrapped there and reported "2041 per 10 000".
+                    AppendUnsigned(compare, 128, compareLength,
+                                   static_cast<VZ::u32>((static_cast<VZ::u64>(drawn) * 10000u) /
+                                                        baselineDrawn));
+                    AppendText(compare, 128, compareLength,
+                               L" per 10 000 pixels of the reference frame");
+                    VZ::StartupTrace::Write(compare);
+                    VZ::StartupTrace::Write(L"\n");
+
+                    // Anything below 98% means the pyramid rejected geometry that
+                    // was on screen. 2% is the tolerance for the camera having moved
+                    // a few centimetres between the two frames.
+                    if ((static_cast<VZ::u64>(drawn) * 100u) < (static_cast<VZ::u64>(baselineDrawn) * 98u))
+                    {
+                        VZ::StartupTrace::Write(L"image: occlusion culled visible geometry - "
+                                                L"the two frames disagree\n");
+                        presented = false;
+                        break;
+                    }
+                }
+
+                if (shades < 3u)
+                {
+                    // One or two shades over the whole viewport: something is drawn,
+                    // but not a shaded scene - the draw arguments pointed at a single
+                    // flat object, or the depth state hides all but one face.
+                    VZ::StartupTrace::Write(L"image: the frame is flat - a shaded scene is not\n");
                     presented = false;
                     break;
                 }
@@ -1219,6 +1478,16 @@ int WINAPI wWinMain(
                                renderer->StatsAvailable());
             }
 
+            // The two debug modes are part of the title: a frozen frame looks like a
+            // bug otherwise, and "occlusion off" explains a visible-count jump.
+            if (refreshTitle || (framesPresented == 1u))
+            {
+                VZ::u32 titleLength = 0;
+                while ((title[titleLength] != L'\0') && (titleLength < 255u)) ++titleLength;
+                if (!renderer->OcclusionEnabled()) AppendText(title, 256, titleLength, L" | occlusion off");
+                if (renderer->CullFrozen()) AppendText(title, 256, titleLength, L" | cull frozen");
+            }
+
             if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);
 
             // The first frame's line goes into the trace as well, so a headless run
@@ -1235,15 +1504,11 @@ int WINAPI wWinMain(
         // what it decided on frame one.
         if (lastSmokeFrame && !captureThisFrame && renderer->StatsAvailable())
         {
-            wchar_t line[96] = {};
-            VZ::u32 lineLength = 0;
-            AppendText(line, 96, lineLength, L"cull(last): ");
-            AppendUnsigned(line, 96, lineLength, renderer->VisibleCount());
-            AppendText(line, 96, lineLength, L" of ");
-            AppendUnsigned(line, 96, lineLength, renderer->ObjectCount());
-            AppendText(line, 96, lineLength, L" objects visible");
-            VZ::StartupTrace::Write(line);
-            VZ::StartupTrace::Write(L"\n");
+            // This is the line a multi-frame run is judged on: by now the pyramid
+            // exists, phase 1 has actually rejected objects and phase 2 has had a
+            // chance to rescue them, so the counts are the real two-phase ones
+            // instead of the first frame's "nothing was hidden yet" zeros.
+            WriteCullLine(*renderer, L"cull(last): ");
         }
 
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
