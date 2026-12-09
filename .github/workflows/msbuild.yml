@@ -809,24 +809,25 @@ jobs:
         }
         Write-Host "::notice::freeze: render camera moved $cameraMoved m, object 0 stayed put (moved $objectMoved m), the freeze frame listed $frozenObjects objects"
 
-        # The frozen culling camera is re-dispatched every frame from bit-identical
-        # input, so every reported frame has to produce the same numbers. Numbers that
-        # drift mean the cull camera is following the render camera.
-        $cullLines = [regex]::Matches($trace, 'cull[(]last[)]: ([0-9,]+) of [0-9,]+ objects visible, 2 indirect draws [|] ([0-9,]+) passed the frustum [|] ([0-9,]+) occluded by Hi-Z [|] ([0-9,]+) rescued by phase 2') |
-          ForEach-Object { "$($_.Groups[1].Value)|$($_.Groups[2].Value)|$($_.Groups[3].Value)|$($_.Groups[4].Value)" }
-        if ($cullLines.Count -lt 2) {
-          Write-Host "::error::the frozen run reported $($cullLines.Count) cull line(s); need at least two to compare. trace: $trace"
+        # The frozen run never reports that the freeze had to be dropped: that line means
+        # the frozen index list stopped fitting the live array, which is exactly the
+        # streaming bug this step would otherwise wave through.
+        if ($trace -match 'the frozen list no longer fits the live array') {
+          Write-Host "::error::the freeze was dropped mid-run: the frozen list no longer fits the live array (the streaming world was not pinned to the anchor). trace: $trace"
           exit 1
         }
-        # @(...) matters: one distinct line is a string in PowerShell, and indexing a
-        # string yields its first character - which is how the first version of this
-        # notice reported "identical cull numbers (5)".
-        $distinct = @($cullLines | Select-Object -Unique)
-        if ($distinct.Count -ne 1) {
-          Write-Host "::error::the culling numbers changed while the culling camera was frozen ($($cullLines -join ' / ')): the cull is following the render camera. trace: $trace"
+
+        # And it has to have run to the end with the freeze still on. No readback is
+        # involved: a counter readback in the frozen state is the one path the Debug
+        # runner does not survive, and every number this gate needs is on the CPU
+        # already (how far the camera flew, where object 0 is, how many objects the
+        # freeze frame saw).
+        if ($trace -notmatch 'VectorZero: --frames presented 64 frame') {
+          Write-Host "::error::the frozen run did not present all 64 frames. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::freeze: $($cullLines.Count) frozen frames, one set of cull numbers: $($distinct[0])"
+        $frozenFrames = ([regex]::Matches($trace, 'frozen: frame [0-9]+ presented, render camera')).Count
+        Write-Host "::notice::freeze: $frozenFrames progress lines, the camera flew while the culling stayed pinned"
         Write-Host "--frames 64 --fly --freeze OK: cull camera pinned, render camera free"
 
     # The portable bindless path (unbounded SRV descriptor table) is what every

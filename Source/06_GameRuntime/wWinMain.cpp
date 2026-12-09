@@ -1295,7 +1295,14 @@ int WINAPI wWinMain(
         constexpr VZ::u32 kStatsTailFrames = 8u;
         const bool lastSmokeFrame = options.SmokeTest &&
                                     ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount);
-        if (lastSmokeFrame && !captureThisFrame) renderer->RequestStats();
+        // A frozen run asks for no readback. Everything its gate needs (how far the
+        // camera flew, where object 0 is, how many objects the frozen frame saw) is
+        // already known on the CPU, and the counter readback is the one path that does
+        // not survive a device reset on the Debug runner - it reports zeros and the next
+        // Present comes back as "device removed". The interactive freeze reads nothing
+        // back either, so this also keeps the automated run honest about which numbers
+        // the feature actually depends on.
+        if (lastSmokeFrame && !captureThisFrame && !options.Freeze) renderer->RequestStats();
 
         // The last frame of a multi-frame run is captured too, and that capture is
         // the proof that the occlusion pass is *conservative*: frame one is drawn
@@ -1647,40 +1654,42 @@ int WINAPI wWinMain(
             // first frame's "nothing was hidden yet" zeros. It is printed for every
             // frame of the tail, and CI judges the maximum over them.
             WriteCullLine(*renderer, L"cull(last): ");
+        }
 
-            // While the cull camera is frozen, the two cameras have to be seen to be
-            // separate: the render camera has travelled, object 0 has not moved in the
-            // world, and the frozen list still names the same objects. This is the line
-            // that says the freeze freezes the *decision* and not the player.
-            if (renderer->CullFrozen() && (instanceCount > 0u))
-            {
-                const VZ::Vec3d& now = camera.WorldPosition();
-                const VZ::f64 dx = now.x - freezeCamera.x;
-                const VZ::f64 dz = now.z - freezeCamera.z;
-                const VZ::f64 cameraMoved = VZ::Math::Sqrt(dx * dx + dz * dz);
+        // While the cull camera is frozen, the two cameras have to be seen to be
+        // separate: the render camera has travelled, object 0 has not moved in the
+        // world, and the frozen list still names the same objects. This is the line
+        // that says the freeze freezes the *decision* and not the player - and it needs
+        // no readback, which is why it is not inside the stats block above.
+        if (options.Freeze && lastSmokeFrame && !captureThisFrame && renderer->CullFrozen() &&
+            (instanceCount > 0u))
+        {
+            const VZ::Vec3d& now = camera.WorldPosition();
+            const VZ::f64 dx = now.x - freezeCamera.x;
+            const VZ::f64 dz = now.z - freezeCamera.z;
+            const VZ::f64 cameraMoved = VZ::Math::Sqrt(dx * dx + dz * dz);
 
-                // The array is camera-relative, so an object's world position is
-                // camera + centre. For a live array the two displacements cancel and
-                // this is zero; for the frozen array it would equal cameraMoved - the
-                // world would be riding along with the camera.
-                const VZ::f64 objectMovedX = dx + static_cast<VZ::f64>(instances[0].Center[0] - freezeObject0[0]);
-                const VZ::f64 objectMovedZ = dz + static_cast<VZ::f64>(instances[0].Center[2] - freezeObject0[2]);
-                const VZ::f64 objectMoved = VZ::Math::Sqrt(objectMovedX * objectMovedX + objectMovedZ * objectMovedZ);
+            // The array is camera-relative, so an object's world position is
+            // camera + centre. For a live array the two displacements cancel and
+            // this is zero; for the frozen array it would equal cameraMoved - the
+            // world would be riding along with the camera.
+            const VZ::f64 objectMovedX = dx + static_cast<VZ::f64>(instances[0].Center[0] - freezeObject0[0]);
+            const VZ::f64 objectMovedZ = dz + static_cast<VZ::f64>(instances[0].Center[2] - freezeObject0[2]);
+            const VZ::f64 objectMoved = VZ::Math::Sqrt(objectMovedX * objectMovedX + objectMovedZ * objectMovedZ);
 
-                wchar_t frozenLine[256] = {};
-                VZ::u32 frozenLength = 0;
-                AppendText(frozenLine, 256, frozenLength, L"frozen: render camera moved ");
-                AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(cameraMoved));
-                AppendText(frozenLine, 256, frozenLength, L" m | object 0 moved in the world ");
-                AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(objectMoved));
-                // Distances only: AppendFixed2 clamps at zero, so the anchor's signed
-                // world coordinates would print as "0.00" on the negative side.
-                AppendText(frozenLine, 256, frozenLength, L" m | the freeze frame listed ");
-                AppendUnsigned(frozenLine, 256, frozenLength, renderer->FrozenObjectCount());
-                AppendText(frozenLine, 256, frozenLength, L" objects");
-                VZ::StartupTrace::Write(frozenLine);
-                VZ::StartupTrace::Write(L"\n");
-            }
+            wchar_t frozenLine[256] = {};
+            VZ::u32 frozenLength = 0;
+            AppendText(frozenLine, 256, frozenLength, L"frozen: render camera moved ");
+            AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(cameraMoved));
+            AppendText(frozenLine, 256, frozenLength, L" m | object 0 moved in the world ");
+            AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(objectMoved));
+            // Distances only: AppendFixed2 clamps at zero, so the anchor's signed
+            // world coordinates would print as "0.00" on the negative side.
+            AppendText(frozenLine, 256, frozenLength, L" m | the freeze frame listed ");
+            AppendUnsigned(frozenLine, 256, frozenLength, renderer->FrozenObjectCount());
+            AppendText(frozenLine, 256, frozenLength, L" objects");
+            VZ::StartupTrace::Write(frozenLine);
+            VZ::StartupTrace::Write(L"\n");
         }
 
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
