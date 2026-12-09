@@ -122,11 +122,23 @@ namespace VZ
             // Root access is deliberately *not* denied to either stage: the vertex
             // shader reads b0 and b1, and DENY_VERTEX_SHADER_ROOT_ACCESS would make
             // the signature invalid for this pipeline.
+            //
+            // Only the CBV/SRV/UAV heap is directly indexed. The sampler flag belongs
+            // to the same "everything is bindless" idea and used to be set here too,
+            // but nothing in the tree declares a sampler: the shaders read raw
+            // buffers and one depth texture, all through ResourceDescriptorHeap. A
+            // signature with SAMPLER_HEAP_DIRECTLY_INDEXED obliges the command list
+            // to have a sampler heap bound *before* SetGraphicsRootSignature, and
+            // none is bound, so the debug layer flagged every single draw -
+            //     EXECUTION ERROR #1419: SetDescriptorHeaps must be called to bind a
+            //     sampler descriptor before setting a root signature with
+            //     D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.
+            // If a sampled texture ever arrives, the sampler heap and this flag come
+            // back together - one without the other is exactly the bug above.
             const D3D12_ROOT_SIGNATURE_FLAGS flags =
                 (mode == BindingMode::DirectHeapIndexing)
                     ? static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
-                          D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
-                          D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
+                          D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
                     : D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
             D3D12_VERSIONED_ROOT_SIGNATURE_DESC versionedDesc{};

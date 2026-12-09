@@ -357,6 +357,18 @@ namespace VZ
         // Plain-ASCII explanation of the last initialization failure.
         const char* LastDiagnostic() const noexcept { return m_Diagnostic; }
 
+        // ---- debug layer accounting -------------------------------------------
+        //
+        // Drains every message the D3D12 debug layer stored since the previous call
+        // into the startup trace and keeps running counts. A frame that trips a
+        // validation rule is otherwise silent: the layer prints to the debugger
+        // output, which a headless run never reads, and the frame renders anyway -
+        // which is exactly how #646 and #953 survived until someone ran it under a
+        // debugger. No-op (counts stay 0) when the layer is not enabled.
+        void DrainDebugLayerErrors() noexcept;
+        u32 DebugLayerErrorCount() const noexcept { return m_DebugLayerErrors; }
+        u32 DebugLayerMessageCount() const noexcept { return m_DebugLayerMessages; }
+
     private:
         static constexpr u32 kDiagnosticCapacity = 1024;      // see CullPipeline::kMaxErrorText
 
@@ -420,6 +432,15 @@ namespace VZ
         u32 m_VisiblePhase2Slot = Rhi::BindlessHeap::kInvalidSlot;    // phase 2
         u32 m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
+        // The same view, in the CPU-only heap: what ClearUnorderedAccessViewUint takes
+        // as its ViewCPUHandle (see BindlessHeap::CreateClearUav).
+        u32 m_CounterClearView = Rhi::BindlessHeap::kInvalidClearView;
+
+        // Debug-layer accounting: how many stored messages were already drained, and
+        // how many of them were validation errors.
+        u64 m_SeenDebugMessages = 0;
+        u32 m_DebugLayerErrors = 0;
+        u32 m_DebugLayerMessages = 0;
         bool m_SlotsReported = false;
 
         // Resource states, tracked explicitly. Every transition goes through

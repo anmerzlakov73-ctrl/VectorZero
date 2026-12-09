@@ -432,7 +432,6 @@ namespace VZ
         if (!HasDepthSource()) return false;
 
         bindless.Bind(commandList);
-        commandList->SetComputeRootSignature(m_RootSignature);
 
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -444,6 +443,13 @@ namespace VZ
             BuildConstants constants{};
             constants.DstWidth = MipWidth(mip);
             constants.DstHeight = MipHeight(mip);
+
+            // Root signature immediately before the state, for every mip: this build
+            // overwrites whatever signature the frame had left bound, and the debug
+            // layer checks each Dispatch against the signature its PSO was made from
+            // (EXECUTION ERROR #953 otherwise). Writing it inside the loop keeps the
+            // pairing obvious no matter what runs between two Build() calls.
+            commandList->SetComputeRootSignature(m_RootSignature);
 
             if (mip == 0u)
             {

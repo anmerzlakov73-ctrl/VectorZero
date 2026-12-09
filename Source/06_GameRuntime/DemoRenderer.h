@@ -148,6 +148,13 @@ namespace VZ
         void RequestStats() noexcept { m_Scene.RequestStats(); }
 
         // ---- diagnostics -----------------------------------------------------
+        // D3D12 debug layer accounting: the scene drains the layer's message store at
+        // the end of every recorded frame, so by the time the run ends these are the
+        // totals for the whole process. Both stay 0 with the layer disabled.
+        void DrainDebugLayerErrors() noexcept { m_Scene.DrainDebugLayerErrors(); }
+        u32 DebugLayerErrorCount() const noexcept { return m_Scene.DebugLayerErrorCount(); }
+        u32 DebugLayerMessageCount() const noexcept { return m_Scene.DebugLayerMessageCount(); }
+
         const char* LastDiagnostic() const noexcept;
         bool DeviceWasRemoved() const noexcept { return m_DeviceRemoved; }
 

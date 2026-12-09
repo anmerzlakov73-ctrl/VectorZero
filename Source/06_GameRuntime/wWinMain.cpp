@@ -1722,6 +1722,26 @@ int WINAPI wWinMain(
 
     VZ::StartupTrace::Write(L"VectorZero: leaving the render loop\n");
 
+    // ---- the run's verdict on its own API usage -------------------------------
+    //
+    // The scene drained the debug layer after every recorded frame; this last pass
+    // catches anything the final present raised. Printing the count - instead of
+    // leaving validation to scroll past in a debugger window nobody watches - is
+    // what turns "the debug layer complained" into a number the CI run can gate on.
+    renderer->DrainDebugLayerErrors();
+    {
+        wchar_t line[160] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 160, length, L"d3d12: ");
+        AppendUnsigned(line, 160, length, renderer->DebugLayerErrorCount());
+        AppendText(line, 160, length, L" debug layer error(s), ");
+        AppendUnsigned(line, 160, length, renderer->DebugLayerMessageCount());
+        AppendText(line, 160, length, L" message(s), layer ");
+        AppendText(line, 160, length, rhiDevice.DebugLayerEnabled() ? L"active" : L"off");
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+    }
+
     // The pool was started for the world's extraction pass and lives exactly as long
     // as the render loop does.
     VZ::JobSystem::Shutdown();

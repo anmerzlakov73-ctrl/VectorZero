@@ -290,6 +290,9 @@ namespace VZ
             m_RootSignature = nullptr;
         }
 
+        m_Bindings = Bindings{};
+        m_BindingsValid = false;
+
         m_LastStep = Step::None;
         m_LastResult = 0;
         m_LastError[0] = '\0';
@@ -305,34 +308,65 @@ namespace VZ
                             D3D12_GPU_VIRTUAL_ADDRESS visiblePhase2,
                             D3D12_GPU_VIRTUAL_ADDRESS counters,
                             D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase1,
-                            D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase2) const noexcept
+                            D3D12_GPU_VIRTUAL_ADDRESS argumentsPhase2) noexcept
     {
-        if ((commandList == nullptr) || !IsValid()) return;
+        if ((commandList == nullptr) || !IsValid())
+        {
+            m_BindingsValid = false;
+            return;
+        }
 
-        commandList->SetComputeRootSignature(m_RootSignature);
-        commandList->SetComputeRoot32BitConstants(0, kRootConstantCount, &constants, 0);
-        commandList->SetComputeRootConstantBufferView(1, frameConstants);
-        commandList->SetComputeRootDescriptorTable(2, hiZTable);
-        commandList->SetComputeRootShaderResourceView(3, objects);
-        commandList->SetComputeRootUnorderedAccessView(4, visiblePhase1);
-        commandList->SetComputeRootUnorderedAccessView(5, candidates);
-        commandList->SetComputeRootUnorderedAccessView(6, visiblePhase2);
-        commandList->SetComputeRootUnorderedAccessView(7, counters);
-        commandList->SetComputeRootUnorderedAccessView(8, argumentsPhase1);
-        commandList->SetComputeRootUnorderedAccessView(9, argumentsPhase2);
+        m_Bindings.Constants = constants;
+        m_Bindings.FrameConstants = frameConstants;
+        m_Bindings.HiZTable = hiZTable;
+        m_Bindings.Objects = objects;
+        m_Bindings.VisiblePhase1 = visiblePhase1;
+        m_Bindings.Candidates = candidates;
+        m_Bindings.VisiblePhase2 = visiblePhase2;
+        m_Bindings.Counters = counters;
+        m_Bindings.ArgumentsPhase1 = argumentsPhase1;
+        m_Bindings.ArgumentsPhase2 = argumentsPhase2;
+        m_BindingsValid = true;
+
+        ApplyBindings(commandList);
     }
 
-    void CullPipeline::DispatchPhase1(ID3D12GraphicsCommandList* commandList, u32 objectCount) const noexcept
+    void CullPipeline::ApplyBindings(ID3D12GraphicsCommandList* commandList) const noexcept
     {
-        if ((commandList == nullptr) || (m_Phase1PipelineState == nullptr)) return;
+        // The root signature goes first, every time. D3D12 declares all root parameter
+        // bindings undefined as soon as the root signature changes - and it does change
+        // in the middle of a frame: the Hi-Z build records its own compute signature
+        // between phase 1 and phase 2. Setting only the pipeline state from there on
+        // meant phase 2 and the two argument builders dispatched a PSO built against
+        // *this* signature while the *Hi-Z* one was current, which is the debug layer's
+        //     EXECUTION ERROR #953: COMMAND_LIST_DISPATCH_ROOT_SIGNATURE_MISMATCH.
+        commandList->SetComputeRootSignature(m_RootSignature);
+        commandList->SetComputeRoot32BitConstants(0, kRootConstantCount, &m_Bindings.Constants, 0);
+        commandList->SetComputeRootConstantBufferView(1, m_Bindings.FrameConstants);
+        commandList->SetComputeRootDescriptorTable(2, m_Bindings.HiZTable);
+        commandList->SetComputeRootShaderResourceView(3, m_Bindings.Objects);
+        commandList->SetComputeRootUnorderedAccessView(4, m_Bindings.VisiblePhase1);
+        commandList->SetComputeRootUnorderedAccessView(5, m_Bindings.Candidates);
+        commandList->SetComputeRootUnorderedAccessView(6, m_Bindings.VisiblePhase2);
+        commandList->SetComputeRootUnorderedAccessView(7, m_Bindings.Counters);
+        commandList->SetComputeRootUnorderedAccessView(8, m_Bindings.ArgumentsPhase1);
+        commandList->SetComputeRootUnorderedAccessView(9, m_Bindings.ArgumentsPhase2);
+    }
 
+    void CullPipeline::DispatchPhase1(ID3D12GraphicsCommandList* commandList, u32 objectCount) noexcept
+    {
+        if ((commandList == nullptr) || (m_Phase1PipelineState == nullptr) || !m_BindingsValid) return;
+
+        ApplyBindings(commandList);
         commandList->SetPipelineState(m_Phase1PipelineState);
         commandList->Dispatch(GroupCount(objectCount), 1, 1);
     }
 
-    void CullPipeline::BuildArgumentsPhase1(ID3D12GraphicsCommandList* commandList) const noexcept
+    void CullPipeline::BuildArgumentsPhase1(ID3D12GraphicsCommandList* commandList) noexcept
     {
-        if ((commandList == nullptr) || (m_Phase1ArgumentsPipelineState == nullptr)) return;
+        if ((commandList == nullptr) || (m_Phase1ArgumentsPipelineState == nullptr) || !m_BindingsValid) return;
+
+        ApplyBindings(commandList);
 
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -346,9 +380,11 @@ namespace VZ
     }
 
     void CullPipeline::DispatchPhase2(ID3D12GraphicsCommandList* commandList,
-                                      u32 candidateCapacity) const noexcept
+                                      u32 candidateCapacity) noexcept
     {
-        if ((commandList == nullptr) || (m_Phase2PipelineState == nullptr)) return;
+        if ((commandList == nullptr) || (m_Phase2PipelineState == nullptr) || !m_BindingsValid) return;
+
+        ApplyBindings(commandList);
 
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -361,9 +397,11 @@ namespace VZ
         commandList->Dispatch(GroupCount(candidateCapacity), 1, 1);
     }
 
-    void CullPipeline::BuildArgumentsPhase2(ID3D12GraphicsCommandList* commandList) const noexcept
+    void CullPipeline::BuildArgumentsPhase2(ID3D12GraphicsCommandList* commandList) noexcept
     {
-        if ((commandList == nullptr) || (m_Phase2ArgumentsPipelineState == nullptr)) return;
+        if ((commandList == nullptr) || (m_Phase2ArgumentsPipelineState == nullptr) || !m_BindingsValid) return;
+
+        ApplyBindings(commandList);
 
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
