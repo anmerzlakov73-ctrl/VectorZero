@@ -680,11 +680,17 @@ jobs:
           Write-Host "::error::the turning run did not report the two-phase numbers ('cull(last): <visible> of <objects> objects visible, 2 indirect draws | <frustum> passed the frustum | <occluded> occluded by Hi-Z | <rescued> rescued by phase 2'). trace: $trace"
           exit 1
         }
-        if ([int]($Matches[5] -replace ',', '') -le 0) {
-          Write-Host "::error::phase 2 rescued nothing while the camera turned 34 degrees per second - the second dispatch is not drawing. trace: $trace"
+        # The tail of the run reports several frames, and the phase-2 count varies
+        # with where the camera happens to point: one wall-facing frame can honestly
+        # rescue nothing. Judge the maximum over the tail, not the last frame.
+        $rescuedValues = [regex]::Matches($trace, 'cull[(]last[)]: [0-9,]+ of [0-9,]+ objects visible, 2 indirect draws [|] [0-9,]+ passed the frustum [|] [0-9,]+ occluded by Hi-Z [|] ([0-9,]+) rescued by phase 2') |
+          ForEach-Object { [int]($_.Groups[1].Value -replace ',', '') }
+        $rescuedPeak = ($rescuedValues | Measure-Object -Maximum).Maximum
+        if ($rescuedPeak -le 0) {
+          Write-Host "::error::phase 2 rescued nothing in any of the $($rescuedValues.Count) reported frames while the camera turned 100 degrees per second - the second dispatch is not drawing. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::turning camera: $($Matches[4]) occluded by Hi-Z, $($Matches[5]) rescued by phase 2, $($Matches[1]) drawn by phase 1"
+        Write-Host "::notice::turning camera: phase 2 rescued up to $rescuedPeak objects per frame over $($rescuedValues.Count) reported frames ($($Matches[4]) occluded, $($Matches[1]) drawn on the last one)"
 
         if ($trace -notmatch 'cull[(]last[)]: ([0-9,]+) of ([0-9,]+) objects visible') {
           Write-Host "::error::the last frame did not report the GPU culling result (the scene disappeared?). trace: $trace"
