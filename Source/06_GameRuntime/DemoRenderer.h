@@ -116,7 +116,6 @@ namespace VZ
         // any angle.
         bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
         bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
-        bool ToggleCullFrozen() noexcept { return m_Scene.ToggleCullFrozen(); }
         void SetCullFrozen(bool frozen) noexcept { m_Scene.SetCullFrozen(frozen); }
         void FreezeCullingHere(const Vec3d& worldPosition) noexcept
         {

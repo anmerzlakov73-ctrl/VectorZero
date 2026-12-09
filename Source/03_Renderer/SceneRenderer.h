@@ -282,17 +282,11 @@ namespace VZ
             m_CullFrozen = frozen;
         }
         bool CullFrozen() const noexcept { return m_CullFrozen; }
-        bool ToggleCullFrozen() noexcept
-        {
-            SetCullFrozen(!m_CullFrozen);
-            return m_CullFrozen;
-        }
 
-        // Stop the cull camera where the caller stands. The view-projection is taken
-        // from the camera the next frame is recorded with - which is this same camera
-        // state - so the caller does not have to pass a matrix it would have to build
-        // identically. The anchor is known immediately, because the streaming world has
-        // to be pinned to it from this frame on.
+        // Stop the cull camera where the caller stands. The anchor is needed here and
+        // not on the first frozen frame, because the streaming world has to be pinned
+        // to it from this frame on - the frozen index lists name objects by position in
+        // an array that must not be renumbered underneath them.
         void FreezeCullingHere(const Vec3d& worldPosition) noexcept
         {
             m_CullAnchor = worldPosition;
