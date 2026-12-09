@@ -125,9 +125,11 @@ namespace
         // camera leaves it, which is exactly what the old "freeze the array too"
         // version could not do - there the world followed the camera.
         options.Fly = HasArgument(commandLine, L"--fly");
-        // --freeze engages the cull freeze on frame 2 of an automated run: frame 1 has
-        // to draw first, because the two-phase path needs one pyramid before a freeze
-        // has anything to freeze.
+        // --freeze engages the cull freeze on frame 8 of an automated run. Not on frame
+        // 1: the two-phase path needs a pyramid before a freeze has anything to freeze,
+        // and the *converged* decision is the one worth looking at - on the second frame
+        // phase 1 still trusts a depth map from a frame that drew with occlusion off, so
+        // phase 2 has to rescue almost everything it rejected.
         options.Freeze = HasArgument(commandLine, L"--freeze");
 
         // --frames N: present N frames instead of one and exit. This exists because
@@ -1215,22 +1217,24 @@ int WINAPI wWinMain(
 
         // --- the automated freeze (--freeze) -----------------------------------
         //
-        // Frame 1 is drawn live - it is also the smoke run's coverage reference - and
-        // the cull camera is pinned on frame 2, once there is a pyramid to freeze.
+        // The frames before this one are drawn live (frame 1 is also the smoke run's
+        // coverage reference), and the cull camera is pinned on frame 8, once the
+        // two-phase loop has converged on a decision worth freezing.
         // From then on the render camera keeps flying. The tail of the run prints both
         // halves of the proof: how far the render camera has travelled, and how far
         // object 0 has travelled *in the world* (camera position plus its
         // camera-relative centre). The array is live, so that second number stays at
         // zero; the old code, which handed the draw the frozen array, made it equal the
         // first one - the world followed the camera and the picture never changed.
-        if (options.Freeze && !renderer->CullFrozen() && (framesPresented == 1u) && (instanceCount > 0u))
+        if (options.Freeze && !renderer->CullFrozen() && (framesPresented == 8u) && (instanceCount > 0u))
         {
             renderer->FreezeCullingHere(camera.WorldPosition());
             freezeCamera = camera.WorldPosition();
             freezeObject0[0] = instances[0].Center[0];
             freezeObject0[1] = instances[0].Center[1];
             freezeObject0[2] = instances[0].Center[2];
-            VZ::StartupTrace::Write(L"cull: frozen by --freeze | the culling camera stays, the render camera does not\n");
+            VZ::StartupTrace::Write(L"cull: frozen by --freeze on frame 8 | the culling camera stays, "
+                                    L"the render camera does not\n");
         }
 
         // --- what the GPU is about to be handed ------------------------------
