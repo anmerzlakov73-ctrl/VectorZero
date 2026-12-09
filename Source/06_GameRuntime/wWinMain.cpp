@@ -1303,7 +1303,14 @@ int WINAPI wWinMain(
         // correct culling removes geometry nobody can see - so the two pictures must
         // cover the same pixels. A drop means the Hi-Z test rejected something that
         // was visible, which is the one failure mode a visible-count cannot show.
-        const bool captureLastFrame = options.SmokeTest && lastSmokeFrame && !captureThisFrame;
+        // ... except in the freeze run. Its frame is the frozen decision drawn from a
+        // camera that has flown away, so comparing its coverage with the reference frame
+        // would compare two different pictures - the run is judged on the "frozen:" line
+        // and on the cull numbers instead, and the back-buffer readback (the one path
+        // that does not survive a device reset in a debug build) is not needed for
+        // either.
+        const bool captureLastFrame = options.SmokeTest && lastSmokeFrame && !captureThisFrame &&
+                                      !options.Freeze;
         const bool captureAnyFrame = captureThisFrame || captureLastFrame;
 
         if (!renderer->RenderFrame(camera, clearColor, captureAnyFrame))
