@@ -616,7 +616,7 @@ jobs:
     # cannot see that, and neither can a screenshot of frame one. 240 frames is
     # ~10x the old breaking point, and the last frame has to still report a
     # non-zero visible count.
-    - name: Run lifetime test (--frames 240, scene must still be there)
+    - name: Run lifetime test (--frames 240 --turn, scene must still be there)
       if: success()
       shell: pwsh
       run: |
@@ -624,7 +624,7 @@ jobs:
         $traceFile = Join-Path $env:GITHUB_WORKSPACE "frames-${{ matrix.configuration }}-trace.log"
         $env:VZ_TRACE_FILE = $traceFile
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240' -PassThru `
+        $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240', '--turn' -PassThru `
           -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout.txt" `
           -RedirectStandardError "frames-${{ matrix.configuration }}-stderr.txt"
 
@@ -672,6 +672,20 @@ jobs:
         # And the scene has to still be there on the last frame, as decided by the
         # GPU: a ring that dies, a counter that overflows or a frustum that goes
         # non-finite all report zero here.
+        # The camera turns for the whole run (--turn), so phase 1's pyramid is
+        # always a little stale and phase 2 has to rescue what opened up. Zero
+        # rescues here means the second dispatch draws nothing - which is the whole
+        # point of splitting the frame into two phases.
+        if ($trace -notmatch 'cull[(]last[)]: ([0-9,]+) of ([0-9,]+) objects visible, 2 indirect draws [|] ([0-9,]+) passed the frustum [|] ([0-9,]+) occluded by Hi-Z [|] ([0-9,]+) rescued by phase 2') {
+          Write-Host "::error::the turning run did not report the two-phase numbers ('cull(last): <visible> of <objects> objects visible, 2 indirect draws | <frustum> passed the frustum | <occluded> occluded by Hi-Z | <rescued> rescued by phase 2'). trace: $trace"
+          exit 1
+        }
+        if ([int]($Matches[5] -replace ',', '') -le 0) {
+          Write-Host "::error::phase 2 rescued nothing while the camera turned 34 degrees per second - the second dispatch is not drawing. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::turning camera: $($Matches[4]) occluded by Hi-Z, $($Matches[5]) rescued by phase 2, $($Matches[1]) drawn by phase 1"
+
         if ($trace -notmatch 'cull[(]last[)]: ([0-9,]+) of ([0-9,]+) objects visible') {
           Write-Host "::error::the last frame did not report the GPU culling result (the scene disappeared?). trace: $trace"
           exit 1

@@ -119,6 +119,16 @@ namespace VZ
         return Math::Sqrt((dx * dx) + (dy * dy) + (dz * dz));
     }
 
+    void RenderCamera::AddYaw(f32 radians) noexcept
+    {
+        m_Yaw += radians;
+        // Keep the angle in a sane range so a long run cannot lose precision in the
+        // sine/cosine of a five-figure angle.
+        constexpr f32 kTwoPi = 6.28318530718f;
+        while (m_Yaw > kTwoPi) m_Yaw -= kTwoPi;
+        while (m_Yaw < -kTwoPi) m_Yaw += kTwoPi;
+    }
+
     Mat4 RenderCamera::View() const noexcept
     {
         // The eye is the origin - that is the whole point of camera-relative

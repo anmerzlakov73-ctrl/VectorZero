@@ -32,6 +32,7 @@ namespace
         bool ForceDescriptorTable = false;  // --descriptor-table: portable bindless path
         bool ForceWarp = false;             // --warp: software rasterizer (driver triage)
         bool StreamTest = false;            // --stream-test: headless streaming determinism run
+        bool Turn = false;                  // --turn: yaw the camera each frame (phase-2 test)
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -116,6 +117,7 @@ namespace
         // walk, returns to the starting chunk and compares checksums, so the
         // determinism promise is verified by the shipped code on every CI run.
         options.StreamTest = HasArgument(commandLine, L"--stream-test");
+        options.Turn = HasArgument(commandLine, L"--turn");
 
         // --frames N: present N frames instead of one and exit. This exists because
         // a one-frame smoke test cannot see a lifetime bug: the upload ring used to
@@ -1092,6 +1094,12 @@ int WINAPI wWinMain(
         const f32 deltaSeconds = VZ::Math::Clamp(frameSeconds, 0.0f, 0.1f);
 
         // --- camera: WASD/QE + Raw Input mouse look ---
+        // --turn: a steady yaw, so a long automated run exercises the two-phase
+        // path instead of testing a still image 240 times. 0.01 rad per frame is
+        // about 34 degrees per second at 60 fps: fast enough that phase 1's pyramid
+        // is visibly stale, slow enough that nothing teleports.
+        if (options.Turn) camera.AddYaw(0.01f);
+
         camera.Update(input, deltaSeconds);
 
         // --- debug keys: occlusion culling and a frozen cull -------------------
