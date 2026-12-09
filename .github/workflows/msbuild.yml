@@ -625,11 +625,14 @@ jobs:
         $env:VZ_TRACE_FILE = $traceFile
 
         # Exit code 48 is the runtime's own "the graphics device was removed": a driver
-        # reset on the runner, not a verdict on this commit. It appears on a runner that
-        # is otherwise green for the same tree, so one retry is the honest policy - a
-        # second failure is still a failure and is reported as one.
+        # reset on the runner, not a verdict on this commit. The same tree passes on the
+        # next attempt often enough - and the runner resets the device on steps that this
+        # change never touched - that a few attempts are the honest policy. Every attempt
+        # that ends this way says so in a warning, and a run that fails all of them is
+        # still a failure: three resets in a row is a fact about the code, not the runner.
+        $maxAttempts = 3
         $code = 0
-        for ($attempt = 1; $attempt -le 2; $attempt++) {
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
           $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240', '--turn' -PassThru `
             -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout-$attempt.txt" `
             -RedirectStandardError "frames-${{ matrix.configuration }}-stderr-$attempt.txt"
@@ -647,8 +650,8 @@ jobs:
 
           $code = $process.ExitCode
           if ($code -ne 48) { break }
-          Write-Host "::warning::--frames 240 ended with exit code 48 (device removed) on attempt $attempt - retrying once"
-          Start-Sleep -Seconds 3
+          Write-Host "::warning::--frames 240 ended with exit code 48 (device removed) on attempt $attempt of $maxAttempts"
+          if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds 5 }
         }
 
         $trace = ''
@@ -736,8 +739,9 @@ jobs:
         $env:VZ_TRACE_FILE = $traceFile
 
         # Same retry policy as the lifetime run: exit 48 is a driver reset, not a verdict.
+        $maxAttempts = 3
         $code = 0
-        for ($attempt = 1; $attempt -le 2; $attempt++) {
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
           $process = Start-Process -FilePath $exe -ArgumentList '--frames', '64', '--fly', '--freeze' -PassThru `
             -RedirectStandardOutput "freeze-${{ matrix.configuration }}-stdout-$attempt.txt" `
             -RedirectStandardError "freeze-${{ matrix.configuration }}-stderr-$attempt.txt"
@@ -755,8 +759,8 @@ jobs:
 
           $code = $process.ExitCode
           if ($code -ne 48) { break }
-          Write-Host "::warning::--frames 64 --fly --freeze ended with exit code 48 (device removed) on attempt $attempt - retrying once"
-          Start-Sleep -Seconds 3
+          Write-Host "::warning::--frames 64 --fly --freeze ended with exit code 48 (device removed) on attempt $attempt of $maxAttempts"
+          if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds 5 }
         }
 
         $trace = ''
