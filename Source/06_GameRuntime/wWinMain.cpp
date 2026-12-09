@@ -33,6 +33,8 @@ namespace
         bool ForceWarp = false;             // --warp: software rasterizer (driver triage)
         bool StreamTest = false;            // --stream-test: headless streaming determinism run
         bool Turn = false;                  // --turn: yaw the camera each frame (phase-2 test)
+        bool Fly = false;                   // --fly: move the camera every frame (freeze test)
+        bool Freeze = false;                // --freeze: engage the cull freeze on frame 2
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -118,6 +120,15 @@ namespace
         // determinism promise is verified by the shipped code on every CI run.
         options.StreamTest = HasArgument(commandLine, L"--stream-test");
         options.Turn = HasArgument(commandLine, L"--turn");
+        // --fly moves the render camera through the world every frame. It exists for
+        // the freeze test: a frozen culling decision must stay *in the world* while the
+        // camera leaves it, which is exactly what the old "freeze the array too"
+        // version could not do - there the world followed the camera.
+        options.Fly = HasArgument(commandLine, L"--fly");
+        // --freeze engages the cull freeze on frame 2 of an automated run: frame 1 has
+        // to draw first, because the two-phase path needs one pyramid before a freeze
+        // has anything to freeze.
+        options.Freeze = HasArgument(commandLine, L"--freeze");
 
         // --frames N: present N frames instead of one and exit. This exists because
         // a one-frame smoke test cannot see a lifetime bug: the upload ring used to
@@ -1070,6 +1081,11 @@ int WINAPI wWinMain(
     VZ::u32 framesPresented = 0;
     VZ::u32 baselineDrawn = 0;      // coverage of the first frame (occlusion off)
     VZ::u32 baselineTotal = 0;
+
+    // What the automated freeze test compares: where the camera stood when the cull
+    // camera was pinned, and where object 0 was then (as its camera-relative centre).
+    VZ::Vec3d freezeCamera = camera.WorldPosition();
+    VZ::f32 freezeObject0[3] = { 0.0f, 0.0f, 0.0f };
     bool presented = true;
 
     // An automated run asks for the visible count once: it costs a readback and a
@@ -1100,6 +1116,20 @@ int WINAPI wWinMain(
         // is visibly stale, slow enough that nothing teleports.
         if (options.Turn) camera.AddYaw(0.03f);
 
+        // --fly: two metres per frame along the current heading, horizontally. The
+        // height stays put so the camera flies over the field instead of into it.
+        if (options.Fly)
+        {
+            const VZ::Vec3 forward = camera.Forward();
+            const VZ::f64 length = VZ::Math::Sqrt(static_cast<VZ::f64>(forward.x) * forward.x +
+                                                  static_cast<VZ::f64>(forward.z) * forward.z);
+            if (length > 1.0e-6)
+            {
+                const VZ::f64 step = 2.0 / length;
+                camera.Translate(VZ::Vec3d(forward.x * step, 0.0, forward.z * step));
+            }
+        }
+
         camera.Update(input, deltaSeconds);
 
         // --- debug keys: occlusion culling and a frozen cull -------------------
@@ -1108,10 +1138,15 @@ int WINAPI wWinMain(
         // same two phases, so the difference on screen is exactly what the pyramid
         // removed - which is the only honest way to look at a culling bug.
         //
-        // 'F' freezes the decision *and* the object array it was taken on: the frame
-        // keeps drawing that exact set while the camera flies on, so the culled
-        // geometry shows up as empty space behind the walls. It is a debug view, not
-        // a game feature; pressing it again resumes live culling on the next frame.
+        // 'F' freezes the *culling camera* only: its matrix, its instance array and its
+        // pyramid stay where the key was pressed, while the render camera - the mouse,
+        // the keys, the picture - keeps flying. The frame draws the frozen decision's
+        // objects at their live world positions, so flying around it shows the culled
+        // geometry as empty space you can look at from the side.
+        //
+        // Freezing the render camera instead (what handing the draw the frozen,
+        // camera-relative array amounts to) glues the world to the screen: the picture
+        // stops changing and the debug view is worthless.
         if (input.WasPressed(VZ::Key::O))
         {
             const bool enabled = renderer->ToggleOcclusion();
@@ -1120,8 +1155,16 @@ int WINAPI wWinMain(
 
         if (input.WasPressed(VZ::Key::F))
         {
-            const bool frozen = renderer->ToggleCullFrozen();
-            VZ::StartupTrace::Write(frozen ? L"cull: frozen\n" : L"cull: live\n");
+            if (renderer->CullFrozen())
+            {
+                renderer->SetCullFrozen(false);
+                VZ::StartupTrace::Write(L"cull: live\n");
+            }
+            else
+            {
+                renderer->FreezeCullingHere(camera.WorldPosition());
+                VZ::StartupTrace::Write(L"cull: frozen\n");
+            }
         }
 
         // --- world: stream the square, then rebase the live entities -----------
@@ -1130,8 +1173,16 @@ int WINAPI wWinMain(
         // which is the steady state. On a boundary crossing it unloads the chunks that
         // left and generates the ones that arrived - all through swap-and-pop, all from
         // the arena, so no frame ever waits for an allocation or a file.
+        // While the culling camera is frozen, the streaming world is pinned to it. The
+        // frozen visible list is a list of *indices* into the instance array; a chunk
+        // streaming out underneath it would renumber the objects those indices name and
+        // the frame would draw a different set of entities than the one that was culled.
+        // Pinning the streamer keeps the array's contents and order identical, so the
+        // indices stay valid while the render camera flies wherever it likes.
+        const VZ::Vec3d& streamCentre = renderer->CullFrozen() ? renderer->CullAnchor()
+                                                               : camera.WorldPosition();
         const VZ::ChunkStreamer::ChunkCoord previousChunk = streamer->CenterChunk();
-        streamer->Update(camera.WorldPosition());
+        streamer->Update(streamCentre);
         const VZ::ChunkStreamer::ChunkCoord currentChunk = streamer->CenterChunk();
 
         if ((currentChunk.X != previousChunk.X) || (currentChunk.Z != previousChunk.Z))
@@ -1160,6 +1211,26 @@ int WINAPI wWinMain(
             VZ::StartupTrace::Write(L"world: the frame's instance array was rejected\n");
             presented = false;
             break;
+        }
+
+        // --- the automated freeze (--freeze) -----------------------------------
+        //
+        // Frame 1 is drawn live - it is also the smoke run's coverage reference - and
+        // the cull camera is pinned on frame 2, once there is a pyramid to freeze.
+        // From then on the render camera keeps flying. The tail of the run prints both
+        // halves of the proof: how far the render camera has travelled, and how far
+        // object 0 has travelled *in the world* (camera position plus its
+        // camera-relative centre). The array is live, so that second number stays at
+        // zero; the old code, which handed the draw the frozen array, made it equal the
+        // first one - the world followed the camera and the picture never changed.
+        if (options.Freeze && !renderer->CullFrozen() && (framesPresented == 1u) && (instanceCount > 0u))
+        {
+            renderer->FreezeCullingHere(camera.WorldPosition());
+            freezeCamera = camera.WorldPosition();
+            freezeObject0[0] = instances[0].Center[0];
+            freezeObject0[1] = instances[0].Center[1];
+            freezeObject0[2] = instances[0].Center[2];
+            VZ::StartupTrace::Write(L"cull: frozen by --freeze | the culling camera stays, the render camera does not\n");
         }
 
         // --- what the GPU is about to be handed ------------------------------
@@ -1400,7 +1471,14 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"\n");
                 }
 
-                if (drawn == 0u)
+                if ((drawn == 0u) && renderer->CullFrozen())
+                {
+                    // Expected: the frame draws exactly the frozen decision's objects,
+                    // and the camera may have flown past all of them.
+                    VZ::StartupTrace::Write(L"image: nothing in view - the frozen decision is behind the camera\n");
+                }
+
+                if ((drawn == 0u) && !renderer->CullFrozen())
                 {
                     VZ::StartupTrace::Write(L"image: nothing was drawn - everything was culled\n");
                     presented = false;
@@ -1413,6 +1491,15 @@ int WINAPI wWinMain(
                 {
                     baselineDrawn = drawn;
                     baselineTotal = total;
+                }
+                else if (renderer->CullFrozen())
+                {
+                    // A frozen frame is a *subset* of the world (only what the pinned
+                    // culling camera could see) drawn from somewhere else entirely, so
+                    // comparing its coverage with the live reference frame would be
+                    // comparing two different pictures. The freeze run is judged on the
+                    // "frozen:" line and on the cull counters instead.
+                    VZ::StartupTrace::Write(L"image: frozen culling view - coverage is not comparable with the live frame\n");
                 }
                 else if ((baselineDrawn > 0u) && (baselineTotal > 0u))
                 {
@@ -1441,7 +1528,12 @@ int WINAPI wWinMain(
                     }
                 }
 
-                if (shades < 3u)
+                if ((shades < 3u) && renderer->CullFrozen())
+                {
+                    VZ::StartupTrace::Write(L"image: the frozen view is nearly empty - expected, the decision is fixed\n");
+                }
+
+                if ((shades < 3u) && !renderer->CullFrozen())
                 {
                     // One or two shades over the whole viewport: something is drawn,
                     // but not a shaded scene - the draw arguments pointed at a single
@@ -1524,6 +1616,40 @@ int WINAPI wWinMain(
             // first frame's "nothing was hidden yet" zeros. It is printed for every
             // frame of the tail, and CI judges the maximum over them.
             WriteCullLine(*renderer, L"cull(last): ");
+
+            // While the cull camera is frozen, the two cameras have to be seen to be
+            // separate: the render camera has travelled, object 0 has not moved in the
+            // world, and the frozen list still names the same objects. This is the line
+            // that says the freeze freezes the *decision* and not the player.
+            if (renderer->CullFrozen() && (instanceCount > 0u))
+            {
+                const VZ::Vec3d& now = camera.WorldPosition();
+                const VZ::f64 dx = now.x - freezeCamera.x;
+                const VZ::f64 dz = now.z - freezeCamera.z;
+                const VZ::f64 cameraMoved = VZ::Math::Sqrt(dx * dx + dz * dz);
+
+                // The array is camera-relative, so an object's world position is
+                // camera + centre. For a live array the two displacements cancel and
+                // this is zero; for the frozen array it would equal cameraMoved - the
+                // world would be riding along with the camera.
+                const VZ::f64 objectMovedX = dx + static_cast<VZ::f64>(instances[0].Center[0] - freezeObject0[0]);
+                const VZ::f64 objectMovedZ = dz + static_cast<VZ::f64>(instances[0].Center[2] - freezeObject0[2]);
+                const VZ::f64 objectMoved = VZ::Math::Sqrt(objectMovedX * objectMovedX + objectMovedZ * objectMovedZ);
+
+                wchar_t frozenLine[256] = {};
+                VZ::u32 frozenLength = 0;
+                AppendText(frozenLine, 256, frozenLength, L"frozen: render camera moved ");
+                AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(cameraMoved));
+                AppendText(frozenLine, 256, frozenLength, L" m | object 0 moved in the world ");
+                AppendFixed2(frozenLine, 256, frozenLength, static_cast<VZ::f32>(objectMoved));
+                // Distances only: AppendFixed2 clamps at zero, so the anchor's signed
+                // world coordinates would print as "0.00" on the negative side.
+                AppendText(frozenLine, 256, frozenLength, L" m | frozen cull array ");
+                AppendUnsigned(frozenLine, 256, frozenLength, renderer->FrozenObjectCount());
+                AppendText(frozenLine, 256, frozenLength, L" objects");
+                VZ::StartupTrace::Write(frozenLine);
+                VZ::StartupTrace::Write(L"\n");
+            }
         }
 
         // Consume this frame's edges / mouse deltas (see Input.h protocol).
