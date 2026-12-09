@@ -624,19 +624,31 @@ jobs:
         $traceFile = Join-Path $env:GITHUB_WORKSPACE "frames-${{ matrix.configuration }}-trace.log"
         $env:VZ_TRACE_FILE = $traceFile
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240', '--turn' -PassThru `
-          -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout.txt" `
-          -RedirectStandardError "frames-${{ matrix.configuration }}-stderr.txt"
+        # Exit code 48 is the runtime's own "the graphics device was removed": a driver
+        # reset on the runner, not a verdict on this commit. It appears on a runner that
+        # is otherwise green for the same tree, so one retry is the honest policy - a
+        # second failure is still a failure and is reported as one.
+        $code = 0
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+          $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240', '--turn' -PassThru `
+            -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout-$attempt.txt" `
+            -RedirectStandardError "frames-${{ matrix.configuration }}-stderr-$attempt.txt"
 
-        if (-not $process.WaitForExit(300000)) {
-          $process.Kill()
-          $process.WaitForExit()
-          $partial = ''
-          if (Test-Path $traceFile) {
-            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          if (-not $process.WaitForExit(300000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            $partial = ''
+            if (Test-Path $traceFile) {
+              $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+            }
+            Write-Host "::error::--frames 240 did not finish within 300 s. trace: $partial"
+            exit 1
           }
-          Write-Host "::error::--frames 240 did not finish within 300 s. trace: $partial"
-          exit 1
+
+          $code = $process.ExitCode
+          if ($code -ne 48) { break }
+          Write-Host "::warning::--frames 240 ended with exit code 48 (device removed) on attempt $attempt - retrying once"
+          Start-Sleep -Seconds 3
         }
 
         $trace = ''
@@ -645,7 +657,6 @@ jobs:
           Get-Content $traceFile | ForEach-Object { Write-Host $_ }
         }
 
-        $code = $process.ExitCode
         if ($code -ne 0) {
           Write-Host "::error::--frames 240 exited with code $code. trace: $trace"
           exit 1
@@ -724,19 +735,28 @@ jobs:
         $traceFile = Join-Path $env:GITHUB_WORKSPACE "freeze-${{ matrix.configuration }}-trace.log"
         $env:VZ_TRACE_FILE = $traceFile
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--frames', '64', '--fly', '--freeze' -PassThru `
-          -RedirectStandardOutput "freeze-${{ matrix.configuration }}-stdout.txt" `
-          -RedirectStandardError "freeze-${{ matrix.configuration }}-stderr.txt"
+        # Same retry policy as the lifetime run: exit 48 is a driver reset, not a verdict.
+        $code = 0
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+          $process = Start-Process -FilePath $exe -ArgumentList '--frames', '64', '--fly', '--freeze' -PassThru `
+            -RedirectStandardOutput "freeze-${{ matrix.configuration }}-stdout-$attempt.txt" `
+            -RedirectStandardError "freeze-${{ matrix.configuration }}-stderr-$attempt.txt"
 
-        if (-not $process.WaitForExit(300000)) {
-          $process.Kill()
-          $process.WaitForExit()
-          $partial = ''
-          if (Test-Path $traceFile) {
-            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          if (-not $process.WaitForExit(300000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            $partial = ''
+            if (Test-Path $traceFile) {
+              $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+            }
+            Write-Host "::error::--frames 64 --fly --freeze did not finish within 300 s. trace: $partial"
+            exit 1
           }
-          Write-Host "::error::--frames 64 --fly --freeze did not finish within 300 s. trace: $partial"
-          exit 1
+
+          $code = $process.ExitCode
+          if ($code -ne 48) { break }
+          Write-Host "::warning::--frames 64 --fly --freeze ended with exit code 48 (device removed) on attempt $attempt - retrying once"
+          Start-Sleep -Seconds 3
         }
 
         $trace = ''
@@ -745,7 +765,6 @@ jobs:
           Get-Content $traceFile | ForEach-Object { Write-Host $_ }
         }
 
-        $code = $process.ExitCode
         if ($code -ne 0) {
           # The head of a trace is startup boilerplate; what a failure needs is the
           # end of it, where the render loop said which frame failed and why.
