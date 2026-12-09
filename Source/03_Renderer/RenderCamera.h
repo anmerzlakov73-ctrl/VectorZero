@@ -124,6 +124,12 @@ namespace VZ
         Vec3 Forward() const noexcept;
         Vec3 Right() const noexcept;
         f32  Yaw() const noexcept { return m_Yaw; }
+
+        // Turns the camera without an input device. This exists for the automated
+        // lifetime run: a turning camera is exactly when phase 1's previous-frame
+        // pyramid is stale and phase 2 has to rescue what opened up, so it is the
+        // only way to prove the second phase does anything at all.
+        void AddYaw(f32 radians) noexcept;
         f32  Pitch() const noexcept { return m_Pitch; }
 
         f32 MoveSpeed() const noexcept { return m_MoveSpeed; }
