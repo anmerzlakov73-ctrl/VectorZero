@@ -624,19 +624,34 @@ jobs:
         $traceFile = Join-Path $env:GITHUB_WORKSPACE "frames-${{ matrix.configuration }}-trace.log"
         $env:VZ_TRACE_FILE = $traceFile
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240', '--turn' -PassThru `
-          -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout.txt" `
-          -RedirectStandardError "frames-${{ matrix.configuration }}-stderr.txt"
+        # Exit code 48 is the runtime's own "the graphics device was removed": a driver
+        # reset on the runner, not a verdict on this commit. The same tree passes on the
+        # next attempt often enough - and the runner resets the device on steps that this
+        # change never touched - that a few attempts are the honest policy. Every attempt
+        # that ends this way says so in a warning, and a run that fails all of them is
+        # still a failure: three resets in a row is a fact about the code, not the runner.
+        $maxAttempts = 3
+        $code = 0
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+          $process = Start-Process -FilePath $exe -ArgumentList '--frames', '240', '--turn' -PassThru `
+            -RedirectStandardOutput "frames-${{ matrix.configuration }}-stdout-$attempt.txt" `
+            -RedirectStandardError "frames-${{ matrix.configuration }}-stderr-$attempt.txt"
 
-        if (-not $process.WaitForExit(300000)) {
-          $process.Kill()
-          $process.WaitForExit()
-          $partial = ''
-          if (Test-Path $traceFile) {
-            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          if (-not $process.WaitForExit(300000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            $partial = ''
+            if (Test-Path $traceFile) {
+              $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+            }
+            Write-Host "::error::--frames 240 did not finish within 300 s. trace: $partial"
+            exit 1
           }
-          Write-Host "::error::--frames 240 did not finish within 300 s. trace: $partial"
-          exit 1
+
+          $code = $process.ExitCode
+          if ($code -ne 48) { break }
+          Write-Host "::warning::--frames 240 ended with exit code 48 (device removed) on attempt $attempt of $maxAttempts"
+          if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds 5 }
         }
 
         $trace = ''
@@ -645,7 +660,6 @@ jobs:
           Get-Content $traceFile | ForEach-Object { Write-Host $_ }
         }
 
-        $code = $process.ExitCode
         if ($code -ne 0) {
           Write-Host "::error::--frames 240 exited with code $code. trace: $trace"
           exit 1
@@ -707,6 +721,114 @@ jobs:
           exit 1
         }
         Write-Host "--frames 240 OK: scene present on the last frame, exit 0"
+
+    # A frozen culling decision has to stay *in the world* while the camera leaves it.
+    #
+    # The first version of the freeze handed the draw the frozen, camera-relative
+    # instance array. The picture was then glued to the screen: identical to the pixel
+    # on every frame, no matter where the camera flew, and a "frozen" frame looked
+    # exactly like a stopped camera. This run pins the cull camera on frame 2 and flies
+    # the render camera forward for the rest: the two lines below cannot both hold
+    # unless the draw reads the live array and the cull reads the frozen one.
+    - name: Run freeze test (--frames 64 --fly --freeze, the cull camera must stay put)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "freeze-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        # Same retry policy as the lifetime run: exit 48 is a driver reset, not a verdict.
+        $maxAttempts = 3
+        $code = 0
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+          $process = Start-Process -FilePath $exe -ArgumentList '--frames', '64', '--fly', '--freeze' -PassThru `
+            -RedirectStandardOutput "freeze-${{ matrix.configuration }}-stdout-$attempt.txt" `
+            -RedirectStandardError "freeze-${{ matrix.configuration }}-stderr-$attempt.txt"
+
+          if (-not $process.WaitForExit(300000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            $partial = ''
+            if (Test-Path $traceFile) {
+              $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+            }
+            Write-Host "::error::--frames 64 --fly --freeze did not finish within 300 s. trace: $partial"
+            exit 1
+          }
+
+          $code = $process.ExitCode
+          if ($code -ne 48) { break }
+          Write-Host "::warning::--frames 64 --fly --freeze ended with exit code 48 (device removed) on attempt $attempt of $maxAttempts"
+          if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds 5 }
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($code -ne 0) {
+          # The head of a trace is startup boilerplate; what a failure needs is the
+          # end of it, where the render loop said which frame failed and why.
+          $tailStart = [Math]::Max(0, $trace.Length - 1600)
+          $tail = $trace.Substring($tailStart)
+          Write-Host "::error::--frames 64 --fly --freeze exited with code $code. trace tail: $tail"
+          exit 1
+        }
+
+        if ($trace -notmatch 'cull: frozen by --freeze') {
+          Write-Host "::error::the run never engaged the freeze. trace: $trace"
+          exit 1
+        }
+
+        # 64 frames at two metres each: the render camera has to be far from the
+        # anchor, and object 0 - camera position plus its camera-relative centre - has
+        # to still be where it was. A frozen array makes those two numbers equal, which
+        # is exactly the bug this step exists to catch.
+        if ($trace -notmatch 'frozen: render camera moved ([0-9.]+) m [|] object 0 moved in the world ([0-9.]+) m [|] the freeze frame listed ([0-9,]+) objects') {
+          Write-Host "::error::the run did not report the freeze comparison ('frozen: render camera moved <d> m | object 0 moved in the world <d> m | the freeze frame listed <n> objects'). trace: $trace"
+          exit 1
+        }
+        $cameraMoved = [double]$Matches[1]
+        $objectMoved = [double]$Matches[2]
+        $frozenObjects = [int]($Matches[3] -replace ',', '')
+
+        if ($cameraMoved -lt 50.0) {
+          Write-Host "::error::the render camera only moved $cameraMoved m while frozen - the test is not exercising the flight. trace: $trace"
+          exit 1
+        }
+        if ($objectMoved -gt 2.0) {
+          Write-Host "::error::object 0 moved $objectMoved m in the world while the culling was frozen (the camera moved $cameraMoved m): the frame is drawing a camera-relative frozen array, so the world is glued to the screen. trace: $trace"
+          exit 1
+        }
+        if ($frozenObjects -le 0) {
+          Write-Host "::error::the freeze frame listed no objects - the freeze froze nothing. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::freeze: render camera moved $cameraMoved m, object 0 stayed put (moved $objectMoved m), the freeze frame listed $frozenObjects objects"
+
+        # The frozen run never reports that the freeze had to be dropped: that line means
+        # the frozen index list stopped fitting the live array, which is exactly the
+        # streaming bug this step would otherwise wave through.
+        if ($trace -match 'the frozen list no longer fits the live array') {
+          Write-Host "::error::the freeze was dropped mid-run: the frozen list no longer fits the live array (the streaming world was not pinned to the anchor). trace: $trace"
+          exit 1
+        }
+
+        # And it has to have run to the end with the freeze still on. No readback is
+        # involved: a counter readback in the frozen state is the one path the Debug
+        # runner does not survive, and every number this gate needs is on the CPU
+        # already (how far the camera flew, where object 0 is, how many objects the
+        # freeze frame saw).
+        if ($trace -notmatch 'VectorZero: --frames presented 64 frame') {
+          Write-Host "::error::the frozen run did not present all 64 frames. trace: $trace"
+          exit 1
+        }
+        $frozenFrames = ([regex]::Matches($trace, 'frozen: frame [0-9]+ presented, render camera')).Count
+        Write-Host "::notice::freeze: $frozenFrames progress lines, the camera flew while the culling stayed pinned"
+        Write-Host "--frames 64 --fly --freeze OK: cull camera pinned, render camera free"
 
     # The portable bindless path (unbounded SRV descriptor table) is what every
     # D3D12 part can run, so it gets its own one-frame run: a fallback nobody

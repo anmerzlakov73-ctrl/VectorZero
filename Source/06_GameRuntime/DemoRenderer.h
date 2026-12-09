@@ -110,12 +110,20 @@ namespace VZ
         }
 
         // ---- occlusion culling controls --------------------------------------
-        // 'O' toggles the Hi-Z test, 'F' freezes the culling decision (and the
-        // object array it refers to) so the culled geometry can be inspected.
+        // 'O' toggles the Hi-Z test. 'F' freezes the *cull* camera - its matrix, its
+        // instance array and its pyramid - while the render camera (the picture, the
+        // mouse, the keys) keeps flying, so the culled geometry can be inspected from
+        // any angle.
         bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
         bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
-        bool ToggleCullFrozen() noexcept { return m_Scene.ToggleCullFrozen(); }
+        void SetCullFrozen(bool frozen) noexcept { m_Scene.SetCullFrozen(frozen); }
+        void FreezeCullingHere(const Vec3d& worldPosition) noexcept
+        {
+            m_Scene.FreezeCullingHere(worldPosition);
+        }
         bool CullFrozen() const noexcept { return m_Scene.CullFrozen(); }
+        const Vec3d& CullAnchor() const noexcept { return m_Scene.CullAnchor(); }
+        u32 FrozenObjectCount() const noexcept { return m_Scene.FrozenObjectCount(); }
 
         // ---- telemetry -------------------------------------------------------
         u32 ObjectCount() const noexcept { return m_Scene.ObjectCount(); }

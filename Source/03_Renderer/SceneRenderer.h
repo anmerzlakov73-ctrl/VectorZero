@@ -256,17 +256,48 @@ namespace VZ
             return m_OcclusionEnabled;
         }
 
-        // Freeze holds the last culling decision *and* the object array it refers
-        // to: the frame keeps drawing exactly what it drew at the moment of the
-        // freeze while the camera flies on, which is how the culled geometry
-        // becomes visible as empty space behind the walls.
-        void SetCullFrozen(bool frozen) noexcept { m_CullFrozen = frozen; }
-        bool CullFrozen() const noexcept { return m_CullFrozen; }
-        bool ToggleCullFrozen() noexcept
+        // ---- two cameras, not one ---------------------------------------------
+        //
+        // Recording a frame takes a *render* camera: the one the meshes are drawn
+        // with, the one the player flies, the one that always follows the mouse.
+        //
+        // The culling passes get a second one, the *cull* camera. Every frame that
+        // nothing is frozen it is simply a copy of the render camera, so the two are
+        // indistinguishable and the two-phase logic behaves exactly as before. A debug
+        // freeze (the 'F' key) stops only this second one: its view-projection, its
+        // copy of the instance array, the pyramid it culled against and the matrix
+        // that pyramid was rasterised with all stay at the moment of the freeze, while
+        // the render camera keeps flying.
+        //
+        // That split is the whole point of the freeze. Freezing the *render* camera
+        // instead - which is what an earlier version effectively did by handing the
+        // draw the frozen, camera-relative instance array - glued the world to the
+        // screen: the picture was pixel-identical no matter where you flew, and the
+        // culled geometry was never visible from the side. Now the decision is stuck
+        // in the past and the picture is not, so flying around a frozen decision shows
+        // exactly which objects it threw away.
+        void SetCullFrozen(bool frozen) noexcept
         {
-            m_CullFrozen = !m_CullFrozen;
-            return m_CullFrozen;
+            if (m_CullFrozen && !frozen) m_CullHistoryDirty = true;
+            m_CullFrozen = frozen;
         }
+        bool CullFrozen() const noexcept { return m_CullFrozen; }
+
+        // Stop the cull camera where the caller stands. The anchor is needed here and
+        // not on the first frozen frame, because the streaming world has to be pinned
+        // to it from this frame on - the frozen index lists name objects by position in
+        // an array that must not be renumbered underneath them.
+        void FreezeCullingHere(const Vec3d& worldPosition) noexcept
+        {
+            m_CullAnchor = worldPosition;
+            SetCullFrozen(true);
+        }
+
+        // Where the cull camera stopped, in world metres. Valid while frozen: it is
+        // the anchor the streaming world has to be pinned to, so the instance array
+        // the frozen index list points into keeps the same objects in the same order.
+        const Vec3d& CullAnchor() const noexcept { return m_CullAnchor; }
+        u32 FrozenObjectCount() const noexcept { return m_FrozenObjectCount; }
 
         // ---- telemetry -------------------------------------------------------
         // Two ExecuteIndirect calls now: the phase-1 list and the phase-2 rescues.
@@ -413,13 +444,23 @@ namespace VZ
         bool m_CullFrozen = false;
         f32  m_PrevViewProjection[16] = {};          // the matrix the pyramid was built with
 
-        // The frozen frame's object array. A debug freeze has to hold the *objects*
-        // too, not only the decision: the streaming world keeps unloading chunks
-        // while the camera flies on, so a stale index list would point at entities
-        // that no longer exist and draw garbage instead of the frozen picture.
-        GpuObject m_FrozenObjects[kMaxFrameObjects] = {};
-        u32 m_FrozenCount = 0;
-        bool m_FreezeCaptured = false;
+        // The cull camera's position, in world metres. The streaming world is pinned
+        // here while a freeze lasts, so the instance array the frozen index lists point
+        // into keeps the same objects in the same order.
+        Vec3d m_CullAnchor = {};
+
+        // Set on the first frozen frame: while it is true the culling dispatches are not
+        // recorded, so the visible lists, the draw arguments and the pyramid stay the
+        // ones that frame produced. m_FrozenObjectCount is how many objects that frame
+        // saw - a frozen list that suddenly reaches further than the live array means
+        // the streaming world moved underneath it, and the freeze has to be dropped.
+        bool  m_FrozenRecorded = false;
+        u32   m_FrozenObjectCount = 0;
+
+        // Set when a freeze ends: the pyramid and the "previous" matrix describe the
+        // frozen view, and phase 1 must not trust them against a camera that just
+        // jumped back. One frame without occlusion re-establishes both.
+        bool m_CullHistoryDirty = false;
         u32 m_FrustumCount = 0;
         u32 m_OccludedCount = 0;
         u32 m_RescuedCount = 0;
