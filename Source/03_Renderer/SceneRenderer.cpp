@@ -132,9 +132,9 @@ namespace VZ
                                           (normal[2] * normal[2]);
                 if (lengthSquared <= 0.0f) return false;      // degenerate triangle
 
-                const f32 centroid[3] = { (a.Position[0] + b.Position[0] + c.Position[0]) / 3.0f,
-                                          (a.Position[1] + b.Position[1] + c.Position[1]) / 3.0f,
-                                          (a.Position[2] + b.Position[2] + c.Position[2]) / 3.0f };
+                const f32 centroid[3] = { (a[0] + b[0] + c[0]) / 3.0f,
+                                          (a[1] + b[1] + c[1]) / 3.0f,
+                                          (a[2] + b[2] + c[2]) / 3.0f };
 
                 const f32 outward = (normal[0] * centroid[0]) + (normal[1] * centroid[1]) +
                                     (normal[2] * centroid[2]);
