@@ -128,13 +128,15 @@ namespace VZ
             const f64 relativeZ = (static_cast<f64>(center.Z) * 0.001) - cameraZ;
 
             const f32 scale = ScaleFor(index);
+            f32 color[3];
+            ColorFor(index, color);
+
             GpuObject& object = out[index];
             object.Center[0] = static_cast<f32>(relativeX);
             object.Center[1] = static_cast<f32>(relativeY);
             object.Center[2] = static_cast<f32>(relativeZ);
-            object.Radius = RadiusFor(scale);
-            ColorFor(index, object.Color);
-            object.Scale = scale;
+            // One word: the scale the culler needs and the tint the shader needs.
+            object.Packed = GpuObject::Pack(scale, color[0], color[1], color[2]);
         }
 
         return kObjectCount;

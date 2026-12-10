@@ -44,6 +44,9 @@
     <ClInclude Include="UploadRingWindow.h">
       <Filter>Исходные файлы</Filter>
     </ClInclude>
+    <ClInclude Include="BarrierBatch.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
     <ClCompile Include="GpuBuffer.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>
@@ -60,6 +63,9 @@
       <Filter>Исходные файлы</Filter>
     </ClCompile>
     <ClCompile Include="DxilInfo.cpp">
+      <Filter>Исходные файлы</Filter>
+    </ClCompile>
+    <ClCompile Include="BarrierBatch.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>
   </ItemGroup>

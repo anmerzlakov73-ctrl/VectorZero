@@ -149,6 +149,7 @@
     <ClInclude Include="PipelineState.h" />
     <ClInclude Include="DxilInfo.h" />
     <ClInclude Include="UploadRingWindow.h" />
+    <ClInclude Include="BarrierBatch.h" />
     <ClCompile Include="RhiDevice.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -171,6 +172,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="DxilInfo.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="BarrierBatch.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
   </ItemGroup>

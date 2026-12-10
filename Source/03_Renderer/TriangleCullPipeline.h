@@ -75,7 +75,7 @@ namespace VZ
             u32 MeshletCount = 1;
             u32 PhaseCountIndex = 0;
             u32 VertexShift = 8;
-            u32 VertexStride = 24;
+            u32 VertexStride = 8;
             // The append cursors are per phase: both phases build their own list,
             // and a shared cursor would let phase 2 append behind phase 1's back.
             u32 ClusterAppendIndex = 20;

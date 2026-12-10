@@ -88,7 +88,9 @@ namespace VZ
         using Geometry::UnitCubeVertex;
 
         static_assert(sizeof(UnitCubeVertex) == SceneRenderer::kVertexStride,
-                      "the pulled vertex layout must stay at 24 bytes");
+                      "the pulled vertex layout must stay at 8 bytes");
+        static_assert(SceneRenderer::kVertexStride == 8,
+                      "TriangleCull.hlsl pulls 8 bytes per vertex and hard-codes nothing else");
         static_assert(kUnitCubeVertexCount == SceneRenderer::kVertexCount,
                       "the renderer's vertex count must match the shared cube");
 
@@ -107,16 +109,18 @@ namespace VZ
         {
             for (u32 triangle = 0; triangle < (kUnitCubeVertexCount / 3u); ++triangle)
             {
-                const UnitCubeVertex& a = kUnitCubeVertices[(triangle * 3u) + 0u];
-                const UnitCubeVertex& b = kUnitCubeVertices[(triangle * 3u) + 1u];
-                const UnitCubeVertex& c = kUnitCubeVertices[(triangle * 3u) + 2u];
+                // Positions are SNORM16 in the buffer now, so the guard decodes the
+                // very values the GPU will see, not the ones the table was written
+                // from. It is the unpacking itself that is under test here.
+                f32 a[3] = {};
+                f32 b[3] = {};
+                f32 c[3] = {};
+                Geometry::DecodePosition(kUnitCubeVertices[(triangle * 3u) + 0u], a);
+                Geometry::DecodePosition(kUnitCubeVertices[(triangle * 3u) + 1u], b);
+                Geometry::DecodePosition(kUnitCubeVertices[(triangle * 3u) + 2u], c);
 
-                const f32 edge1[3] = { b.Position[0] - a.Position[0],
-                                       b.Position[1] - a.Position[1],
-                                       b.Position[2] - a.Position[2] };
-                const f32 edge2[3] = { c.Position[0] - a.Position[0],
-                                       c.Position[1] - a.Position[1],
-                                       c.Position[2] - a.Position[2] };
+                const f32 edge1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                const f32 edge2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
 
                 const f32 normal[3] = {
                     (edge1[1] * edge2[2]) - (edge1[2] * edge2[1]),
@@ -128,9 +132,9 @@ namespace VZ
                                           (normal[2] * normal[2]);
                 if (lengthSquared <= 0.0f) return false;      // degenerate triangle
 
-                const f32 centroid[3] = { (a.Position[0] + b.Position[0] + c.Position[0]) / 3.0f,
-                                          (a.Position[1] + b.Position[1] + c.Position[1]) / 3.0f,
-                                          (a.Position[2] + b.Position[2] + c.Position[2]) / 3.0f };
+                const f32 centroid[3] = { (a[0] + b[0] + c[0]) / 3.0f,
+                                          (a[1] + b[1] + c[1]) / 3.0f,
+                                          (a[2] + b[2] + c[2]) / 3.0f };
 
                 const f32 outward = (normal[0] * centroid[0]) + (normal[1] * centroid[1]) +
                                     (normal[2] * centroid[2]);
@@ -910,6 +914,11 @@ namespace VZ
 
     void SceneRenderer::Shutdown() noexcept
     {
+        // The batch holds a raw command list pointer; drop it before everything it
+        // points at goes away. Nothing can be pending here - a recording always ends
+        // with the list still open and the batch flushed.
+        m_Barriers.Detach();
+
         if (m_StatsBuffer != nullptr)
         {
             m_StatsBuffer->Release();
@@ -1072,8 +1081,22 @@ namespace VZ
     {
         if ((commandList == nullptr) || (resource == nullptr) || (current == next)) return;
 
+        // Batched: the transition joins whatever else is pending for this list and
+        // goes out with the next FlushBarriers(). The tracked state moves here, so a
+        // second transition of the same resource inside the same burst starts from the
+        // right state - and a transition to the state it is already in records nothing
+        // at all, which is why a steady-state frame submits far fewer barriers than it
+        // has call sites.
+        if (m_Barriers.Target() == commandList)
+        {
+            m_Barriers.Transition(resource, current, next);
+            return;
+        }
+
+        // No batch open for this list: record it the old way rather than lose it.
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         barrier.Transition.pResource = resource;
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barrier.Transition.StateBefore = current;
@@ -1183,17 +1206,22 @@ namespace VZ
         // barrier, or the second one reads whatever happened to be in flight. A
         // global barrier (pResource = nullptr) is the cheap, correct form here -
         // every dispatch in the chain touches the same three buffers.
-        const auto uavBarrier = [commandList]() noexcept
+        //
+        // The hazard joins the batch rather than going out on its own: the three
+        // transitions above and the hazard that opens the chain are one call, and each
+        // of the two between-dispatch hazards is its own call because there is
+        // nothing else to put in it.
+        const auto uavBarrier = [this]() noexcept
         {
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            barrier.UAV.pResource = nullptr;
-            commandList->ResourceBarrier(1, &barrier);
+            m_Barriers.Uav(nullptr);
+            FlushBarriers();
         };
 
         m_TriangleCull.Bind(commandList, constants, resources);
 
+        // The transitions are what the first dispatch depends on, so they go out now,
+        // together with the hazard that makes the previous frame's UAV writes visible.
+        uavBarrier();
         m_TriangleCull.DispatchCone(commandList, kMaxFrameObjects * m_MeshletCount);
         uavBarrier();       // the cluster list the next dispatch enumerates
 
@@ -1209,8 +1237,10 @@ namespace VZ
         m_TriangleCull.DispatchArguments(commandList);
 
         // One barrier closes the chain: the draws are recorded right after this, and
-        // nothing between here and them reads the stream on the CPU.
-        uavBarrier();
+        // nothing between here and them reads the stream on the CPU. It is left in the
+        // batch on purpose - the caller records the stream/arguments transitions
+        // immediately afterwards and both go out in the same call.
+        m_Barriers.Uav(nullptr);
 
         return true;
     }
@@ -1256,6 +1286,13 @@ namespace VZ
     {
         if ((commandList == nullptr) || !IsValid() || (m_SwapChain == nullptr)) return false;
 
+        // Every transition this recording makes goes through one batch, which is
+        // re-aimed at this list and has its accounting cleared. Flushed (by destructor
+        // or explicitly) long before the list is closed, so a missed FlushBarriers()
+        // cannot lose a barrier - though every dispatch, draw and copy has one in
+        // front of it, because that is where the ordering must be preserved.
+        m_Barriers.Reset(commandList);
+
         // Recycle the oldest ring segment (its frame is done) before writing.
         m_UploadRing.BeginFrame(completedFenceValue);
 
@@ -1276,6 +1313,17 @@ namespace VZ
         const Mat4 viewProjection = camera.ViewProjection(aspect);
         FrameConstants* frame = static_cast<FrameConstants*>(constants.Cpu);
         for (u32 index = 0; index < 16u; ++index) frame->ViewProjection[index] = viewProjection.m[index];
+
+        // The six flat face colours, in the order FaceIndexOf() in the shaders names
+        // them (+X, -X, +Y, -Y, +Z, -Z). Written every frame because the constant
+        // block is ring-allocated, and cheap: 96 bytes.
+        for (u32 face = 0; face < Geometry::kUnitCubeFaceCount; ++face)
+        {
+            frame->FaceColor[face][0] = Geometry::kCubeFaceColor[face][0];
+            frame->FaceColor[face][1] = Geometry::kCubeFaceColor[face][1];
+            frame->FaceColor[face][2] = Geometry::kCubeFaceColor[face][2];
+            frame->FaceColor[face][3] = 1.0f;
+        }
 
         // The culling pass needs both matrices: the one the pyramid was rasterised
         // with (previous frame) and this frame's. They travel in a root CBV because
@@ -1499,6 +1547,9 @@ namespace VZ
                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         TransitionTo(commandList, m_ArgumentsPhase2.Resource(), m_Arguments2State,
                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // Six transitions in one call, and the clear below is the first thing that
+        // depends on them.
+        FlushBarriers();
 
         // Occlusion needs a pyramid that describes a real frame; the first frame
         // builds one and gets to use it from the second frame on.
@@ -1558,13 +1609,10 @@ namespace VZ
         }
 
         // ---- draw 1: everything phase 1 kept ---------------------------------
-        {
-            D3D12_RESOURCE_BARRIER uav{};
-            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            uav.UAV.pResource = nullptr;
-            commandList->ResourceBarrier(1, &uav);
-        }
+        //
+        // The UAV hazard that closes the cull chain and the transition that hands the
+        // list to the vertex shader are one barrier call, not two.
+        m_Barriers.Uav(nullptr);
 
         TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1580,6 +1628,7 @@ namespace VZ
 
         if (triangleActive)
         {
+            FlushBarriers();
             if (!RecordTriangleCull(commandList, m_VisiblePhase1.Resource(),
                                     m_ClusterList1.Resource(), m_Cluster1State,
                                     m_TriangleStream1.Resource(), m_Stream1State,
@@ -1599,6 +1648,7 @@ namespace VZ
             TransitionTo(commandList, m_TriangleArguments1.Resource(), m_TriangleArguments1State,
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
+            FlushBarriers();
             RecordTriangleDraw(commandList, m_TriangleArguments1.Resource(), m_TriangleStreamSlot1,
                                constants.Gpu);
         }
@@ -1606,6 +1656,8 @@ namespace VZ
         {
             TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+
+            FlushBarriers();
             RecordDraw(commandList, m_ArgumentsPhase1.Resource(), m_VisibleSlot, constants.Gpu);
         }
 
@@ -1626,6 +1678,7 @@ namespace VZ
             TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
+            FlushBarriers();
             if (!m_HiZ.Build(commandList, m_Bindless))
             {
                 return WriteDiagnostic("Hi-Z build: ", m_HiZ.LastErrorText());
@@ -1671,6 +1724,7 @@ namespace VZ
                 };
 
                 TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                FlushBarriers();
                 const u32 pyramidX = (m_HiZ.BaseWidth() > kProbeTexels)
                                          ? ((m_HiZ.BaseWidth() / 2u) - (kProbeTexels / 2u))
                                          : 0u;
@@ -1678,6 +1732,7 @@ namespace VZ
                 TransitionTo(commandList, m_HiZ.Resource(), m_HiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
                 TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                FlushBarriers();
                 const u32 depthX = (static_cast<u32>(depthDesc.Width) > kProbeTexels)
                                        ? ((static_cast<u32>(depthDesc.Width) / 2u) - (kProbeTexels / 2u))
                                        : 0u;
@@ -1690,7 +1745,7 @@ namespace VZ
             TransitionTo(commandList, m_HiZ.Resource(), m_HiZState,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
+            FlushBarriers();        // both are read again by the phase-2 dispatch below
         }
 
         // Phase 2 and its argument builder are part of the same frozen decision: while
@@ -1701,6 +1756,7 @@ namespace VZ
         {
             if (occlusionActive)
             {
+                FlushBarriers();
                 // Same bindings, new pyramid, current matrix: only what is *still*
                 // hidden stays hidden.
                 m_CullPipeline.DispatchPhase2(commandList, kMaxFrameObjects);
@@ -1723,6 +1779,7 @@ namespace VZ
             TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
+            FlushBarriers();
             if (!frozen)
             {
                 if (!RecordTriangleCull(commandList, m_VisiblePhase2.Resource(),
@@ -1747,6 +1804,7 @@ namespace VZ
         {
             TransitionTo(commandList, m_Counter.Resource(), m_CounterState,
                          D3D12_RESOURCE_STATE_COPY_SOURCE);
+            FlushBarriers();
 
             commandList->CopyBufferRegion(m_StatsBuffer, 0, m_Counter.Resource(), 0, kCounterBytes);
 
@@ -1758,6 +1816,7 @@ namespace VZ
             // can never come from different frames.
             TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
                          D3D12_RESOURCE_STATE_COPY_SOURCE);
+            FlushBarriers();
             commandList->CopyBufferRegion(m_StatsBuffer, kCounterBytes, m_VisiblePhase1.Resource(), 0,
                                           kVisibleProbeBytes);
             TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
@@ -1765,16 +1824,14 @@ namespace VZ
         }
 
         // ---- draw 2: whatever phase 2 rescued --------------------------------
-        {
-            D3D12_RESOURCE_BARRIER uav{};
-            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            uav.UAV.pResource = nullptr;
-            commandList->ResourceBarrier(1, &uav);
-        }
+        //
+        // Same shape as draw 1: the hazard that closes the chain and whatever the
+        // draw needs transitioned travel as one call.
+        m_Barriers.Uav(nullptr);
 
         if (m_TriangleCullingEnabled)
         {
+            FlushBarriers();
             RecordTriangleDraw(commandList, m_TriangleArguments2.Resource(), m_TriangleStreamSlot2,
                                constants.Gpu);
         }
@@ -1785,6 +1842,7 @@ namespace VZ
             TransitionTo(commandList, m_ArgumentsPhase2.Resource(), m_Arguments2State,
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
+            FlushBarriers();
             RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, constants.Gpu);
         }
 
