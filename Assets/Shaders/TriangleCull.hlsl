@@ -223,7 +223,7 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
 {
     const uint maxTriangles = max(g_Cull.MaxTrianglesPerCluster, 1u);
     const uint entry = threadId.x / maxTriangles;
-    const uint local = threadId.x - (entry * maxTriangles);
+    const uint localIndex = threadId.x - (entry * maxTriangles);
 
     const uint clusterCount = min(g_Counters[g_Cull.ClusterAppendIndex], g_Cull.ClusterCapacity);
     if (entry >= clusterCount) return;
@@ -233,15 +233,17 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
     const uint clusterIndex = packedCluster & 255u;
 
     const Meshlet cluster = g_Meshlets[clusterIndex];
-    if (local >= cluster.TriangleCount) return;
+    if (localIndex >= cluster.TriangleCount) return;
 
     const uint objectIndex = g_Visible[slot];
     const GpuObject object = g_Objects[objectIndex];
 
-    const uint triangle = cluster.FirstTriangle + local;
-    const uint3 corners = uint3(g_Indices[(triangle * 3u) + 0u],
-                                g_Indices[(triangle * 3u) + 1u],
-                                g_Indices[(triangle * 3u) + 2u]);
+    // `triangle` is a reserved word in HLSL (the geometry-shader primitive type),
+    // which is why this index is called triangleIndex and not triangle.
+    const uint triangleIndex = cluster.FirstTriangle + localIndex;
+    const uint3 corners = uint3(g_Indices[(triangleIndex * 3u) + 0u],
+                                g_Indices[(triangleIndex * 3u) + 1u],
+                                g_Indices[(triangleIndex * 3u) + 2u]);
 
     // Vertex pulling: the same 24-byte records the mesh pass reads, scaled and
     // rebased by the instance, then transformed to clip space *here* so the
