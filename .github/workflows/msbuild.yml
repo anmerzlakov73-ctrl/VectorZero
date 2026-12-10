@@ -783,6 +783,13 @@ jobs:
           Write-Host "::error::the render loop did not report a status line at frame 128 (did it stop early?). trace: $trace"
           exit 1
         }
+        # Surfaced as a notice, not a gate: the smoothed frame time after 128 frames
+        # is a settled number (the three-frame smoke sample is not - it is mostly
+        # startup), and it is the only frame-time figure a headless run can report.
+        # A regression shows up here as a larger number than the last run's.
+        if ($trace -match 'status: 128 frames [|] ([0-9.]+) ms [|] ring ([0-9]+) of ([0-9]+) bytes') {
+          Write-Host "::notice::frame time: $($Matches[1]) ms after 128 frames (smoothed, Debug|Release as reported), upload ring $($Matches[2]) of $($Matches[3]) bytes per frame"
+        }
 
         # The loop must have run all 240 frames and said so.
         if ($trace -notmatch 'VectorZero: --frames presented 240 frame') {
