@@ -31,6 +31,7 @@ namespace
         bool SmokeTest = false;         // --smoke: present one frame, then exit 0
         bool ForceDescriptorTable = false;  // --descriptor-table: portable bindless path
         bool ForceWarp = false;             // --warp: software rasterizer (driver triage)
+        bool GpuValidation = false;         // --gpu-validation: debug layer's GPU validation
         bool StreamTest = false;            // --stream-test: headless streaming determinism run
         bool Turn = false;                  // --turn: yaw the camera each frame (phase-2 test)
         bool Fly = false;                   // --fly: move the camera every frame (freeze test)
@@ -121,6 +122,11 @@ namespace
         // WARP is the software rasterizer: the way to tell a driver problem from an
         // engine problem without a second machine.
         options.ForceWarp = HasArgument(commandLine, L"--warp");
+        // --gpu-validation instruments every shader through the debug layer's GPU-based
+        // validation. It is the only thing that reports out-of-range UAV access, reads
+        // of uninitialised memory and barrier hazards *before* they become a hang, and
+        // it is why the CI smoke run is not just a "did it draw" test.
+        options.GpuValidation = HasArgument(commandLine, L"--gpu-validation");
         // --stream-test: no window and no device. It streams the world across a grid
         // walk, returns to the starting chunk and compares checksums, so the
         // determinism promise is verified by the shipped code on every CI run.
@@ -974,13 +980,59 @@ int WINAPI wWinMain(
     VZ::StartupTrace::Write(L"VectorZero: creating the D3D12 device\n");
     Rhi::RhiDevice rhiDevice;
     if (options.ForceWarp) VZ::StartupTrace::Write(L"VectorZero: --warp, software rasterizer\n");
-    if (!rhiDevice.Initialize(options.ForceWarp))  // hardware GPU, else WARP
+    if (!rhiDevice.Initialize(options.ForceWarp, options.GpuValidation))  // hardware GPU, else WARP
     {
         ReportFatal(L"Direct3D 12 device creation", 41, interactive);
         window.AttachInput(nullptr);
         input.Shutdown();
         window.Destroy();
         return 41;
+    }
+
+    // ---- wave operations -------------------------------------------------------
+    // The culling pass compacts its appends per wave, so the wave intrinsics are not
+    // an optimisation the code can fall back from: without them every
+    // WaveActiveCountBits() in Cull.hlsl and TriangleCull.hlsl is undefined
+    // behaviour. It is a device feature (D3D12_OPTIONS1), not a shader-model one, and
+    // WARP always answers yes - which is exactly why this is checked here, on the
+    // machine that has the real driver, instead of being inferred from a green CI run.
+    {
+        const Rhi::DeviceCapabilities& caps = rhiDevice.Capabilities();
+
+        wchar_t line[192] = {};
+        VZ::u32 length = 0;
+        if (caps.WaveOps)
+        {
+            AppendText(line, 192, length, L"wave ops: available, ");
+            AppendUnsigned(line, 192, length, caps.WaveLaneCountMin);
+            AppendText(line, 192, length, L"..");
+            AppendUnsigned(line, 192, length, caps.WaveLaneCountMax);
+            AppendText(line, 192, length, L" lanes");
+        }
+        else
+        {
+            AppendText(line, 192, length, L"wave ops: NOT supported by this device");
+        }
+        AppendText(line, 192, length, L" | shader model ");
+        AppendUnsigned(line, 192, length, caps.ShaderModelMajor);
+        AppendText(line, 192, length, L".");
+        AppendUnsigned(line, 192, length, caps.ShaderModelMinor);
+        AppendText(line, 192, length, rhiDevice.GpuValidationEnabled() ? L" | GPU validation on"
+                                                                       : L" | GPU validation off");
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+
+        if (!caps.WaveOps)
+        {
+            // Refusing here is the honest failure: the alternative is a device removal
+            // a few seconds later, blamed on the driver.
+            ReportFatal(L"culling requires wave operations (D3D12_OPTIONS1.WaveOps)", 64, interactive);
+            rhiDevice.Shutdown();
+            window.AttachInput(nullptr);
+            input.Shutdown();
+            window.Destroy();
+            return 64;
+        }
     }
 
     VZ::StartupTrace::Write(L"VectorZero: creating the swap chain\n");

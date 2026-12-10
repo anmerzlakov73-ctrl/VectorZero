@@ -99,7 +99,7 @@ struct DrawConstants
     uint TriangleSlot;  // bindless slot of the compacted triangle stream
     uint VertexShift;   // 8: a stream entry is (object << 8) | vertex
     uint MeshletSlot;   // bindless slot of the cooked cluster table (unused here)
-    uint Reserved;
+    uint ObjectCount;   // object records in the instance buffer, for the clamp below
 };
 
 // b1: root CBV, written into the upload ring every frame.
@@ -128,8 +128,9 @@ VsOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     ByteAddressBuffer visible  = g_Buffers[g_Draw.VisibleSlot];
     ByteAddressBuffer objects  = g_Buffers[g_Draw.ObjectSlot];
 
-    // visible[instanceId] -> object index -> one 16-byte object record.
-    const uint objectIndex = visible.Load(instanceId * 4u);
+    // visible[instanceId] -> object index -> one 16-byte object record. Clamped, not
+    // trusted: see the note in Mesh.hlsl - an out-of-range load is a device removal.
+    const uint objectIndex = min(visible.Load(instanceId * 4u), g_Draw.ObjectCount - 1u);
     const float4 centerAndPacked = asfloat(objects.Load4(objectIndex * 16u));
 
     GpuObject object;
@@ -168,8 +169,8 @@ VsOutput VSMainTriangles(uint vertexId : SV_VertexID)
     ByteAddressBuffer vertices  = g_Buffers[g_Draw.VertexSlot];
 
     const uint packed = triangles.Load(vertexId * 4u);
-    const uint objectIndex = packed >> g_Draw.VertexShift;
-    const uint localVertex = packed & ((1u << g_Draw.VertexShift) - 1u);
+    const uint objectIndex = min(packed >> g_Draw.VertexShift, g_Draw.ObjectCount - 1u);
+    const uint localVertex = min(packed & ((1u << g_Draw.VertexShift) - 1u), g_Draw.VertexCount - 1u);
 
     const float4 centerAndPacked = asfloat(objects.Load4(objectIndex * 16u));
 

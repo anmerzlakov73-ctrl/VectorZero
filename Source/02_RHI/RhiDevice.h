@@ -53,6 +53,18 @@ namespace VZ
             u32  ResourceBindingTier = 1;       // 1, 2 or 3
             bool DirectHeapIndexing = false;    // ResourceDescriptorHeap[] (SM 6.6 + tier 3)
             bool DescriptorTable = false;       // unbounded SRV array (tier 2+)
+
+            // D3D12_OPTIONS1. WaveOps is the one the culling pass cannot work without:
+            // WaveActiveCountBits / WavePrefixCountBits / WaveIsFirstLane /
+            // WaveReadLaneFirst are what make the append one atomic per wave instead of
+            // one per thread. It is a *device* capability, not a shader-model one - a
+            // device can advertise SM 6.0 and still answer FALSE here - so it is asked
+            // for rather than assumed, and the wave width is reported because the
+            // compaction is per wave, not per group: 32 and 64 both work, and the
+            // numbers differ.
+            bool WaveOps = false;
+            u32  WaveLaneCountMin = 0;
+            u32  WaveLaneCountMax = 0;
         };
 
         class RhiDevice
@@ -69,12 +81,17 @@ namespace VZ
             // Creates the factory, adapter, device and direct command queue.
             // forceWarp skips hardware enumeration and goes straight to WARP
             // (useful for automated tests and for diagnosing driver issues).
-            bool Initialize(bool forceWarp = false) noexcept;
+            // gpuValidation turns on the debug layer's GPU-based validation, which
+            // catches exactly what a WARP run cannot: out-of-range UAV access, reads of
+            // uninitialised resources and barrier hazards, i.e. the class of bug that
+            // hangs real hardware instead of drawing the wrong pixel.
+            bool Initialize(bool forceWarp = false, bool gpuValidation = false) noexcept;
             void Shutdown() noexcept;
 
             bool IsValid() const noexcept { return (m_Device != nullptr) && (m_CommandQueue != nullptr); }
             bool IsWarp() const noexcept { return m_IsWarp; }
             bool DebugLayerEnabled() const noexcept { return m_DebugLayer; }
+            bool GpuValidationEnabled() const noexcept { return m_GpuValidation; }
 
             // Adapter description as reported by DXGI (WARP adapter when IsWarp()).
             const wchar_t* AdapterName() const noexcept { return m_AdapterName; }
@@ -95,6 +112,7 @@ namespace VZ
             ID3D12CommandQueue* m_CommandQueue = nullptr;
             bool                m_IsWarp = false;
             bool                m_DebugLayer = false;
+            bool                m_GpuValidation = false;
             wchar_t             m_AdapterName[kAdapterNameLength] = {};
             DeviceCapabilities  m_Capabilities;
 
