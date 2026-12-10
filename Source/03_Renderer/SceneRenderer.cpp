@@ -969,7 +969,10 @@ namespace VZ
         m_Stream2State = D3D12_RESOURCE_STATE_COMMON;
         m_TriangleArguments1State = D3D12_RESOURCE_STATE_COMMON;
         m_TriangleArguments2State = D3D12_RESOURCE_STATE_COMMON;
-        m_TriangleCullingEnabled = false;
+        // Back to the default, not to "off": Initialize() begins with Shutdown(),
+        // and a reset that turned the pass off would leave every run drawing the
+        // fallback path while the telemetry said it was culling.
+        m_TriangleCullingEnabled = true;
         m_ClustersTested = 0;
         m_ClustersConeCulled = 0;
         m_TrianglesConeCulled = 0;
