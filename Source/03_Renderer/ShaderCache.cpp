@@ -139,12 +139,17 @@ namespace VZ
         case Id::MeshPS:          return L"Mesh.ps.dxil";
         case Id::MeshTableVS:     return L"MeshTable.vs.dxil";
         case Id::MeshTablePS:     return L"MeshTable.ps.dxil";
+        case Id::MeshTrianglesVS:      return L"MeshTriangles.vs.dxil";
+        case Id::MeshTableTrianglesVS: return L"MeshTableTriangles.vs.dxil";
         case Id::CullPhase1CS:       return L"Cull.cs.dxil";
         case Id::CullArguments1CS:   return L"CullArgs.cs.dxil";
         case Id::CullPhase2CS:       return L"CullAgain.cs.dxil";
         case Id::CullArguments2CS:   return L"CullArgsAgain.cs.dxil";
         case Id::HiZCopyCS:          return L"BuildHiZ.cs.dxil";
         case Id::HiZDownsampleCS:    return L"BuildHiZMips.cs.dxil";
+        case Id::ConeCullCS:             return L"ConeCull.cs.dxil";
+        case Id::TriangleCullCS:         return L"TriangleCull.cs.dxil";
+        case Id::TriangleArgumentsCS:    return L"TriangleArgs.cs.dxil";
         default:                  return L"";
         }
     }

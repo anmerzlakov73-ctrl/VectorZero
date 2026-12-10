@@ -50,6 +50,7 @@ namespace VZ
             case Key::R: return 'R';
             case Key::F: return 'F';
             case Key::O: return 'O';
+            case Key::T: return 'T';
             case Key::Space: return kVkSpace;
             case Key::LeftShift: return kVkLeftShift;
             case Key::LeftControl: return kVkLeftCtrl;

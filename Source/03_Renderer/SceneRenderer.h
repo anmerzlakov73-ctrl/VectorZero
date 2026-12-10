@@ -9,8 +9,10 @@
 #include "03_Renderer/CullPipeline.h"
 #include "03_Renderer/GpuScene.h"
 #include "03_Renderer/HiZPyramid.h"
+#include "03_Renderer/MeshletAsset.h"
 #include "03_Renderer/RenderCamera.h"
 #include "03_Renderer/ShaderCache.h"
+#include "03_Renderer/TriangleCullPipeline.h"
 
 //
 // SceneRenderer.h - the GPU-driven frame.
@@ -96,8 +98,9 @@ namespace VZ
 
         static constexpr u32 kInitFailureExitCode = 50;
 
-        // b0 of the mesh pass (see DrawConstants in Mesh.hlsl).
-        static constexpr u32 kRootConstantCount = 4;
+        // b0 of the mesh pass (see DrawConstants in Mesh.hlsl): the four buffers the
+        // draw can pull from, plus the packing shift of the triangle stream.
+        static constexpr u32 kRootConstantCount = 8;
 
         // Root parameter index of the unbounded SRV table (descriptor-table mode):
         // [0] = b0 constants, [1] = b1 CBV, [2] = the table.
@@ -123,7 +126,8 @@ namespace VZ
         // The shared counter block (see CullPipeline::CullCounter):
         // [0] visible total, [1] phase-1 append index, [2] frustum-passed,
         // [3] occluded, [4] candidate append, [5] phase-2 append,
-        // [6] resolved phase-1 count, [7..15] reserved.
+        // [6] resolved phase-1 count, [7..10] Hi-Z diagnostics,
+        // [11..19] the triangle funnel, [20..23] the per-phase append cursors.
         static constexpr u32 kCounterCount = static_cast<u32>(CullCounter::Count);
         static constexpr u32 kCounterBytes = kCounterCount * 4u;
 
@@ -148,6 +152,23 @@ namespace VZ
         // D3D12_DRAW_ARGUMENTS is four 32-bit fields.
         static constexpr u32 kArgumentBytes = 16u;
 
+        // ---- two-level geometry culling --------------------------------------
+        //
+        // The cooked meshlet table decides the real numbers at load time; these are
+        // the ceilings the buffers are allocated with, and the reason a frame cannot
+        // silently truncate a list.
+        //
+        // Clusters per object: the cooked cube has six (one per face), and the
+        // dispatch bound needs an upper limit before the asset is loaded. Eight
+        // leaves room for a mesh that splits a little finer without recompiling the
+        // renderer - a meshlet list longer than this is refused at load time rather
+        // than clipped at draw time.
+        static constexpr u32 kMaxClustersPerObject = 8;
+
+        // A stream entry is one packed (instance, vertex) pair; three per triangle,
+        // and an instance can contribute at most the whole mesh.
+        static constexpr u32 kStreamEntriesPerTriangle = 3u;
+
         // One vertex as the GPU sees it; mirrored by Mesh.hlsl.
         struct Vertex
         {
@@ -168,7 +189,14 @@ namespace VZ
             u32 VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;
             u32 ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
             u32 VertexCount = kVertexCount;
+            u32 TriangleSlot = Rhi::BindlessHeap::kInvalidSlot;
+            u32 VertexShift = 8;                 // packed (object << 8) | vertex
+            u32 MeshletSlot = Rhi::BindlessHeap::kInvalidSlot;
+            u32 Reserved = 0;
         };
+
+        static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
+                      "DrawConstants must stay one 32-bit value per root constant");
 
         SceneRenderer() noexcept = default;
         ~SceneRenderer() noexcept { Shutdown(); }
@@ -185,10 +213,19 @@ namespace VZ
 
         bool IsValid() const noexcept
         {
+            // The triangle half is part of the contract, not an optional extra: a
+            // frame recorded without it would draw the fallback path while the
+            // telemetry claimed compute culling. m_TrianglePipelineState is only
+            // valid once CreateMeshPipeline() built it, and CreateMeshletResources()
+            // has run by the time the renderer reports itself ready.
             return (m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot) &&
                    (m_VisibleSlot != Rhi::BindlessHeap::kInvalidSlot) &&
                    (m_ObjectSlot != Rhi::BindlessHeap::kInvalidSlot) &&
-                   m_PipelineState.IsValid() && m_CullPipeline.IsValid();
+                   (m_TriangleStreamSlot1 != Rhi::BindlessHeap::kInvalidSlot) &&
+                   (m_TriangleStreamSlot2 != Rhi::BindlessHeap::kInvalidSlot) &&
+                   m_PipelineState.IsValid() && m_CullPipeline.IsValid() &&
+                   m_TrianglePipelineState.IsValid() && m_TriangleCull.IsValid() &&
+                   m_MeshletAsset.IsLoaded();
         }
 
         InitStage LastStage() const noexcept { return m_LastStage; }
@@ -330,6 +367,36 @@ namespace VZ
         const u32* VisibleProbe() const noexcept { return m_VisibleProbe; }
         bool StatsAvailable() const noexcept { return m_StatsAvailable; }
 
+        // ---- the triangle funnel (last frame that was read back) --------------
+        //
+        // Level 1: clusters of the visible instances that the normal cone tested, and
+        // how many of them were rejected as a unit.
+        u32 ClustersTested() const noexcept { return m_ClustersTested; }
+        u32 ClustersConeCulled() const noexcept { return m_ClustersConeCulled; }
+        // Triangles owned by those rejected clusters: they never reached level 2.
+        u32 TrianglesConeCulled() const noexcept { return m_TrianglesConeCulled; }
+        // Level 2: triangles of the surviving clusters, and where each one went. The
+        // four outcomes add up to the tested count exactly - that identity is what
+        // the CI gate checks, because a funnel that does not close is a culling pass
+        // that is quietly dropping geometry.
+        u32 TrianglesTested() const noexcept { return m_TrianglesTested; }
+        u32 TrianglesBackface() const noexcept { return m_TrianglesBackface; }
+        u32 TrianglesFrustum() const noexcept { return m_TrianglesFrustum; }
+        u32 TrianglesSubpixel() const noexcept { return m_TrianglesSubpixel; }
+        u32 TrianglesEmitted() const noexcept { return m_TrianglesEmitted; }
+        u32 TrianglesDrawn() const noexcept { return m_TrianglesDrawn; }
+
+        // ---- meshlet data the draw is driven by --------------------------------
+        u32 MeshletCount() const noexcept { return m_MeshletCount; }
+        u32 MeshTriangleCount() const noexcept { return m_MeshTriangleCount; }
+        u32 MaxTrianglesPerCluster() const noexcept { return m_MaxTrianglesPerCluster; }
+
+        // Off for an A/B: the draws fall back to one instance per visible object with
+        // 36 vertices and the rasterizer's own back-face test, which is what the
+        // renderer did before the triangle pipeline existed.
+        void SetTriangleCullingEnabled(bool enabled) noexcept { m_TriangleCullingEnabled = enabled; }
+        bool TriangleCullingEnabled() const noexcept { return m_TriangleCullingEnabled; }
+
         // Asks the next RecordFrame() to copy the counter into a readback buffer.
         void RequestStats() noexcept { m_StatsRequested = true; }
         bool StatsPending() const noexcept { return m_StatsRequested; }
@@ -399,6 +466,36 @@ namespace VZ
                         u32 visibleSlot,
                         D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept;
 
+        // The triangle-stream variant: same command, but the draw reads the compact
+        // stream the compute pass wrote and the vertex shader decodes (instance,
+        // vertex) from it. The pipeline state for it has rasterizer culling *off* -
+        // the back faces were already removed on the GPU, and leaving the rasterizer
+        // out of it is what makes that claim checkable instead of merely plausible.
+        void RecordTriangleDraw(ID3D12GraphicsCommandList* commandList,
+                                ID3D12Resource* arguments,
+                                u32 triangleSlot,
+                                D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept;
+
+        // Runs the three dispatches of one phase (phaseNumber is 1 or 2: which pair of
+        // append cursors it uses) and leaves the stream and the draw
+        // arguments ready for RecordTriangleDraw(). Returns false on a diagnostic.
+        bool RecordTriangleCull(ID3D12GraphicsCommandList* commandList,
+                                ID3D12Resource* visibleList,
+                                ID3D12Resource* clusterList,
+                                D3D12_RESOURCE_STATES& clusterState,
+                                ID3D12Resource* stream,
+                                D3D12_RESOURCE_STATES& streamState,
+                                ID3D12Resource* arguments,
+                                D3D12_RESOURCE_STATES& argumentsState,
+                                D3D12_GPU_VIRTUAL_ADDRESS frameConstants,
+                                D3D12_GPU_VIRTUAL_ADDRESS objects,
+                                u32 phaseNumber,
+                                u32 phaseCounterIndex) noexcept;
+
+        // Loads the cooked meshlet blob the cooker wrote, validates it against the
+        // built-in unit cube, and creates the buffers the culling pass reads.
+        bool CreateMeshletResources(Rhi::RhiDevice& device, InitStage& stage) noexcept;
+
         // Writes the diagnostic and, in a debug build, dumps the debug layer.
         bool FailIndirect(Rhi::RhiDevice& device, const char* message) noexcept;
 
@@ -414,6 +511,7 @@ namespace VZ
         Rhi::RootSignature         m_RootSignature;
         Rhi::PipelineState         m_PipelineState;
         CullPipeline               m_CullPipeline;
+        TriangleCullPipeline       m_TriangleCull;
         HiZPyramid                 m_HiZ;
         ID3D12CommandSignature*    m_CommandSignature = nullptr;
 
@@ -424,6 +522,25 @@ namespace VZ
         Rhi::GpuBuffer m_Counter;
         Rhi::GpuBuffer m_ArgumentsPhase1;
         Rhi::GpuBuffer m_ArgumentsPhase2;
+
+        // ---- geometry culling resources (see TriangleCullPipeline.h) ----------
+        MeshletAsset   m_MeshletAsset;         // the cooked blob, validated at load
+        Rhi::GpuBuffer m_MeshIndices;          // cooked, cluster-ordered triangle list
+        Rhi::GpuBuffer m_MeshletTable;         // cooked clusters (sphere + cone)
+        Rhi::GpuBuffer m_ClusterList1;         // surviving clusters of the phase-1 list
+        Rhi::GpuBuffer m_ClusterList2;
+        Rhi::GpuBuffer m_TriangleStream1;      // packed (instance, vertex), 3 per triangle
+        Rhi::GpuBuffer m_TriangleStream2;
+        Rhi::GpuBuffer m_TriangleArguments1;   // ExecuteIndirect arguments of each stream
+        Rhi::GpuBuffer m_TriangleArguments2;
+        Rhi::PipelineState m_TrianglePipelineState;   // VSMainTriangles, rasterizer culling off
+
+        u32 m_TriangleStreamSlot1 = Rhi::BindlessHeap::kInvalidSlot;
+        u32 m_TriangleStreamSlot2 = Rhi::BindlessHeap::kInvalidSlot;
+        u32 m_MeshletCount = 0;
+        u32 m_MeshTriangleCount = 0;
+        u32 m_MaxTrianglesPerCluster = 0;
+        u32 m_StreamCapacity = 0;              // in entries, a multiple of 3
 
         ID3D12Resource* m_StatsBuffer = nullptr;    // READBACK heap, kCounterBytes
 
@@ -455,6 +572,12 @@ namespace VZ
         D3D12_RESOURCE_STATES m_CounterState = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES m_Arguments1State = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES m_Arguments2State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Cluster1State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Cluster2State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Stream1State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_Stream2State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_TriangleArguments1State = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES m_TriangleArguments2State = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES m_HiZState = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES m_DepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
         ID3D12Resource* m_DepthResource = nullptr;   // borrowed; re-checked every frame
@@ -490,6 +613,21 @@ namespace VZ
         u32 m_HiZNearestSum = 0;
         u32 m_HiZFarthestSum = 0;
         u32 m_LastCullFlags = 0;
+
+        // The triangle funnel, from the same readback as the instance numbers.
+        u32 m_ClustersTested = 0;
+        u32 m_ClustersConeCulled = 0;
+        u32 m_TrianglesConeCulled = 0;
+        u32 m_TrianglesTested = 0;
+        u32 m_TrianglesBackface = 0;
+        u32 m_TrianglesFrustum = 0;
+        u32 m_TrianglesSubpixel = 0;
+        u32 m_TrianglesEmitted = 0;
+        u32 m_TrianglesDrawn = 0;
+        bool m_TriangleCullingEnabled = true;
+        // True when the last recorded frame actually ran the triangle pass (it is
+        // skipped while the culling is frozen, and when it is switched off).
+        bool m_TriangleCullingActive = false;
 
         InitStage m_LastStage = InitStage::Count;
         char m_Diagnostic[kDiagnosticCapacity] = {};

@@ -58,12 +58,17 @@ namespace VZ
             MeshPS,             // Mesh.ps.dxil
             MeshTableVS,        // MeshTable.vs.dxil  (SM 6.0, unbounded table)
             MeshTablePS,        // MeshTable.ps.dxil
+            MeshTrianglesVS,        // MeshTriangles.vs.dxil       (triangle stream, SM 6.6)
+            MeshTableTrianglesVS,   // MeshTableTriangles.vs.dxil  (triangle stream, SM 6.0)
             CullPhase1CS,       // Cull.cs.dxil          (frustum + previous-frame occlusion)
             CullArguments1CS,   // CullArgs.cs.dxil      (phase-1 draw arguments)
             CullPhase2CS,       // CullAgain.cs.dxil     (candidates vs this frame's pyramid)
             CullArguments2CS,   // CullArgsAgain.cs.dxil (phase-2 draw arguments)
             HiZCopyCS,          // BuildHiZ.cs.dxil      (depth -> mip 0)
             HiZDownsampleCS,    // BuildHiZMips.cs.dxil  (mip n-1 -> mip n)
+            ConeCullCS,         // ConeCull.cs.dxil      (level 1: the meshlet normal cone)
+            TriangleCullCS,     // TriangleCull.cs.dxil  (level 2: back face / frustum / sub-pixel)
+            TriangleArgumentsCS,// TriangleArgs.cs.dxil  (the stream's D3D12_DRAW_ARGUMENTS)
             Count
         };
 

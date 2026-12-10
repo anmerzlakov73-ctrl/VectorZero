@@ -27,6 +27,10 @@ struct DrawConstants
     uint VisibleSlot;
     uint ObjectSlot;
     uint VertexCount;
+    uint TriangleSlot;
+    uint VertexShift;
+    uint MeshletSlot;
+    uint Reserved;
 };
 
 struct FrameConstants
@@ -59,6 +63,37 @@ VsOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     const float4 colorScale = asfloat(objects.Load4(objectOffset + 16u));
 
     const uint vertexOffset = vertexId * 24u;
+    const float3 localPosition = asfloat(vertices.Load3(vertexOffset));
+    const float3 localColor    = asfloat(vertices.Load3(vertexOffset + 12u));
+
+    const float4 worldPosition = float4((localPosition * colorScale.w) + centerRadius.xyz, 1.0f);
+
+    VsOutput output;
+    output.Position = mul(g_Frame.ViewProjection, worldPosition);
+    output.Color = localColor * colorScale.rgb;
+    output.WorldPos = worldPosition.xyz;
+    return output;
+}
+
+// The triangle-stream variant of VSMain (see Mesh.hlsl for the reasoning): the
+// stream entry is pulled by SV_VertexID, the object record and the mesh vertex by
+// the fields it packs. Identical maths, portable descriptor table instead of
+// ResourceDescriptorHeap[].
+VsOutput VSMainTriangles(uint vertexId : SV_VertexID)
+{
+    ByteAddressBuffer triangles = g_Buffers[g_Draw.TriangleSlot];
+    ByteAddressBuffer objects   = g_Buffers[g_Draw.ObjectSlot];
+    ByteAddressBuffer vertices  = g_Buffers[g_Draw.VertexSlot];
+
+    const uint packed = triangles.Load(vertexId * 4u);
+    const uint objectIndex = packed >> g_Draw.VertexShift;
+    const uint localVertex = packed & ((1u << g_Draw.VertexShift) - 1u);
+
+    const uint objectOffset = objectIndex * 32u;
+    const float4 centerRadius = asfloat(objects.Load4(objectOffset));
+    const float4 colorScale = asfloat(objects.Load4(objectOffset + 16u));
+
+    const uint vertexOffset = localVertex * 24u;
     const float3 localPosition = asfloat(vertices.Load3(vertexOffset));
     const float3 localColor    = asfloat(vertices.Load3(vertexOffset + 12u));
 

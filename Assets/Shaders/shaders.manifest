@@ -15,8 +15,10 @@
 # perfectly good culling pass look broken on older drivers/runtimes.
 
 Mesh.hlsl       VSMain          vs_6_6  Mesh.vs.dxil
+Mesh.hlsl       VSMainTriangles vs_6_6  MeshTriangles.vs.dxil
 Mesh.hlsl       PSMain          ps_6_6  Mesh.ps.dxil
 MeshTable.hlsl  VSMain          vs_6_0  MeshTable.vs.dxil
+MeshTable.hlsl  VSMainTriangles vs_6_0  MeshTableTriangles.vs.dxil
 MeshTable.hlsl  PSMain          ps_6_0  MeshTable.ps.dxil
 # Two-phase occlusion culling: phase 1 tests the previous frame's pyramid, phase 2
 # re-tests the candidates against this frame's. The argument builders stay separate
@@ -26,6 +28,15 @@ Cull.hlsl       CullPhase1         cs_6_0  Cull.cs.dxil
 Cull.hlsl       BuildArgumentsPhase1 cs_6_0  CullArgs.cs.dxil
 Cull.hlsl       CullPhase2         cs_6_0  CullAgain.cs.dxil
 Cull.hlsl       BuildArgumentsPhase2 cs_6_0  CullArgsAgain.cs.dxil
+
+# Two-level geometry culling: the cluster normal cone (one thread per visible
+# instance and meshlet), then the per-triangle pass (back face, frustum,
+# sub-pixel) that appends the survivors to the stream the triangle draw reads.
+# The argument builder is a third entry point for the same reason the instance
+# culling has one: the count is only final once every culling thread has finished.
+TriangleCull.hlsl  ConeCull               cs_6_0  ConeCull.cs.dxil
+TriangleCull.hlsl  TriangleCull           cs_6_0  TriangleCull.cs.dxil
+TriangleCull.hlsl  BuildTriangleArguments cs_6_0  TriangleArgs.cs.dxil
 
 # The hierarchical depth pyramid: mip 0 copies the depth buffer, every further mip
 # is the max of a 2x2 block of the one below.

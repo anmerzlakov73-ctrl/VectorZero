@@ -135,6 +135,31 @@ namespace VZ
         u32 HiZNearestSum() const noexcept { return m_Scene.HiZNearestSum(); }
         u32 HiZFarthestSum() const noexcept { return m_Scene.HiZFarthestSum(); }
         u32 LastCullFlags() const noexcept { return m_Scene.LastCullFlags(); }
+
+        // ---- the triangle funnel (see SceneRenderer.h) -----------------------
+        // Level 1 rejects clusters by their normal cone, level 2 rejects the
+        // individual triangles of the survivors. The two together are what turns
+        // "how many objects" into "how many triangles reached the rasterizer".
+        u32 ClustersTested() const noexcept { return m_Scene.ClustersTested(); }
+        u32 ClustersConeCulled() const noexcept { return m_Scene.ClustersConeCulled(); }
+        u32 TrianglesConeCulled() const noexcept { return m_Scene.TrianglesConeCulled(); }
+        u32 TrianglesTested() const noexcept { return m_Scene.TrianglesTested(); }
+        u32 TrianglesBackface() const noexcept { return m_Scene.TrianglesBackface(); }
+        u32 TrianglesFrustum() const noexcept { return m_Scene.TrianglesFrustum(); }
+        u32 TrianglesSubpixel() const noexcept { return m_Scene.TrianglesSubpixel(); }
+        u32 TrianglesEmitted() const noexcept { return m_Scene.TrianglesEmitted(); }
+        u32 TrianglesDrawn() const noexcept { return m_Scene.TrianglesDrawn(); }
+        u32 MeshTriangleCount() const noexcept { return m_Scene.MeshTriangleCount(); }
+        u32 MeshletCount() const noexcept { return m_Scene.MeshletCount(); }
+        u32 MaxTrianglesPerCluster() const noexcept { return m_Scene.MaxTrianglesPerCluster(); }
+        // Triangles the visible instances contain in total - the number the funnel
+        // starts from, before any geometry culling at all.
+        u32 VisibleTriangleCount() const noexcept
+        {
+            return m_Scene.VisibleCount() * m_Scene.MeshTriangleCount();
+        }
+        void SetTriangleCullingEnabled(bool enabled) noexcept { m_Scene.SetTriangleCullingEnabled(enabled); }
+        bool TriangleCullingEnabled() const noexcept { return m_Scene.TriangleCullingEnabled(); }
         const f32* PyramidProbe() const noexcept { return m_Scene.PyramidProbe(); }
         const f32* DepthProbe() const noexcept { return m_Scene.DepthProbe(); }
 

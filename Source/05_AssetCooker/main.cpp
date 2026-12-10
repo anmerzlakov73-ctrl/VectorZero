@@ -11,12 +11,19 @@
 #include <cstddef>
 #include <cstdio>
 
+// The cube and the meshlet builder are the *same* code the runtime uses, by
+// design: the cooker bakes a table, the renderer validates it against these very
+// tables and then uploads it. Two copies of the geometry would be two chances to
+// disagree about what a triangle is.
+#include "01_Core/Geometry/UnitCube.h"
+#include "01_Core/Geometry/Meshlets.h"
+
 using i32 = std::int32_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
 //
-// 05_AssetCooker - offline shader compiler.
+// 05_AssetCooker - offline shader compiler and geometry baker.
 //
 // Scans Assets/Shaders/shaders.manifest, compiles every listed entry point with
 // dxcompiler.dll (loaded at run time, no import library) and writes the DXIL blobs
@@ -25,6 +32,12 @@ using u64 = std::uint64_t;
 //   * no dxc.exe on the build machine is needed beyond the Windows SDK,
 //   * no HLSL is compiled during a game launch,
 //   * the runtime has no dependency on dxcompiler.dll/dxil.dll at all.
+//
+// It also bakes the unit cube into a meshlet table - clusters with a bounding
+// sphere and a normal cone each - and writes it to
+// <cookedDir>/../Meshes/unit_cube.meshlets.bin, next to the shaders it belongs
+// with. The culling pass reads that file and nothing else, so the cluster split is
+// a build artifact: change the mesh or the clustering, re-run the cooker.
 //
 // usage:
 //   AssetCooker.exe [--dxc-dir <dir>] <shadersDir> <cookedDir>
@@ -37,7 +50,7 @@ using u64 = std::uint64_t;
 //   5. the PATH
 //
 // Exit codes: 0 ok, 1 usage, 2 dxcompiler.dll not found, 3 compile failure,
-//             4 file system failure.
+//             4 file system failure (including a mesh the builder refuses).
 //
 
 namespace
@@ -493,6 +506,172 @@ namespace
 
         return true;
     }
+
+    // ---- the meshlet table ---------------------------------------------------
+    //
+    // <cookedDir> is ...\Assets\Cooked\Shaders, so the meshlets go into its
+    // sibling. Same derivation the runtime uses (MeshletAsset::Load), which is why
+    // the two can find each other without an environment variable.
+    i32 CookUnitCubeMeshlets(const wchar_t* cookedDirectory) noexcept
+    {
+        wchar_t meshDirectory[kMaxPath] = {};
+        i32 length = 0;
+        for (i32 i = 0; (cookedDirectory[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+        {
+            meshDirectory[length++] = cookedDirectory[i];
+        }
+        while ((length > 0) && ((meshDirectory[length - 1] == L'\\') || (meshDirectory[length - 1] == L'/')))
+        {
+            --length;
+        }
+        while ((length > 0) && (meshDirectory[length - 1] != L'\\') && (meshDirectory[length - 1] != L'/'))
+        {
+            --length;
+        }
+        if (length == 0)
+        {
+            Fail("the cooked directory has no parent (cannot place Meshes)", cookedDirectory);
+            return 4;
+        }
+
+        const wchar_t* meshes = L"Meshes\\";
+        for (i32 i = 0; (meshes[i] != L'\0') && (length < (kMaxPath - 1)); ++i) meshDirectory[length++] = meshes[i];
+        meshDirectory[length] = L'\0';
+
+        if (!EnsureDirectory(meshDirectory))
+        {
+            Fail("cannot create the cooked mesh directory", meshDirectory);
+            return 4;
+        }
+
+        using namespace VZ::Geometry;
+
+        Meshlet meshlets[16] = {};
+        u32 triangles[kUnitCubeIndexCount] = {};
+
+        MeshletBuildInput input{};
+        input.Positions = &kUnitCubeVertices[0].Position[0];
+        input.VertexCount = kUnitCubeVertexCount;
+        input.PositionStrideFloats = 6;                 // position + colour
+        input.Indices = kUnitCubeIndices;
+        input.TriangleCount = kUnitCubeTriangleCount;
+
+        MeshletBuildOutput output{};
+        output.Indices = triangles;
+        output.Meshlets = meshlets;
+        output.MeshletCapacity = 16;
+
+        const u32 clusterCount = BuildMeshlets(input, output);
+        if (clusterCount == 0u)
+        {
+            Fail("the meshlet builder refused the unit cube", nullptr);
+            return 4;
+        }
+
+        // Header, triangle list, cluster table - one flat blob, so the runtime can
+        // read it with a single call and validate it with one size comparison.
+        const u64 blobBytes = MeshletBlobBytes(kUnitCubeTriangleCount, clusterCount);
+        void* blob = HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(blobBytes));
+        if (blob == nullptr)
+        {
+            Fail("out of memory building the meshlet blob", nullptr);
+            return 4;
+        }
+
+        MeshletBlobHeader header{};
+        header.Magic = kMeshletBlobMagic;
+        header.Version = kMeshletBlobVersion;
+        header.VertexCount = kUnitCubeVertexCount;
+        header.TriangleCount = kUnitCubeTriangleCount;
+        header.MeshletCount = clusterCount;
+        header.MaxTrianglesPerCluster = output.MaxTrianglesPerCluster;
+
+        auto* cursor = static_cast<unsigned char*>(blob);
+        for (u32 i = 0; i < sizeof(MeshletBlobHeader); ++i)
+        {
+            cursor[i] = reinterpret_cast<const unsigned char*>(&header)[i];
+        }
+        cursor += sizeof(MeshletBlobHeader);
+
+        for (u32 i = 0; i < (kUnitCubeTriangleCount * 3u); ++i)
+        {
+            const unsigned char* source = reinterpret_cast<const unsigned char*>(&triangles[i]);
+            for (u32 byte = 0; byte < 4u; ++byte) cursor[(i * 4u) + byte] = source[byte];
+        }
+        cursor += static_cast<std::size_t>(kUnitCubeTriangleCount) * 3u * 4u;
+
+        for (u32 i = 0; i < clusterCount; ++i)
+        {
+            const unsigned char* source = reinterpret_cast<const unsigned char*>(&meshlets[i]);
+            for (u32 byte = 0; byte < sizeof(Meshlet); ++byte) cursor[(i * sizeof(Meshlet)) + byte] = source[byte];
+        }
+
+        wchar_t path[kMaxPath] = {};
+        i32 pathLength = 0;
+        for (i32 i = 0; (meshDirectory[i] != L'\0') && (pathLength < (kMaxPath - 1)); ++i)
+        {
+            path[pathLength++] = meshDirectory[i];
+        }
+        const wchar_t* fileName = L"unit_cube.meshlets.bin";
+        for (i32 i = 0; (fileName[i] != L'\0') && (pathLength < (kMaxPath - 1)); ++i)
+        {
+            path[pathLength++] = fileName[i];
+        }
+        path[pathLength] = L'\0';
+
+        const bool written = WriteWholeFile(path, blob, blobBytes);
+        (void)HeapFree(GetProcessHeap(), 0, blob);
+
+        if (!written)
+        {
+            Fail("cannot write the cooked meshlet blob", path);
+            return 4;
+        }
+
+        // One line of evidence, in the same shape as the shader summary: the CI
+        // step prints it, and a changed cluster count shows up in the diff of the
+        // job log rather than as a mysterious picture.
+        char summary[192] = {};
+        char* out = summary;
+        char* const summaryEnd = summary + sizeof(summary) - 1;
+        const char* head = "meshlets: unit cube ";
+        while (*head != '\0') *out++ = *head++;
+        auto appendNumber = [&out, summaryEnd](u32 value) noexcept
+        {
+            char digits[10] = {};
+            i32 count = 0;
+            do
+            {
+                digits[count++] = static_cast<char>('0' + (value % 10u));
+                value /= 10u;
+            }
+            while ((value != 0u) && (count < 10));
+
+            while ((count > 0) && (out < summaryEnd)) *out++ = digits[--count];
+        };
+        appendNumber(kUnitCubeVertexCount);
+        const char* middle = " vertices, ";
+        while (*middle != '\0') *out++ = *middle++;
+        appendNumber(kUnitCubeTriangleCount);
+        const char* toClusters = " triangles -> ";
+        while (*toClusters != '\0') *out++ = *toClusters++;
+        appendNumber(clusterCount);
+        const char* tail = " clusters (widest ";
+        while (*tail != '\0') *out++ = *tail++;
+        appendNumber(output.MaxTrianglesPerCluster);
+        const char* finish = " triangles), ";
+        while (*finish != '\0') *out++ = *finish++;
+        appendNumber(static_cast<u32>(blobBytes));
+        const char* bytes = " bytes";
+        while (*bytes != '\0') *out++ = *bytes++;
+        *out = '\0';
+
+        (void)std::fputs(summary, stdout);
+        (void)std::fputs("\n", stdout);
+        OutputDebugStringA(summary);
+        OutputDebugStringA("\n");
+        return 0;
+    }
 }
 
 int main(int argc, char** argv)
@@ -682,6 +861,12 @@ int main(int argc, char** argv)
     compiler->Release();
     utils->Release();
 
+    // ---- bake the geometry ---------------------------------------------------
+    // Independent of dxcompiler: the meshlet table is the same whether or not a
+    // shader compiled, and a run that fails on a shader should still leave the
+    // geometry in place for the next one.
+    const i32 meshStatus = CookUnitCubeMeshlets(cookedDirectory);
+
     // ---- summary -------------------------------------------------------------
     {
         char summary[160] = {};
@@ -700,5 +885,7 @@ int main(int argc, char** argv)
         OutputDebugStringA(summary);
     }
 
-    return (failed == 0) ? 0 : 3;
+    if (failed != 0) return 3;
+    if (meshStatus != 0) return meshStatus;
+    return 0;
 }
