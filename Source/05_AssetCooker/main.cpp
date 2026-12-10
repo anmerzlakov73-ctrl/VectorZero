@@ -549,10 +549,20 @@ namespace
         Meshlet meshlets[16] = {};
         u32 triangles[kUnitCubeIndexCount] = {};
 
+        // The cooker bakes from *decoded* positions: the vertex table is SNORM16 now,
+        // and the cluster table must describe the geometry the GPU will actually pull,
+        // not the floats it was written from. Decoding is exact (+-1 corners), so the
+        // blob below is byte-for-byte what it always was.
+        f32 positions[kUnitCubeVertexCount * 3u] = {};
+        for (u32 vertex = 0; vertex < kUnitCubeVertexCount; ++vertex)
+        {
+            DecodePosition(kUnitCubeVertices[vertex], &positions[vertex * 3u]);
+        }
+
         MeshletBuildInput input{};
-        input.Positions = &kUnitCubeVertices[0].Position[0];
+        input.Positions = positions;
         input.VertexCount = kUnitCubeVertexCount;
-        input.PositionStrideFloats = 6;                 // position + colour
+        input.PositionStrideFloats = 3;                 // position only: the colour left the vertex
         input.Indices = kUnitCubeIndices;
         input.TriangleCount = kUnitCubeTriangleCount;
 

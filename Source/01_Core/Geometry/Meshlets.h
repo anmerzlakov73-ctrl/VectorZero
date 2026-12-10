@@ -84,7 +84,7 @@ namespace VZ
         {
             const float* Positions = nullptr;   // first position of vertex 0
             u32          VertexCount = 0;
-            u32          PositionStrideFloats = 6;   // position(3) + colour(3)
+            u32          PositionStrideFloats = 3;   // floats per vertex (3 = position only)
             const u32*   Indices = nullptr;          // 3 per triangle, into Positions
             u32          TriangleCount = 0;
         };

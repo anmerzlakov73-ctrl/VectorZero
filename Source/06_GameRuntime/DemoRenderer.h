@@ -136,6 +136,10 @@ namespace VZ
         u32 HiZFarthestSum() const noexcept { return m_Scene.HiZFarthestSum(); }
         u32 LastCullFlags() const noexcept { return m_Scene.LastCullFlags(); }
 
+        // Barrier accounting for the last recorded frame (see BarrierBatch.h).
+        u64 BarriersSubmitted() const noexcept { return m_Scene.BarriersSubmitted(); }
+        u64 BarrierCalls() const noexcept { return m_Scene.BarrierCalls(); }
+
         // ---- the triangle funnel (see SceneRenderer.h) -----------------------
         // Level 1 rejects clusters by their normal cone, level 2 rejects the
         // individual triangles of the survivors. The two together are what turns

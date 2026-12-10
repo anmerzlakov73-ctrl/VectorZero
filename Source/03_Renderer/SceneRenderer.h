@@ -1,6 +1,8 @@
 #pragma once
 
+#include "01_Core/Geometry/UnitCube.h"
 #include "01_Core/Math/Matrix.h"
+#include "02_RHI/BarrierBatch.h"
 #include "02_RHI/BindlessHeap.h"
 #include "02_RHI/GpuBuffer.h"
 #include "02_RHI/PipelineState.h"
@@ -106,8 +108,13 @@ namespace VZ
         // [0] = b0 constants, [1] = b1 CBV, [2] = the table.
         static constexpr u32 kDescriptorTableRootParameter = 2;
 
-        // Vertex layout of the pulled data: position (3 floats) + colour (3 floats).
-        static constexpr u32 kVertexStride = 24;
+        // Vertex layout of the pulled data: three SNORM16 position components and one
+        // octahedral 8.8 word - 8 bytes, a third of the old float3 + float3 table.
+        //
+        // The colour left the vertex entirely: a cube face has one flat colour, so it
+        // is six palette entries in the frame constants (see FrameConstants in
+        // Mesh.hlsl) and the vertex supplies only the normal that indexes them.
+        static constexpr u32 kVertexStride = 8;
         static constexpr u32 kVertexCount = 36;         // 6 faces * 2 triangles * 3
         static constexpr u32 kVertexBufferSize = kVertexCount * kVertexStride;
 
@@ -177,10 +184,20 @@ namespace VZ
         };
 
         // b1 payload: written into the upload ring every frame.
+        //
+        // The palette travels here instead of in the vertex buffer: a face's colour
+        // is a property of the face, and the vertex only carries the normal that
+        // names it. Six float4s cost 96 bytes per *frame*; copying the same colour
+        // into the 36 vertices cost 432 bytes per *draw* and a third of the vertex
+        // stride.
         struct FrameConstants
         {
             f32 ViewProjection[16];
+            f32 FaceColor[Geometry::kUnitCubeFaceCount][4];
         };
+
+        static_assert(sizeof(FrameConstants) == (64u + (Geometry::kUnitCubeFaceCount * 16u)),
+                      "FrameConstants must match Mesh.hlsl: float4x4 then float4[6]");
 
         // b0 payload: tiny per-draw scalars, copied at record time.
         struct DrawConstants
@@ -228,6 +245,12 @@ namespace VZ
                    m_MeshletAsset.IsLoaded();
         }
 
+        // Barrier accounting for the last recorded frame: how many transitions went
+        // out and in how many ResourceBarrier calls. The gap between the two is what
+        // the batching bought, and it is reported rather than asserted on.
+        u64 BarriersSubmitted() const noexcept { return m_Barriers.SubmittedBarriers(); }
+        u64 BarrierCalls() const noexcept { return m_Barriers.Submissions(); }
+
         InitStage LastStage() const noexcept { return m_LastStage; }
         u32 LastExitCode() const noexcept { return kInitFailureExitCode + static_cast<u32>(m_LastStage); }
 
@@ -246,7 +269,7 @@ namespace VZ
         //
         // 04_World fills a camera-relative array itself and hands it over here; the
         // renderer then only copies it into the upload ring. The records must have
-        // exactly the layout of GpuObject (32 bytes, 16-byte aligned) - the frame
+        // exactly the layout of GpuObject (16 bytes, 16-byte aligned) - the frame
         // loop pins that with static_asserts where the two types meet.
         //
         // `count > kMaxFrameObjects` is refused (returns false) instead of clipped:
@@ -454,10 +477,18 @@ namespace VZ
         bool ClearCounter(ID3D12GraphicsCommandList* commandList) noexcept;
 
         // Records one transition, skipping it when the resource is already there.
-        static void TransitionTo(ID3D12GraphicsCommandList* commandList,
-                                 ID3D12Resource* resource,
-                                 D3D12_RESOURCE_STATES& current,
-                                 D3D12_RESOURCE_STATES next) noexcept;
+        // Records a transition into the frame's open batch (or straight into the
+        // list when the batch is aimed at another list, which is what a one-off path
+        // needs). Not static any more: the batch is per-frame state.
+        void TransitionTo(ID3D12GraphicsCommandList* commandList,
+                          ID3D12Resource* resource,
+                          D3D12_RESOURCE_STATES& current,
+                          D3D12_RESOURCE_STATES next) noexcept;
+
+        // Sends every barrier recorded so far in one call. Called in front of every
+        // dispatch, draw and copy: the batch groups barriers, it never reorders them
+        // relative to the work that depends on them.
+        void FlushBarriers() noexcept { (void)m_Barriers.Flush(); }
 
         // One ExecuteIndirect over `arguments`, reading its index list through
         // `visibleSlot`. Both draws share this path, so the two cannot drift.
@@ -586,6 +617,11 @@ namespace VZ
         bool m_HasCullResults = false;               // at least one cull ran: freeze is meaningful
         bool m_OcclusionEnabled = true;
         bool m_CullFrozen = false;
+        // The frame's barrier batch. One member, re-targeted at the command list at
+        // the start of every recording, so transitions coalesce without any helper
+        // having to carry the batch through its parameters.
+        Rhi::BarrierBatch m_Barriers;
+
         f32  m_PrevViewProjection[16] = {};          // the matrix the pyramid was built with
 
         // The cull camera's position, in world metres. The streaming world is pinned

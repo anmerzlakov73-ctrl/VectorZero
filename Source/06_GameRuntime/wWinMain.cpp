@@ -422,6 +422,22 @@ namespace
         }
         VZ::StartupTrace::Write(geometry);
         VZ::StartupTrace::Write(L"\n");
+
+        // ---- barriers ---------------------------------------------------------
+        // One more line, because the claim "the frame batches its barriers" is
+        // otherwise untestable from outside: the first number is how many
+        // transitions the recording contained, the second how many ResourceBarrier
+        // calls carried them. Steady state the two differ by roughly four to one -
+        // the cull outputs, the two streams and the pyramid each go out in one call.
+        wchar_t barriers[160] = {};
+        VZ::u32 barrierLength = 0;
+        AppendText(barriers, 160, barrierLength, L"barriers: ");
+        AppendUnsigned(barriers, 160, barrierLength, static_cast<VZ::u32>(renderer.BarriersSubmitted()));
+        AppendText(barriers, 160, barrierLength, L" transitions in ");
+        AppendUnsigned(barriers, 160, barrierLength, static_cast<VZ::u32>(renderer.BarrierCalls()));
+        AppendText(barriers, 160, barrierLength, L" ResourceBarrier calls (last recorded frame)");
+        VZ::StartupTrace::Write(barriers);
+        VZ::StartupTrace::Write(L"\n");
     }
 
     // Reports a startup/render failure: always to the debugger, and as a message
@@ -1061,7 +1077,7 @@ int WINAPI wWinMain(
     // ---- camera-relative instance buffer -------------------------------------
     //
     // One record per live entity, written by 04_World every frame and handed to the
-    // renderer as-is. 20 000 * 32 B = 640 KiB, arena-owned, allocated once: the frame
+    // renderer as-is. 20 000 * 16 B = 320 KiB, arena-owned, allocated once: the frame
     // loop never allocates, and a chunk loading does not resize anything.
     //
     // The renderer reads instances as GpuObject. The two types are different on
@@ -1072,10 +1088,27 @@ int WINAPI wWinMain(
                   "the world's instance record and the renderer's GpuObject must stay the same size");
     static_assert(alignof(VZ::WorldRenderInstance) == alignof(VZ::GpuObject),
                   "both records are read as two aligned float4s");
+    static_assert(sizeof(VZ::WorldRenderInstance) == 16, "the instance record is one float4");
     static_assert(offsetof(VZ::WorldRenderInstance, Center) == offsetof(VZ::GpuObject, Center), "Center");
-    static_assert(offsetof(VZ::WorldRenderInstance, Radius) == offsetof(VZ::GpuObject, Radius), "Radius");
-    static_assert(offsetof(VZ::WorldRenderInstance, Color) == offsetof(VZ::GpuObject, Color), "Color");
-    static_assert(offsetof(VZ::WorldRenderInstance, Scale) == offsetof(VZ::GpuObject, Scale), "Scale");
+    static_assert(offsetof(VZ::WorldRenderInstance, Packed) == offsetof(VZ::GpuObject, Packed), "Packed");
+    // The two packers are separate implementations (04_World must not include the
+    // renderer's header), so the encoding itself is pinned too: same scale range,
+    // same word layout. A divergence here would show up as a silently wrong size or
+    // tint, which no CI gate looks for.
+    static_assert(VZ::WorldRenderInstance::kMaxScaleMeters == VZ::GpuObject::kMaxScaleMeters,
+                  "the two records must agree on the scale range the shader decodes");
+    // Both packers, checked against each other rather than separately: the world
+    // writes the tint from 0xRRGGBB, the renderer's built-in scene from floats, and
+    // the shader decodes one word for both - so the two must land on the same code
+    // for the primaries, which is where a swapped field shows up.
+    static_assert(VZ::WorldRenderInstance::EncodeColor(0x00FF00u) == 0x07E0u,
+                  "RGB565: pure green must land in the middle of the green field");
+    static_assert(VZ::GpuObject::EncodeColor(1.0f, 0.0f, 0.0f) == VZ::WorldRenderInstance::EncodeColor(0xFF0000u),
+                  "the two packers must agree on red");
+    static_assert(VZ::GpuObject::EncodeColor(0.0f, 1.0f, 0.0f) == VZ::WorldRenderInstance::EncodeColor(0x00FF00u),
+                  "the two packers must agree on green");
+    static_assert(VZ::GpuObject::EncodeColor(0.0f, 0.0f, 1.0f) == VZ::WorldRenderInstance::EncodeColor(0x0000FFu),
+                  "the two packers must agree on blue");
     static_assert(std::is_trivially_copyable_v<VZ::WorldRenderInstance>,
                   "the array is handed over by pointer and copied with memcpy");
 
@@ -1340,10 +1373,15 @@ int WINAPI wWinMain(
             VZ::u32 giants = 0;
             for (VZ::u32 index = 0; index < instanceCount; ++index)
             {
+                // Decoded from the packed word: this line is what proves the packing
+                // survived the trip, so it must not read a member that was never
+                // quantised in the first place.
                 const VZ::WorldRenderInstance& instance = instances[index];
-                if (instance.Scale > maxScale) maxScale = instance.Scale;
-                if (instance.Radius > maxRadius) maxRadius = instance.Radius;
-                if (instance.Scale > 200.0f) ++giants;
+                const VZ::f32 scale = instance.Scale();
+                const VZ::f32 radius = instance.Radius();
+                if (scale > maxScale) maxScale = scale;
+                if (radius > maxRadius) maxRadius = radius;
+                if (scale > 200.0f) ++giants;
             }
 
             wchar_t line[192] = {};
@@ -1503,7 +1541,7 @@ int WINAPI wWinMain(
                 AppendText(listLine, 256, listLength, L", ");
                 AppendFixed2(listLine, 256, listLength, instances[0].Center[2]);
                 AppendText(listLine, 256, listLength, L" | half-extent ");
-                AppendFixed2(listLine, 256, listLength, instances[0].Scale);
+                AppendFixed2(listLine, 256, listLength, instances[0].Scale());
                 VZ::StartupTrace::Write(listLine);
                 VZ::StartupTrace::Write(L"\n");
 

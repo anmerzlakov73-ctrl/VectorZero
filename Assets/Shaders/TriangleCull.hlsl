@@ -1,35 +1,44 @@
 // -----------------------------------------------------------------------------
-// TriangleCull.hlsl - two-level geometry culling: cluster cones, then triangles.
+// TriangleCull.hlsl - two-level geometry culling, and the only place in the frame
+// that decides which *triangles* reach the rasterizer.
 //
-// The instance culling pass (Cull.hlsl) answers "which objects are visible". This
-// file answers the next question - "which *triangles* of those objects are worth
-// submitting" - and it is where the framebuffer stops being handed geometry that
-// cannot possibly contribute:
+// Level 1 (ConeCull) runs one thread per (visible instance, meshlet): the cluster's
+// bounding sphere and normal cone are tested against the camera with a single dot
+// product, and a cluster that faces away leaves the pass as a unit - no vertex, no
+// triangle, no work.
 //
-//   Level 1 (ConeCull): one thread per (visible instance, meshlet). The meshlet's
-//     normal cone is tested against the direction from the camera to the cluster.
-//     A cluster whose whole cone points away is rejected with one dot product,
-//     before a single vertex is transformed, and every triangle it owns is
-//     accounted for in one InterlockedAdd.
+// Level 2 (TriangleCull) runs one thread per triangle of the clusters that
+// survived: three vertices are pulled, scaled by the instance, transformed to clip
+// space *here* (in compute, before any vertex shader runs for them), then tested
+// for the frustum, for back-facing winding in render-target space, and for a
+// screen-space bounding box that cannot contain a pixel centre. Survivors are
+// appended to a compact stream of packed (object, vertex) pairs.
 //
-//   Level 2 (TriangleCull): one thread per (surviving cluster, triangle). The three
-//     vertices are pulled, transformed to clip space here, and the triangle is
-//     tested in screen space: back-facing (signed 2D area), outside the frustum
-//     (all three corners beyond one clip plane), and sub-pixel (its screen-space
-//     bounding box contains no pixel centre). Survivors are appended to a compact
-//     stream of packed (instance, vertex) pairs.
+// BuildTriangleArguments turns the stream length into D3D12_DRAW_ARGUMENTS, which
+// the frame hands to ExecuteIndirect: no IASetIndexBuffer, no IA vertex buffer, no
+// input layout - and it keeps the whole visible set on the GPU: the CPU never
+// learns how many triangles survived, it only issues the draw.
 //
-//   BuildTriangleArguments: turns the stream's length into D3D12_DRAW_ARGUMENTS.
-//     A separate dispatch, because the count is only final once every culling
-//     thread has finished.
+// ---- wave intrinsics, and why every append goes through them -----------------
 //
-// Why the survivors are a *vertex* stream and not an index buffer: the draw reads
-// this buffer through SV_VertexID (one entry per vertex of the draw, three per
-// triangle, triangle-list topology), and the vertex shader decodes
-// (instance, vertex) from it. That is vertex pulling all the way down - no
-// IASetIndexBuffer, no IA vertex buffer, no input layout - and it keeps the whole
-// visible set on the GPU: the CPU never learns how many triangles survived, it
-// only issues the ExecuteIndirect that reads the arguments written here.
+// Both levels used one InterlockedAdd per thread on a global counter. At the
+// dispatch sizes this pass runs at (every visible instance times six clusters, then
+// times up to 124 triangles) that is tens of thousands of atomics per frame all
+// hammering the *same* two dwords - the counter slots are the most contended memory
+// in the frame, and the contention shows up as a fixed cost that scales with the
+// scene rather than with the picture.
+//
+// Now each wave resolves its own writes in registers: WaveActiveCountBits() sizes
+// the wave's reservation, WavePrefixCountBits() gives every lane its offset inside
+// it, WaveIsFirstLane() elects the single lane that performs the one
+// InterlockedAdd, and WaveReadLaneFirst() hands the reserved base back to the
+// other lanes. The funnel counters are aggregated the same way (WaveActiveSum for
+// the variable-sized one), so a 64-thread group costs a handful of atomics instead
+// of a hundred and ninety-two.
+//
+// None of this assumes a wave size: 32 lanes (NVIDIA) and 64 (AMD) both work,
+// because the code only ever asks the wave about itself. cs_6_0 is still enough -
+// these are SM 6.0 intrinsics, not 6.6 ones.
 //
 // Sign conventions, because both are easy to get backwards and both fail quietly:
 //
@@ -48,19 +57,31 @@
 //     say. Objects close to the camera therefore fall through to level 2, which
 //     is exactly the division of labour the two levels exist for.
 //
-// Everything is cs_6_0: root constants, root descriptors and atomics, nothing a
-// 6.0 target cannot express, so the pass runs on any D3D12 runtime.
-//
-// Layouts are mirrored by 01_Core/Geometry/Meshlets.h and 03_Renderer/SceneRenderer.h.
+// Layouts are mirrored by 01_Core/Geometry/Meshlets.h, 01_Core/Geometry/UnitCube.h,
+// 03_Renderer/GpuScene.h and 03_Renderer/SceneRenderer.h.
 // -----------------------------------------------------------------------------
 
 struct GpuObject
 {
-    float3 Center;      // camera-relative position, metres
-    float  Radius;
-    float3 Color;
-    float  Scale;       // half-extent of the unit cube
+    float3 Center;      // camera-relative position, metres (f32: the double math already happened)
+    uint   Packed;      // [31:16] scale, UNORM16 over [0, 64] m | [15:0] colour, RGB565
 };
+
+static const float kObjectScaleRange = 64.0f;
+
+float ObjectScale(GpuObject object)
+{
+    return (float)(object.Packed >> 16u) * (kObjectScaleRange / 65535.0f);
+}
+
+// The bounding sphere of a scaled unit cube. sqrt(3) with a hair of slack: the
+// radius only ever makes a rejection *harder*, and the packed scale is quantised
+// to about a millimetre, so the derived radius must never come out smaller than
+// the one the CPU used to compute.
+float ObjectRadius(GpuObject object)
+{
+    return ObjectScale(object) * 1.7320513f;
+}
 
 struct Meshlet
 {
@@ -82,6 +103,51 @@ struct DrawArguments
     uint StartInstanceLocation;
 };
 
+// word 0: [15:0] x, [31:16] y      word 1: [15:0] z, [31:16] normal
+float DecodeSnorm16(uint raw)
+{
+    // Sign-extend the low 16 bits and divide: -32767..32767 -> -1..+1.
+    return (float)(asint(raw << 16u) >> 16) / 32767.0f;
+}
+
+float3 DecodeOctahedral(uint oct)
+{
+    const float2 e = (float2((oct >> 8u) & 255u, oct & 255u) - 128.0f) * (1.0f / 127.0f);
+    float3 n = float3(e, 1.0f - abs(e.x) - abs(e.y));
+    if (n.z < 0.0f)
+    {
+        n.xy = (1.0f - abs(n.yx)) * float2((n.x >= 0.0f) ? 1.0f : -1.0f,
+                                           (n.y >= 0.0f) ? 1.0f : -1.0f);
+    }
+    return normalize(n);
+}
+
+// Which palette entry (Geometry::kCubeFaceColor: +X, -X, +Y, -Y, +Z, -Z) a normal
+// names. The cube's normals are axis-aligned, so the dominant component is exact
+// even after the 8-bit quantisation.
+uint FaceIndexOf(float3 n)
+{
+    const float3 a = abs(n);
+    if ((a.x >= a.y) && (a.x >= a.z)) return (n.x >= 0.0f) ? 0u : 1u;
+    if (a.y >= a.z) return (n.y >= 0.0f) ? 2u : 3u;
+    return (n.z >= 0.0f) ? 4u : 5u;
+}
+
+struct CubeVertex
+{
+    float3 Position;    // SNORM16 corners of the unit cube: exact
+    uint   Normal;      // octahedral 8.8 word
+};
+
+CubeVertex DecodeCubeVertex(uint2 words)
+{
+    CubeVertex vertex;
+    vertex.Position = float3(DecodeSnorm16(words.x), DecodeSnorm16(words.x >> 16u),
+                             DecodeSnorm16(words.y));
+    vertex.Normal = words.y >> 16u;
+    return vertex;
+}
+
 // b0: root constants (see TriangleCullPipeline::Constants).
 struct TriangleConstants
 {
@@ -92,11 +158,11 @@ struct TriangleConstants
     uint MeshletCount;              // clusters in the mesh (== clusters per instance)
     uint PhaseCountIndex;           // which counter holds this phase's visible count
     uint VertexShift;               // packed index: (object << shift) | vertex
-    uint VertexStride;              // bytes per pulled vertex (24)
+    uint VertexStride;              // bytes per pulled vertex (8)
     uint ClusterAppendIndex;        // this phase's cluster-list append counter
     uint StreamAppendIndex;         // this phase's stream append counter
-    uint Reserved0;
-    uint Reserved1;
+    uint Reserved2;
+    uint Reserved3;
 };
 
 // b1: root CBV, rewritten every frame.
@@ -112,7 +178,7 @@ ConstantBuffer<TriangleFrame>     g_Frame : register(b1);
 StructuredBuffer<GpuObject>  g_Objects   : register(t0);   // camera-relative input
 StructuredBuffer<uint>       g_Visible   : register(t1);   // this phase's instance list
 StructuredBuffer<uint>       g_Indices   : register(t2);   // 3 per triangle, mesh-local vertices
-ByteAddressBuffer            g_Vertices  : register(t3);   // position(3) + colour(3), 24 bytes
+ByteAddressBuffer            g_Vertices  : register(t3);   // 8 bytes: SNORM16 position + normal
 StructuredBuffer<Meshlet>    g_Meshlets  : register(t4);   // cooked cluster table
 
 RWStructuredBuffer<uint>            g_ClusterList : register(u0);  // packed (slot, cluster)
@@ -156,19 +222,6 @@ float2 ToScreen(float4 clip)
                   (0.5f - ndc.y * 0.5f) * g_Frame.Screen.y);
 }
 
-void AppendTriangle(uint objectIndex, uint3 corners)
-{
-    uint base;
-    InterlockedAdd(g_Counters[g_Cull.StreamAppendIndex], 3u, base);
-    if ((base + 3u) <= g_Cull.StreamCapacity)
-    {
-        g_Stream[base + 0u] = (objectIndex << g_Cull.VertexShift) | corners.x;
-        g_Stream[base + 1u] = (objectIndex << g_Cull.VertexShift) | corners.y;
-        g_Stream[base + 2u] = (objectIndex << g_Cull.VertexShift) | corners.z;
-    }
-    InterlockedAdd(g_Counters[kCounterTrianglesEmitted], 1u);
-}
-
 // ---- level 1: the normal cone ------------------------------------------------
 [numthreads(64, 1, 1)]
 void ConeCull(uint3 threadId : SV_DispatchThreadID)
@@ -178,42 +231,84 @@ void ConeCull(uint3 threadId : SV_DispatchThreadID)
     const uint clusterIndex = flat - (slot * g_Cull.MeshletCount);
 
     const uint visibleCount = min(g_Counters[g_Cull.PhaseCountIndex], g_Cull.VisibleCapacity);
-    if (slot >= visibleCount) return;
-    if (clusterIndex >= g_Cull.MeshletCount) return;
+    // Uniform flow: the wave intrinsics below are evaluated by the whole wave.
+    const bool firstLane = WaveIsFirstLane();
 
-    const uint objectIndex = g_Visible[slot];
-    const GpuObject object = g_Objects[objectIndex];
-    const Meshlet cluster = g_Meshlets[clusterIndex];
+    // Every branch below sets a flag instead of returning: the wave aggregation at
+    // the end counts *active* lanes, and a lane that has already left the shader
+    // cannot be counted - which is exactly how a compacted append would lose
+    // triangles.
+    bool tested = false;
+    bool coneCulled = false;
+    bool survived = false;
+    uint packedCluster = 0u;
+    uint culledTriangles = 0u;
 
-    // The camera sits at the origin (all object centres are camera-relative), so
-    // the camera-to-cluster vector is the cluster's own position.
-    const float3 center = object.Center + (cluster.Center * object.Scale);
-    const float distance = length(center);
-    const float invDistance = 1.0f / max(distance, 1.0e-4f);
-    const float3 viewDirection = center * invDistance;
-
-    InterlockedAdd(g_Counters[kCounterClustersTested], 1u);
-
-    // Conservative cutoff: the cone's own angular width plus the cluster's angular
-    // radius as seen from the camera. A cluster that reaches in front of the camera
-    // can never be rejected here, and a cluster seen from behind always is.
-    const float radius = cluster.Radius * object.Scale;
-    const float cutoff = cluster.ConeCutoff + (radius * invDistance);
-
-    if (dot(viewDirection, cluster.ConeAxis) >= cutoff)
+    if ((slot < visibleCount) && (clusterIndex < g_Cull.MeshletCount))
     {
-        InterlockedAdd(g_Counters[kCounterClustersConeCulled], 1u);
-        InterlockedAdd(g_Counters[kCounterTrianglesConeCulled], cluster.TriangleCount);
-        return;
+        tested = true;
+
+        const uint objectIndex = g_Visible[slot];
+        const GpuObject object = g_Objects[objectIndex];
+        const Meshlet cluster = g_Meshlets[clusterIndex];
+        const float scale = ObjectScale(object);
+
+        // The camera sits at the origin (all object centres are camera-relative), so
+        // the camera-to-cluster vector is the cluster's own position.
+        const float3 center = object.Center + (cluster.Center * scale);
+        const float distance = length(center);
+        const float invDistance = 1.0f / max(distance, 1.0e-4f);
+        const float3 viewDirection = center * invDistance;
+
+        // Conservative cutoff: the cone's own angular width plus the cluster's
+        // angular radius as seen from the camera. A cluster that reaches in front
+        // of the camera can never be rejected here, and a cluster seen from behind
+        // always is.
+        const float radius = cluster.Radius * scale;
+        const float cutoff = cluster.ConeCutoff + (radius * invDistance);
+
+        if (dot(viewDirection, cluster.ConeAxis) >= cutoff)
+        {
+            coneCulled = true;
+            culledTriangles = cluster.TriangleCount;
+        }
+        else
+        {
+            survived = true;
+            // slot < 2^24 and clusterIndex < 256 (see MeshletBuildOutput::MeshletCount).
+            packedCluster = (slot << 8u) | clusterIndex;
+        }
     }
 
-    // Survives as a unit: the triangles are enumerated in level 2.
-    uint entry;
-    InterlockedAdd(g_Counters[g_Cull.ClusterAppendIndex], 1u, entry);
-    if (entry < g_Cull.ClusterCapacity)
+    // ---- one atomic per wave ------------------------------------------------
+    const uint survivorCount = WaveActiveCountBits(survived);
+    uint clusterBase = 0u;
+    if ((survivorCount != 0u) && firstLane)
     {
-        // slot < 2^24 and clusterIndex < 256 (see MeshletBuildOutput::MeshletCount).
-        g_ClusterList[entry] = (slot << 8u) | clusterIndex;
+        InterlockedAdd(g_Counters[g_Cull.ClusterAppendIndex], survivorCount, clusterBase);
+    }
+    clusterBase = WaveReadLaneFirst(clusterBase);
+
+    const uint survivorOffset = WavePrefixCountBits(survived);
+    if (survived)
+    {
+        const uint entry = clusterBase + survivorOffset;
+        if (entry < g_Cull.ClusterCapacity)
+        {
+            g_ClusterList[entry] = packedCluster;
+        }
+    }
+
+    // The funnel counters are aggregated the same way: the variable-sized one needs
+    // a sum, the other two a population count.
+    const uint testedCount = WaveActiveCountBits(tested);
+    const uint culledClusterCount = WaveActiveCountBits(coneCulled);
+    const uint culledTriangleCount = WaveActiveSum(culledTriangles);
+    if (firstLane)
+    {
+        if (testedCount != 0u) InterlockedAdd(g_Counters[kCounterClustersTested], testedCount);
+        if (culledClusterCount != 0u) InterlockedAdd(g_Counters[kCounterClustersConeCulled], culledClusterCount);
+        if (culledTriangleCount != 0u) InterlockedAdd(g_Counters[kCounterTrianglesConeCulled], culledTriangleCount);
     }
 }
 
@@ -226,85 +321,133 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
     const uint localIndex = threadId.x - (entry * maxTriangles);
 
     const uint clusterCount = min(g_Counters[g_Cull.ClusterAppendIndex], g_Cull.ClusterCapacity);
-    if (entry >= clusterCount) return;
+    const bool firstLane = WaveIsFirstLane();
 
-    const uint packedCluster = g_ClusterList[entry];
-    const uint slot = packedCluster >> 8u;
-    const uint clusterIndex = packedCluster & 255u;
+    // Flags, not early returns: see the note in ConeCull. `owned` separates "this
+    // thread has a triangle" from "this triangle survived", so the funnel identity
+    // tested == back-facing + off-screen + sub-pixel + emitted still holds.
+    bool owned = false;
+    bool backFacing = false;
+    bool offScreen = false;
+    bool subPixel = false;
+    bool keep = false;
+    uint objectIndex = 0u;
+    uint3 corners = uint3(0u, 0u, 0u);
 
-    const Meshlet cluster = g_Meshlets[clusterIndex];
-    if (localIndex >= cluster.TriangleCount) return;
-
-    const uint objectIndex = g_Visible[slot];
-    const GpuObject object = g_Objects[objectIndex];
-
-    // `triangle` is a reserved word in HLSL (the geometry-shader primitive type),
-    // which is why this index is called triangleIndex and not triangle.
-    const uint triangleIndex = cluster.FirstTriangle + localIndex;
-    const uint3 corners = uint3(g_Indices[(triangleIndex * 3u) + 0u],
-                                g_Indices[(triangleIndex * 3u) + 1u],
-                                g_Indices[(triangleIndex * 3u) + 2u]);
-
-    // Vertex pulling: the same 24-byte records the mesh pass reads, scaled and
-    // rebased by the instance, then transformed to clip space *here* so the
-    // triangle can be tested before the vertex shader ever runs for it.
-    float4 clip[3];
-    [unroll]
-    for (uint corner = 0u; corner < 3u; ++corner)
+    if (entry < clusterCount)
     {
-        const float3 local3 = asfloat(g_Vertices.Load3(corners[corner] * g_Cull.VertexStride));
-        const float3 world = (local3 * object.Scale) + object.Center;
-        clip[corner] = mul(g_Frame.ViewProjection, float4(world, 1.0f));
+        const uint packedCluster = g_ClusterList[entry];
+        const uint slot = packedCluster >> 8u;
+        const uint clusterIndex = packedCluster & 255u;
+        const Meshlet cluster = g_Meshlets[clusterIndex];
+
+        if (localIndex < cluster.TriangleCount)
+        {
+            owned = true;
+
+            objectIndex = g_Visible[slot];
+            const GpuObject object = g_Objects[objectIndex];
+            const float scale = ObjectScale(object);
+
+            const uint triangleIndex = cluster.FirstTriangle + localIndex;
+            corners = uint3(g_Indices[(triangleIndex * 3u) + 0u],
+                            g_Indices[(triangleIndex * 3u) + 1u],
+                            g_Indices[(triangleIndex * 3u) + 2u]);
+
+            // Vertex pulling: the same 8-byte records the mesh pass reads, scaled and
+            // rebased by the instance, then transformed to clip space *here* so the
+            // triangle can be tested before the vertex shader ever runs for it.
+            float4 clip[3];
+            [unroll]
+            for (uint corner = 0u; corner < 3u; ++corner)
+            {
+                const CubeVertex vertex = DecodeCubeVertex(g_Vertices.Load2(corners[corner] * g_Cull.VertexStride));
+                const float3 world = (vertex.Position * scale) + object.Center;
+                clip[corner] = mul(g_Frame.ViewProjection, float4(world, 1.0f));
+            }
+
+            // Frustum: reject only when every corner is beyond the *same* plane. A
+            // partial overlap must survive - the rasterizer clips it.
+            const uint outside = OutsideMask(clip[0]) & OutsideMask(clip[1]) & OutsideMask(clip[2]);
+
+            if (outside != 0u)
+            {
+                offScreen = true;
+            }
+            else if (min(min(clip[0].w, clip[1].w), clip[2].w) <= 1.0e-6f)
+            {
+                // A corner at or behind the eye has no screen position: the 2D tests
+                // below are undefined for it, so the triangle is kept for the clipper.
+                keep = true;
+            }
+            else
+            {
+                const float2 p0 = ToScreen(clip[0]);
+                const float2 p1 = ToScreen(clip[1]);
+                const float2 p2 = ToScreen(clip[2]);
+
+                // Back face: the winding of a front face is clockwise in render-target
+                // space, which is a positive signed area there.
+                const float2 edge1 = p1 - p0;
+                const float2 edge2 = p2 - p0;
+                const float area = (edge1.x * edge2.y) - (edge2.x * edge1.y);
+
+                if (area <= 0.0f)
+                {
+                    backFacing = true;
+                }
+                else
+                {
+                    // Sub-pixel: a triangle can only cover a pixel centre if one lies
+                    // inside its screen-space bounding box, and pixel (i, j) has its
+                    // centre at i+0.5, j+0.5. An empty integer range therefore means
+                    // "covers nothing" - exactly, not approximately.
+                    const float2 low = min(p0, min(p1, p2));
+                    const float2 high = max(p0, max(p1, p2));
+                    subPixel = (ceil(low.x - 0.5f) > floor(high.x - 0.5f)) ||
+                               (ceil(low.y - 0.5f) > floor(high.y - 0.5f));
+                    keep = !subPixel;
+                }
+            }
+        }
     }
 
-    InterlockedAdd(g_Counters[kCounterTrianglesTested], 1u);
-
-    // Frustum: reject only when every corner is beyond the *same* plane. A partial
-    // overlap must survive - the rasterizer clips it.
-    const uint outside = OutsideMask(clip[0]) & OutsideMask(clip[1]) & OutsideMask(clip[2]);
-    if (outside != 0u)
+    // ---- one atomic per wave for the whole stream append --------------------
+    const uint emittedCount = WaveActiveCountBits(keep);
+    uint streamBase = 0u;
+    if ((emittedCount != 0u) && firstLane)
     {
-        InterlockedAdd(g_Counters[kCounterTrianglesFrustum], 1u);
-        return;
+        InterlockedAdd(g_Counters[g_Cull.StreamAppendIndex], emittedCount * 3u, streamBase);
+    }
+    streamBase = WaveReadLaneFirst(streamBase);
+
+    // Both of these must be evaluated by every lane of the wave, before any of them
+    // diverges on `keep`: the prefix is what makes the reservation a compaction.
+    const uint keepOffset = WavePrefixCountBits(keep);
+
+    if (keep)
+    {
+        const uint offset = streamBase + (keepOffset * 3u);
+        if ((offset + 3u) <= g_Cull.StreamCapacity)
+        {
+            g_Stream[offset + 0u] = (objectIndex << g_Cull.VertexShift) | corners.x;
+            g_Stream[offset + 1u] = (objectIndex << g_Cull.VertexShift) | corners.y;
+            g_Stream[offset + 2u] = (objectIndex << g_Cull.VertexShift) | corners.z;
+        }
     }
 
-    // A corner at or behind the eye has no screen position: the 2D tests below are
-    // undefined for it, so the triangle is kept for the clipper. (It is rare - the
-    // frustum test above has already removed everything wholly behind the camera.)
-    if (min(min(clip[0].w, clip[1].w), clip[2].w) <= 1.0e-6f)
+    const uint testedCount = WaveActiveCountBits(owned);
+    const uint backCount = WaveActiveCountBits(backFacing);
+    const uint offCount = WaveActiveCountBits(offScreen);
+    const uint tinyCount = WaveActiveCountBits(subPixel);
+    if (firstLane)
     {
-        AppendTriangle(objectIndex, corners);
-        return;
+        if (testedCount != 0u) InterlockedAdd(g_Counters[kCounterTrianglesTested], testedCount);
+        if (backCount != 0u) InterlockedAdd(g_Counters[kCounterTrianglesBackface], backCount);
+        if (offCount != 0u) InterlockedAdd(g_Counters[kCounterTrianglesFrustum], offCount);
+        if (tinyCount != 0u) InterlockedAdd(g_Counters[kCounterTrianglesSubpixel], tinyCount);
+        if (emittedCount != 0u) InterlockedAdd(g_Counters[kCounterTrianglesEmitted], emittedCount);
     }
-
-    const float2 p0 = ToScreen(clip[0]);
-    const float2 p1 = ToScreen(clip[1]);
-    const float2 p2 = ToScreen(clip[2]);
-
-    // Back face: the winding of a front face is clockwise in render-target space,
-    // which is a positive signed area there.
-    const float2 edge1 = p1 - p0;
-    const float2 edge2 = p2 - p0;
-    const float area = (edge1.x * edge2.y) - (edge2.x * edge1.y);
-    if (area <= 0.0f)
-    {
-        InterlockedAdd(g_Counters[kCounterTrianglesBackface], 1u);
-        return;
-    }
-
-    // Sub-pixel: a triangle can only cover a pixel centre if one lies inside its
-    // screen-space bounding box, and pixel (i, j) has its centre at i+0.5, j+0.5.
-    // An empty integer range therefore means "covers nothing" - exactly, not
-    // approximately - and it costs two floor/ceil pairs.
-    const float2 low = min(p0, min(p1, p2));
-    const float2 high = max(p0, max(p1, p2));
-    if ((ceil(low.x - 0.5f) > floor(high.x - 0.5f)) || (ceil(low.y - 0.5f) > floor(high.y - 0.5f)))
-    {
-        InterlockedAdd(g_Counters[kCounterTrianglesSubpixel], 1u);
-        return;
-    }
-
-    AppendTriangle(objectIndex, corners);
 }
 
 // ---- the draw arguments ------------------------------------------------------
@@ -327,5 +470,8 @@ void BuildTriangleArguments(uint3 threadId : SV_DispatchThreadID)
     g_Args[0] = arguments;
 
     // Both phases append here: a store would let phase 2 erase phase 1's number.
-    InterlockedAdd(g_Counters[kCounterTrianglesDrawn], vertices / 3u);
+    if (vertices != 0u)
+    {
+        InterlockedAdd(g_Counters[kCounterTrianglesDrawn], vertices / 3u);
+    }
 }

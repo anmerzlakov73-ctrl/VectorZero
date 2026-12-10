@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "01_Core/Math/Math.h"
 #include "01_Core/Math/Vector.h"
 
@@ -18,8 +20,23 @@
 // therefore happens in double, and the GPU only ever sees the small result.
 //
 // Layout of GpuObject is shared with the shaders; see Mesh.hlsl / Cull.hlsl and
-// the static_assert below. 32 bytes, 16-byte aligned: two 16-byte loads in the
-// shader, eight objects per 256-byte cache line pair.
+// the static_assert below. 16 bytes: one float4 load in the shader, four objects
+// per 64-byte cache line.
+//
+// Why 16 and not 32: the object array is the *only* thing the frame copies into
+// the upload ring (20 000 records), and the vertex shaders read it again for every
+// vertex they pull. The centre has to stay f32 - it is camera-relative, so it is
+// the small remainder of a double subtraction and narrowing it further would
+// reintroduce exactly the jitter this design removes. Everything else is packed:
+//
+//   * scale: UNORM16 over [0, kMaxScaleMeters]. The world's largest half-extent is
+//     ~32 m, so a millimetre of resolution per step and a range twice what the
+//     scene needs. (f16 would have been the obvious choice and is *worse* here:
+//     at 32 m its step is 31 mm.)
+//   * colour: RGB565. The palette is six flat colours; five bits of red and blue
+//     and six of green are well past what a flat-shaded cube can show.
+//   * radius: gone. It is exactly sqrt(3) * scale, so the shaders derive it - and
+//     they derive it a hair large, because the radius only ever rejects.
 //
 
 namespace VZ
@@ -41,10 +58,64 @@ namespace VZ
     // One object as the GPU sees it. Mirrored by GpuObject in the shaders.
     struct alignas(16) GpuObject
     {
-        f32 Center[3];      // camera-relative position, metres
-        f32 Radius;         // bounding sphere radius (world units)
-        f32 Color[3];
-        f32 Scale;          // half-extent of the unit cube
+        // The packer and the shader's decoder must agree on this range; the shader
+        // spells it kObjectScaleRange and the two are pinned by the trace line
+        // which reports the largest scale the world actually produced.
+        static constexpr f32 kMaxScaleMeters = 64.0f;
+
+        f32 Center[3];      // camera-relative position, metres (f32 by design)
+        u32 Packed;         // [31:16] scale, UNORM16 over [0, kMaxScaleMeters] | [15:0] RGB565
+
+        static constexpr u32 EncodeScale(f32 scale) noexcept
+        {
+            const f32 clamped = (scale < 0.0f) ? 0.0f : ((scale > kMaxScaleMeters) ? kMaxScaleMeters : scale);
+            const f32 scaled = (clamped / kMaxScaleMeters) * 65535.0f;
+            const u32 code = static_cast<u32>(scaled + 0.5f);
+            return (code > 65535u) ? 65535u : code;
+        }
+
+        static constexpr f32 DecodeScale(u32 code) noexcept
+        {
+            return static_cast<f32>(code) * (kMaxScaleMeters / 65535.0f);
+        }
+
+        static constexpr u32 EncodeChannel(f32 value, u32 levels) noexcept
+        {
+            const f32 clamped = (value < 0.0f) ? 0.0f : ((value > 1.0f) ? 1.0f : value);
+            const u32 code = static_cast<u32>((clamped * static_cast<f32>(levels)) + 0.5f);
+            return (code > levels) ? levels : code;
+        }
+
+        static constexpr u32 EncodeColor(f32 r, f32 g, f32 b) noexcept
+        {
+            return (EncodeChannel(r, 31u) << 11u) | (EncodeChannel(g, 63u) << 5u) | EncodeChannel(b, 31u);
+        }
+
+        static constexpr u32 Pack(f32 scale, f32 r, f32 g, f32 b) noexcept
+        {
+            return (EncodeScale(scale) << 16u) | EncodeColor(r, g, b);
+        }
+
+        // RGB565 -> 0..1 per channel, the same decoding the shader does.
+        struct Rgb
+        {
+            f32 R;
+            f32 G;
+            f32 B;
+        };
+
+        Rgb UnpackedColor() const noexcept
+        {
+            const u32 packed = Packed & 0xFFFFu;
+            return Rgb{ static_cast<f32>((packed >> 11u) & 31u) * (1.0f / 31.0f),
+                        static_cast<f32>((packed >> 5u) & 63u) * (1.0f / 63.0f),
+                        static_cast<f32>(packed & 31u) * (1.0f / 31.0f) };
+        }
+
+        f32 Scale() const noexcept { return DecodeScale(Packed >> 16u); }
+
+        // Never smaller than the radius the culler used before it was derived.
+        f32 Radius() const noexcept { return Scale() * 1.7320513f; }
     };
 
     // alignas(64) on the class, not only on the table below: the 160 KiB table is
@@ -129,6 +200,7 @@ namespace VZ
         f32 m_MaxRadius = 0.0f;
     };
 
-    static_assert(sizeof(GpuObject) == 32, "GpuObject must stay 32 bytes: the shaders read it as two float4s");
-    static_assert(alignof(GpuObject) == 16, "GpuObject must stay 16-byte aligned for the 128-bit loads");
+    static_assert(sizeof(GpuObject) == 16, "GpuObject must stay 16 bytes: the shaders read it as one float4");
+    static_assert(alignof(GpuObject) == 16, "GpuObject must stay 16-byte aligned for the 128-bit load");
+    static_assert(offsetof(GpuObject, Packed) == 12, "the packed word must be the float4's .w");
 }

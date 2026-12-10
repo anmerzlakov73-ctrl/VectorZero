@@ -19,11 +19,6 @@ namespace VZ
 {
     namespace
     {
-        inline f32 ChannelOf(u32 packed, u32 shift) noexcept
-        {
-            return static_cast<f32>((packed >> shift) & 0xFFu) * (1.0f / 255.0f);
-        }
-
         // Backpressure spin. _mm_pause() (the PAUSE instruction) is the intrinsic;
         // YieldProcessor() is only a macro in <winnt.h> that wraps it, and this file
         // deliberately does not include <Windows.h> (04_World stays platform-free).
@@ -73,14 +68,9 @@ namespace VZ
             instance.Center[1] = static_cast<f32>(world.PosY(index) - cameraWorld.y);
             instance.Center[2] = static_cast<f32>(world.PosZ(index) - cameraWorld.z);
 
-            const f32 scale = world.Scale(index);
-            instance.Scale = scale;
-            instance.Radius = RadiusFor(scale);
-
-            const u32 packed = world.Color(index);
-            instance.Color[0] = ChannelOf(packed, 16u);
-            instance.Color[1] = ChannelOf(packed, 8u);
-            instance.Color[2] = ChannelOf(packed, 0u);
+            // One word carries the scale and the tint; the radius is derived by the
+            // shaders from the scale (see WorldRenderInstance).
+            instance.Packed = WorldRenderInstance::Pack(world.Scale(index), world.Color(index));
         }
     }
 

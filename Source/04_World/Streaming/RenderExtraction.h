@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "01_Core/Math/Vector.h"
 #include "04_World/ECS/WorldStorage.h"
 
@@ -31,19 +33,79 @@
 
 namespace VZ
 {
-    // One camera-relative instance, exactly the size the GPU reads (two float4s).
+    // One camera-relative instance, exactly the size and shape the GPU reads: one
+    // float4. The centre stays f32 - narrowing it *after* the double subtraction is
+    // the whole point of camera-relative rendering - and everything else is packed
+    // into the fourth component:
+    //
+    //   * scale: UNORM16 over [0, kMaxScaleMeters] (a millimetre a step over twice
+    //     the range the world uses);
+    //   * colour: RGB565, rounded from the entity's 0xRRGGBB;
+    //   * radius: not stored at all. It is sqrt(3) * scale, and the shaders derive
+    //     it a hair large because a radius only ever culls.
     struct alignas(16) WorldRenderInstance
     {
+        static constexpr f32 kMaxScaleMeters = 64.0f;   // mirrored by GpuScene::GpuObject
+
         f32 Center[3] = {};     // camera-relative position, metres
-        f32 Radius = 0.0f;      // bounding sphere radius of the scaled cube
-        f32 Color[3] = {};      // 0..1 RGB from the packed 0xRRGGBB
-        f32 Scale = 0.0f;       // half-extent of the unit cube
+        u32 Packed = 0u;        // [31:16] scale, UNORM16 | [15:0] colour, RGB565
+
+        static constexpr u32 EncodeScale(f32 scale) noexcept
+        {
+            const f32 clamped = (scale < 0.0f) ? 0.0f : ((scale > kMaxScaleMeters) ? kMaxScaleMeters : scale);
+            const u32 code = static_cast<u32>(((clamped / kMaxScaleMeters) * 65535.0f) + 0.5f);
+            return (code > 65535u) ? 65535u : code;
+        }
+
+        static constexpr f32 DecodeScale(u32 code) noexcept
+        {
+            return static_cast<f32>(code) * (kMaxScaleMeters / 65535.0f);
+        }
+
+        // 0xRRGGBB -> RGB565, rounded (not truncated) so the six palette colours come
+        // back within a step of where they started.
+        static constexpr u32 EncodeColor(u32 rrggbb) noexcept
+        {
+            const u32 r = ((rrggbb >> 16u) & 0xFFu);
+            const u32 g = ((rrggbb >> 8u) & 0xFFu);
+            const u32 b = (rrggbb & 0xFFu);
+            return (((r * 31u) + 127u) / 255u) << 11u |
+                   ((((g * 63u) + 127u) / 255u) << 5u) |
+                   (((b * 31u) + 127u) / 255u);
+        }
+
+        static constexpr u32 Pack(f32 scale, u32 rrggbb) noexcept
+        {
+            return (EncodeScale(scale) << 16u) | EncodeColor(rrggbb);
+        }
+
+        // RGB565 -> 0..1 per channel. 31 and 63 are the field maxima, so the ends of
+        // the range are exact (0 -> 0.0, 31 -> 1.0).
+        struct Rgb
+        {
+            f32 R;
+            f32 G;
+            f32 B;
+        };
+
+        Rgb UnpackedColor() const noexcept
+        {
+            const u32 packed = Packed & 0xFFFFu;
+            return Rgb{ static_cast<f32>((packed >> 11u) & 31u) * (1.0f / 31.0f),
+                        static_cast<f32>((packed >> 5u) & 63u) * (1.0f / 63.0f),
+                        static_cast<f32>(packed & 31u) * (1.0f / 31.0f) };
+        }
+
+        f32 Scale() const noexcept { return DecodeScale(Packed >> 16u); }
+        f32 Radius() const noexcept { return Scale() * 1.7320513f; }
     };
 
-    static_assert(sizeof(WorldRenderInstance) == 32,
-                  "the renderer reads instances as two float4s; 32 bytes is the contract");
+    static_assert(sizeof(WorldRenderInstance) == 16,
+                  "the renderer reads instances as one float4; 16 bytes is the contract");
     static_assert(alignof(WorldRenderInstance) == 16,
-                  "16-byte alignment keeps the record inside one 128-bit load pair");
+                  "16-byte alignment keeps the record inside one 128-bit load");
+    static_assert(offsetof(WorldRenderInstance, Packed) == 12,
+                  "the packed word must be the float4's .w");
 
     class RenderExtraction
     {
@@ -75,9 +137,10 @@ namespace VZ
                                  u32 begin,
                                  u32 end) noexcept;
 
-        // Bounding radius of a cube with half-extent `scale` (half-diagonal), the
-        // same formula the culling pass is fed, so a sphere test here and a sphere
-        // test on the GPU cannot disagree.
+        // Bounding radius of a cube with half-extent `scale` (half-diagonal). The
+        // radius is no longer stored in the record, but the shaders derive it with
+        // this same formula plus a hair of slack, so a sphere test here and a
+        // sphere test on the GPU still cannot disagree in the unsafe direction.
         static f32 RadiusFor(f32 scale) noexcept { return scale * 1.7320508f; }
     };
 }

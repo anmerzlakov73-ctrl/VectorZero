@@ -424,13 +424,26 @@ namespace
         Check((instances[0].Center[0] == 0.5f) && (instances[0].Center[1] == 0.25f) &&
               (instances[0].Center[2] == -0.75f),
               "the subtraction is exact in double: no rounding from the 2 km coordinate");
-        Check(instances[0].Scale == 2.0f, "the scale is copied");
-        Check(std::fabs(instances[0].Radius - RenderExtraction::RadiusFor(2.0f)) < 1.0e-6f,
-              "the radius is the half-diagonal of the scaled cube");
-        Check((std::fabs(instances[0].Color[0] - (0xC0 / 255.0f)) < 1.0e-6f) &&
-              (std::fabs(instances[0].Color[1] - (0x80 / 255.0f)) < 1.0e-6f) &&
-              (std::fabs(instances[0].Color[2] - (0x40 / 255.0f)) < 1.0e-6f),
-              "the packed colour is unpacked to 0..1");
+        // The record is one float4 now: the scale lives in the top half of the packed
+        // word, quantised as UNORM16 over 64 m, so it comes back within half a step
+        // (0.00049 m) and not exactly.
+        const f32 decodedScale = instances[0].Scale();
+        Check(std::fabs(decodedScale - 2.0f) <= (0.5f * (64.0f / 65535.0f)),
+              "the scale survives the UNORM16 packing to within half a step");
+        // The record no longer stores the radius; both sides derive it from the decoded
+        // scale, and the GPU's constant carries a hair of slack on purpose, so the two
+        // agree to well under a micrometre per metre of half-extent.
+        Check(std::fabs(instances[0].Radius() - RenderExtraction::RadiusFor(decodedScale)) < 1.0e-5f,
+              "the radius is the half-diagonal of the scaled cube, derived from the decoded scale");
+        Check(instances[0].Radius() >= RenderExtraction::RadiusFor(decodedScale),
+              "the derived radius is never smaller than the CPU's: a sphere test must not under-reach");
+        // 0xC0/0x80/0x40 in five, six and five bits: within half a step of the field,
+        // which is 1/62 of full scale.
+        const WorldRenderInstance::Rgb color = instances[0].UnpackedColor();
+        Check((std::fabs(color.R - (0xC0 / 255.0f)) <= (0.5f / 31.0f)) &&
+              (std::fabs(color.G - (0x80 / 255.0f)) <= (0.5f / 63.0f)) &&
+              (std::fabs(color.B - (0x40 / 255.0f)) <= (0.5f / 31.0f)),
+              "the packed colour comes back to 0..1 within half an RGB565 step");
 
         // 4000 km from the origin: the f64 difference is still exact to well below a
         // millimetre, which is the entire reason the row is a double.
@@ -495,10 +508,7 @@ namespace
             if (serial[index].Center[0] != parallel[index].Center[0]) { identical = false; break; }
             if (serial[index].Center[1] != parallel[index].Center[1]) { identical = false; break; }
             if (serial[index].Center[2] != parallel[index].Center[2]) { identical = false; break; }
-            if (serial[index].Scale != parallel[index].Scale) { identical = false; break; }
-            if (serial[index].Radius != parallel[index].Radius) { identical = false; break; }
-            if (serial[index].Color[0] != parallel[index].Color[0]) { identical = false; break; }
-            if (serial[index].Color[2] != parallel[index].Color[2]) { identical = false; break; }
+            if (serial[index].Packed != parallel[index].Packed) { identical = false; break; }
         }
         Check(identical, "the worker slices cover every entity exactly once (byte-identical output)");
     }

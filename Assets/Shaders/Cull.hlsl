@@ -43,20 +43,40 @@
 //            instance culling does not touch them, but they live in the same block
 //            so one readback describes the whole frame.
 //
-// All four entry points are compiled from this file by 05_AssetCooker as cs_6_0:
-// no wave intrinsics, no heap indexing, nothing a 6.0 target cannot express.
+// All four entry points are compiled from this file by 05_AssetCooker as cs_6_0.
+// That is still enough for the wave intrinsics this pass now uses to aggregate its
+// atomics (WaveActiveCountBits / WavePrefixCountBits / WaveActiveSum are SM 6.0),
+// and it keeps the blobs acceptable to every D3D12 runtime; nothing here assumes a
+// wave size, so 32-lane and 64-lane hardware run the same code.
 //
 // Layouts are mirrored by 03_Renderer/CullPipeline.h and GpuScene.h; keep them in
 // sync.
 // -----------------------------------------------------------------------------
 
+// 16 bytes, not 32: see 03_Renderer/GpuScene.h. The camera-relative centre stays
+// f32 (the double subtraction already happened on the CPU, which is the whole
+// point of camera-relative rendering); the scale is UNORM16 over [0, 64] m and the
+// colour is RGB565, packed into one word. The bounding radius is *derived* - it is
+// sqrt(3) times the scale, so storing it was eight redundant bytes per object.
 struct GpuObject
 {
     float3 Center;      // camera-relative position, metres
-    float  Radius;      // bounding sphere radius
-    float3 Color;
-    float  Scale;
+    uint   Packed;      // [31:16] scale, UNORM16 over [0, 64] m | [15:0] colour, RGB565
 };
+
+static const float kObjectScaleRange = 64.0f;
+
+float ObjectScale(GpuObject object)
+{
+    return (float)(object.Packed >> 16u) * (kObjectScaleRange / 65535.0f);
+}
+
+// Never smaller than the radius the CPU used (RenderExtraction::RadiusFor), because
+// a smaller radius would reject an object that is still on screen.
+float ObjectRadius(GpuObject object)
+{
+    return ObjectScale(object) * 1.7320513f;
+}
 
 struct DrawArguments
 {
@@ -147,7 +167,7 @@ bool SphereInsidePlane(float4 plane, float3 center, float radius)
     return (dot(plane.xyz, center) + plane.w + radius) >= 0.0f;
 }
 
-bool FrustumVisible(const GpuObject object)
+bool FrustumVisible(const GpuObject object, float radius)
 {
     // Reject as soon as one plane proves the sphere is outside: the common case
     // for a camera looking at a small part of a ten-kilometre field is failing on
@@ -155,7 +175,7 @@ bool FrustumVisible(const GpuObject object)
     [unroll]
     for (uint planeIndex = 0; planeIndex < 6u; ++planeIndex)
     {
-        if (!SphereInsidePlane(g_Cull.FrustumPlanes[planeIndex], object.Center, object.Radius))
+        if (!SphereInsidePlane(g_Cull.FrustumPlanes[planeIndex], object.Center, radius))
         {
             return false;
         }
@@ -258,52 +278,119 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection,
 }
 
 // ---- phase 1 ----------------------------------------------------------------
+//
+// Every "reject" is a flag rather than a return, and every append goes through one
+// InterlockedAdd per *wave*: WaveActiveCountBits() sizes the reservation,
+// WavePrefixCountBits() hands each lane its slot inside it, and only the first lane
+// touches the global counter. With 20 000 objects and one counter slot, that is the
+// difference between twenty thousand serialised atomics and six hundred.
+//
+// A lane that has already returned cannot be counted by a wave intrinsic, which is
+// exactly why nothing returns any more.
 [numthreads(64, 1, 1)]
 void CullPhase1(uint3 threadId : SV_DispatchThreadID)
 {
-    if (threadId.x >= g_Cull.ObjectCount) return;
+    // Every wave intrinsic below is evaluated by the whole wave, so none of them sits
+    // inside a branch: the flags are computed in uniform control flow and only the
+    // *use* of them is predicated. `firstLane` is the one lane that will talk to the
+    // global counters.
+    const bool inRange = threadId.x < g_Cull.ObjectCount;
+    const bool occlusionEnabled = (g_Cull.Flags & kFlagOcclusion) != 0u;
+    const bool firstLane = WaveIsFirstLane();
 
-    const GpuObject object = g_Objects[threadId.x];
-    if (!FrustumVisible(object)) return;
+    GpuObject object;
+    object.Center = float3(0.0f, 0.0f, 0.0f);
+    object.Packed = 0u;
 
-    InterlockedAdd(g_Counters[kCounterFrustum], 1u);
+    bool frustumPassed = false;
+    bool occluded = false;
+    bool farRect = false;
+    bool behind = false;
+    uint nearestMicro = 0u;
+    uint farthestMicro = 0u;
+    uint objectIndex = 0u;
 
-    float farthest = -1.0f;
-    float nearest = -1.0f;
-    const bool occluded =
-        ((g_Cull.Flags & kFlagOcclusion) != 0u) &&
-        OccludedByHiZ(object.Center, object.Radius, g_Frame.PrevViewProjection, farthest, nearest);
-
-    if ((g_Cull.Flags & kFlagOcclusion) != 0u)
+    if (inRange)
     {
-        if (farthest >= 0.99999f) InterlockedAdd(g_Counters[kCounterHiZFarRects], 1u);
-        if ((farthest >= 0.0f) && (nearest > farthest)) InterlockedAdd(g_Counters[kCounterHiZBehind], 1u);
-        if (nearest > 0.0f)
+        objectIndex = threadId.x;
+        object = g_Objects[objectIndex];
+
+        const float radius = ObjectRadius(object);
+        frustumPassed = FrustumVisible(object, radius);
+
+        if (frustumPassed && occlusionEnabled)
         {
-            InterlockedAdd(g_Counters[kCounterHiZNearestSum], (uint)(nearest * 1000000.0f));
-            InterlockedAdd(g_Counters[kCounterHiZFarthestSum], (uint)(max(farthest, 0.0f) * 1000000.0f));
+            float farthest = -1.0f;
+            float nearest = -1.0f;
+            occluded = OccludedByHiZ(object.Center, radius, g_Frame.PrevViewProjection,
+                                     farthest, nearest);
+
+            farRect = farthest >= 0.99999f;
+            behind = (farthest >= 0.0f) && (nearest > farthest);
+            if (nearest > 0.0f)
+            {
+                nearestMicro = (uint)(nearest * 1000000.0f);
+                farthestMicro = (uint)(max(farthest, 0.0f) * 1000000.0f);
+            }
         }
     }
 
+    // ---- counters, one atomic each per wave --------------------------------
+    const uint frustumCount = WaveActiveCountBits(frustumPassed);
+    const uint occludedCount = WaveActiveCountBits(occluded);
+    const uint farRectCount = WaveActiveCountBits(farRect);
+    const uint behindCount = WaveActiveCountBits(behind);
+    const bool counted = frustumPassed && (nearestMicro != 0u);
+    const uint nearestSum = WaveActiveSum(counted ? nearestMicro : 0u);
+    const uint farthestSum = WaveActiveSum(counted ? farthestMicro : 0u);
+
+    if (firstLane)
+    {
+        if (frustumCount != 0u) InterlockedAdd(g_Counters[kCounterFrustum], frustumCount);
+        if (occludedCount != 0u) InterlockedAdd(g_Counters[kCounterOccluded], occludedCount);
+        if (farRectCount != 0u) InterlockedAdd(g_Counters[kCounterHiZFarRects], farRectCount);
+        if (behindCount != 0u) InterlockedAdd(g_Counters[kCounterHiZBehind], behindCount);
+        if (nearestSum != 0u) InterlockedAdd(g_Counters[kCounterHiZNearestSum], nearestSum);
+        if (farthestSum != 0u) InterlockedAdd(g_Counters[kCounterHiZFarthestSum], farthestSum);
+    }
+
+    // ---- the candidate list (occluded, worth a second look) ----------------
+    const uint candidateCount = WaveActiveCountBits(occluded);
+    uint candidateBase = 0u;
+    if ((candidateCount != 0u) && firstLane)
+    {
+        InterlockedAdd(g_Counters[kCounterCandidates], candidateCount, candidateBase);
+    }
+    candidateBase = WaveReadLaneFirst(candidateBase);
+
+    const uint candidateOffset = WavePrefixCountBits(occluded);
     if (occluded)
     {
-        InterlockedAdd(g_Counters[kCounterOccluded], 1u);
-
-        uint candidateSlot;
-        InterlockedAdd(g_Counters[kCounterCandidates], 1u, candidateSlot);
+        const uint candidateSlot = candidateBase + candidateOffset;
         if (candidateSlot < g_Cull.CandidateCapacity)
         {
-            g_Candidates[candidateSlot] = threadId.x;
+            g_Candidates[candidateSlot] = objectIndex;
         }
-        return;
     }
 
-    // Atomic append: the slot in the compacted list becomes SV_InstanceID.
-    uint slot;
-    InterlockedAdd(g_Counters[kCounterAppend1], 1u, slot);
-    if (slot < g_Cull.Phase1Capacity)
+    // ---- the visible list (the slot becomes SV_InstanceID) -----------------
+    const bool visible = frustumPassed && !occluded;
+    const uint visibleCount = WaveActiveCountBits(visible);
+    uint visibleBase = 0u;
+    if ((visibleCount != 0u) && firstLane)
     {
-        g_Visible1[slot] = threadId.x;
+        InterlockedAdd(g_Counters[kCounterAppend1], visibleCount, visibleBase);
+    }
+    visibleBase = WaveReadLaneFirst(visibleBase);
+
+    const uint visibleOffset = WavePrefixCountBits(visible);
+    if (visible)
+    {
+        const uint slot = visibleBase + visibleOffset;
+        if (slot < g_Cull.Phase1Capacity)
+        {
+            g_Visible1[slot] = objectIndex;
+        }
     }
 }
 
@@ -330,22 +417,42 @@ void BuildArgumentsPhase1(uint3 threadId : SV_DispatchThreadID)
 void CullPhase2(uint3 threadId : SV_DispatchThreadID)
 {
     const uint candidateCount = min(g_Counters[kCounterCandidates], g_Cull.CandidateCapacity);
-    if (threadId.x >= candidateCount) return;
+    const bool firstLane = WaveIsFirstLane();
 
-    const uint objectIndex = g_Candidates[threadId.x];
-    const GpuObject object = g_Objects[objectIndex];
+    bool rescued = false;
+    uint objectIndex = 0u;
 
-    // Same test, new pyramid, current matrix: only what is *still* hidden stays
-    // hidden, and everything else is drawn later in this very frame.
-    float farthest = -1.0f;
-    float nearest = -1.0f;
-    if (OccludedByHiZ(object.Center, object.Radius, g_Frame.ViewProjection, farthest, nearest)) return;
-
-    uint slot;
-    InterlockedAdd(g_Counters[kCounterAppend2], 1u, slot);
-    if (slot < g_Cull.Phase2Capacity)
+    if (threadId.x < candidateCount)
     {
-        g_Visible2[slot] = objectIndex;
+        objectIndex = g_Candidates[threadId.x];
+        const GpuObject object = g_Objects[objectIndex];
+
+        // Same test, new pyramid, current matrix: only what is *still* hidden stays
+        // hidden, and everything else is drawn later in this very frame.
+        float farthest = -1.0f;
+        float nearest = -1.0f;
+        const bool stillHidden =
+            OccludedByHiZ(object.Center, ObjectRadius(object), g_Frame.ViewProjection,
+                          farthest, nearest);
+        rescued = !stillHidden;
+    }
+
+    const uint rescuedCount = WaveActiveCountBits(rescued);
+    uint base = 0u;
+    if ((rescuedCount != 0u) && firstLane)
+    {
+        InterlockedAdd(g_Counters[kCounterAppend2], rescuedCount, base);
+    }
+    base = WaveReadLaneFirst(base);
+
+    const uint offset = WavePrefixCountBits(rescued);
+    if (rescued)
+    {
+        const uint slot = base + offset;
+        if (slot < g_Cull.Phase2Capacity)
+        {
+            g_Visible2[slot] = objectIndex;
+        }
     }
 }
 
