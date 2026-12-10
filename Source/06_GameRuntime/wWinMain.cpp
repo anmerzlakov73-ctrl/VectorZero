@@ -997,6 +997,12 @@ int WINAPI wWinMain(
 
     // A hidden window is never composited, so waiting for a vblank could block
     // forever: the automated run presents without synchronisation.
+    // Vsync is on for the interactive run and off for every headless one. It is also a
+    // key ('V'): with vsync on, the title bar reports the refresh rate - 60 Hz looks
+    // like 16.67 ms no matter how cheap the frame is - so a frame-time comparison
+    // needs it off. That is the only way the number in the title can be read as a
+    // measurement rather than as a refresh-rate echo.
+    bool vsyncEnabled = interactive;
     if (!interactive) swapChain.SetVsyncEnabled(false);
 
     VZ::StartupTrace::Write(L"VectorZero: building the GPU-driven scene pipeline\n");
@@ -1276,6 +1282,16 @@ int WINAPI wWinMain(
             renderer->SetTriangleCullingEnabled(enabled);
             VZ::StartupTrace::Write(enabled ? L"triangles: compute culling on\n"
                                             : L"triangles: compute culling off\n");
+        }
+
+        // 'V' turns vsync off and on. Off is the mode a frame-time comparison needs:
+        // with it on the title reports the refresh rate, not the frame.
+        if (input.WasPressed(VZ::Key::V))
+        {
+            vsyncEnabled = !vsyncEnabled;
+            swapChain.SetVsyncEnabled(vsyncEnabled);
+            VZ::StartupTrace::Write(vsyncEnabled ? L"vsync: on (the title shows the refresh rate)\n"
+                                                 : L"vsync: off (the title shows the frame time)\n");
         }
 
         if (input.WasPressed(VZ::Key::F))
