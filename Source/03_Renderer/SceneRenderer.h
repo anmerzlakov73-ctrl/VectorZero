@@ -209,11 +209,22 @@ namespace VZ
             u32 TriangleSlot = Rhi::BindlessHeap::kInvalidSlot;
             u32 VertexShift = 8;                 // packed (object << 8) | vertex
             u32 MeshletSlot = Rhi::BindlessHeap::kInvalidSlot;
-            u32 Reserved = 0;
+            // Objects in this frame's instance buffer. The vertex shaders clamp every
+            // index they pull against it: a bindless load has no bounds of its own, so
+            // an out-of-range one is a device removal (0x887A0006), not a bad pixel.
+            u32 ObjectCount = 1;
         };
 
         static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
                       "DrawConstants must stay one 32-bit value per root constant");
+
+        // ObjectCount(), never zero: the vertex shaders clamp with `count - 1`, so a
+        // zero here would wrap the bound instead of tightening it.
+        u32 FrameObjectCount() const noexcept
+        {
+            const u32 count = ObjectCount();
+            return (count != 0u) ? count : 1u;
+        }
 
         SceneRenderer() noexcept = default;
         ~SceneRenderer() noexcept { Shutdown(); }

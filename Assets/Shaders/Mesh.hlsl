@@ -112,7 +112,7 @@ struct DrawConstants
     uint TriangleSlot;  // bindless slot of the compacted triangle stream
     uint VertexShift;   // 8: a stream entry is (object << 8) | vertex
     uint MeshletSlot;   // bindless slot of the cooked cluster table (unused here)
-    uint Reserved;
+    uint ObjectCount;   // object records in the instance buffer, for the clamp below
 };
 
 // b1: root CBV, written into the upload ring every frame.
@@ -138,8 +138,11 @@ VsOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     ByteAddressBuffer visible  = ResourceDescriptorHeap[g_Draw.VisibleSlot];
     ByteAddressBuffer objects  = ResourceDescriptorHeap[g_Draw.ObjectSlot];
 
-    // visible[instanceId] -> object index -> one 16-byte object record.
-    const uint objectIndex = visible.Load(instanceId * 4u);
+    // visible[instanceId] -> object index -> one 16-byte object record. The index is
+    // clamped, not trusted: a list left over from a frame with more objects would
+    // otherwise load past the end of the object buffer, and a bindless SRV has no
+    // bounds to fault against - that is a device removal (0x887A0006), not a bad pixel.
+    const uint objectIndex = min(visible.Load(instanceId * 4u), g_Draw.ObjectCount - 1u);
     const float4 centerAndPacked = asfloat(objects.Load4(objectIndex * 16u));
 
     GpuObject object;
@@ -177,9 +180,13 @@ VsOutput VSMainTriangles(uint vertexId : SV_VertexID)
     ByteAddressBuffer objects   = ResourceDescriptorHeap[g_Draw.ObjectSlot];
     ByteAddressBuffer vertices  = ResourceDescriptorHeap[g_Draw.VertexSlot];
 
+    // Both halves of the packed pair are clamped for the same reason as in VSMain:
+    // the stream is the compute pass's output, and a stale entry must cost a
+    // degenerate triangle rather than an out-of-range load of the object or vertex
+    // buffer.
     const uint packed = triangles.Load(vertexId * 4u);
-    const uint objectIndex = packed >> g_Draw.VertexShift;
-    const uint localVertex = packed & ((1u << g_Draw.VertexShift) - 1u);
+    const uint objectIndex = min(packed >> g_Draw.VertexShift, g_Draw.ObjectCount - 1u);
+    const uint localVertex = min(packed & ((1u << g_Draw.VertexShift) - 1u), g_Draw.VertexCount - 1u);
 
     const float4 centerAndPacked = asfloat(objects.Load4(objectIndex * 16u));
 

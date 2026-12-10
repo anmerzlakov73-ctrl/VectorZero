@@ -27,6 +27,38 @@ namespace VZ
             if (resource == nullptr) return;
             if (current == next) return;                 // nothing to do, nothing recorded
 
+            // One resource, one transition per ResourceBarrier call. Two transitions of
+            // the same resource in one call are at best redundant and at worst a state
+            // the runtime resolves differently from the way this class counted it - the
+            // debug layer reports it, and a driver is free to do something worse.
+            //
+            // Consecutive asks for the same resource are folded instead:
+            //   (B -> A) followed by (A -> C)  becomes  (B -> C)   - one barrier;
+            //   (B -> A) followed by (A -> B)  becomes  nothing    - it never moved.
+            for (u32 index = 0; index < m_Count; ++index)
+            {
+                D3D12_RESOURCE_BARRIER& pending = m_Barriers[index];
+                if ((pending.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) ||
+                    (pending.Transition.pResource != resource))
+                {
+                    continue;
+                }
+
+                if (pending.Transition.StateBefore == next)
+                {
+                    // Back where it started inside one call: drop the barrier (the GPU
+                    // never sees the round trip) and report the state it really is in.
+                    m_Barriers[index] = m_Barriers[m_Count - 1u];
+                    --m_Count;
+                    current = next;
+                    return;
+                }
+
+                pending.Transition.StateAfter = next;
+                current = next;
+                return;
+            }
+
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;

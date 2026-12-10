@@ -56,11 +56,12 @@ namespace VZ
             }
         }
 
-        bool RhiDevice::Initialize(bool forceWarp) noexcept
+        bool RhiDevice::Initialize(bool forceWarp, bool gpuValidation) noexcept
         {
             Shutdown();
 
             bool debugLayer = false;
+            bool gpuValidationEnabled = false;
             UINT factoryFlags = 0;
 
 #if defined(_DEBUG)
@@ -72,7 +73,28 @@ namespace VZ
                 debugController->EnableDebugLayer();
                 debugLayer = true;
                 factoryFlags |= static_cast<UINT>(DXGI_CREATE_FACTORY_DEBUG);
+
+                // GPU-based validation has to be asked for *before* the device exists:
+                // it works by compiling instrumented shaders into every pipeline state,
+                // so a pipeline created earlier is never validated. State tracking is
+                // switched off because it re-validates every resource-state transition
+                // on the CPU and roughly halves the frame rate for nothing here - the
+                // barriers are recorded through BarrierBatch, which already accounts for
+                // them.
+                if (gpuValidation)
+                {
+                    Microsoft::WRL::ComPtr<ID3D12Debug3> debug3;
+                    if (SUCCEEDED(debugController.As(&debug3)))
+                    {
+                        debug3->SetEnableGPUBasedValidation(TRUE);
+                        debug3->SetGPUBasedValidationFlags(
+                            D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING);
+                        gpuValidationEnabled = true;
+                    }
+                }
             }
+#else
+            (void)gpuValidation;         // the debug layer does not exist in a release build
 #endif
 
             Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
@@ -143,6 +165,7 @@ namespace VZ
             m_CommandQueue = commandQueue.Detach();
             m_IsWarp = isWarp;
             m_DebugLayer = debugLayer;
+            m_GpuValidation = gpuValidationEnabled;
 
             if (haveAdapterDesc)
             {
@@ -207,6 +230,22 @@ namespace VZ
                 // only the portable path is used.
                 m_Capabilities.ShaderModelMajor = 5;
                 m_Capabilities.ShaderModelMinor = 1;
+            }
+
+            // ---- wave operations ---------------------------------------------
+            // D3D12_OPTIONS1, not the shader model: whether a wave intrinsic is legal is
+            // a device feature. A driver can report SM 6.0 and still answer FALSE here,
+            // and then every WaveActiveCountBits() in the culling pass is undefined
+            // behaviour - the sort that runs fine on WARP (which always implements wave
+            // ops in software) and removes the device on hardware.
+            D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1{};
+            if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,
+                                                       &options1,
+                                                       sizeof(options1))))
+            {
+                m_Capabilities.WaveOps = (options1.WaveOps == TRUE);
+                m_Capabilities.WaveLaneCountMin = options1.WaveLaneCountMin;
+                m_Capabilities.WaveLaneCountMax = options1.WaveLaneCountMax;
             }
 
             // ---- resource binding tier ---------------------------------------

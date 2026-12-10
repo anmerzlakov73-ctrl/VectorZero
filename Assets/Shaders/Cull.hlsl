@@ -364,13 +364,14 @@ void CullPhase1(uint3 threadId : SV_DispatchThreadID)
     candidateBase = WaveReadLaneFirst(candidateBase);
 
     const uint candidateOffset = WavePrefixCountBits(occluded);
-    if (occluded)
+    // The reservation is clamped to what the list still holds before any lane writes,
+    // so the append counter never names an entry the buffer does not have.
+    const uint candidateReserved = (candidateBase < g_Cull.CandidateCapacity)
+                                       ? min(candidateCount, g_Cull.CandidateCapacity - candidateBase)
+                                       : 0u;
+    if (occluded && (candidateOffset < candidateReserved))
     {
-        const uint candidateSlot = candidateBase + candidateOffset;
-        if (candidateSlot < g_Cull.CandidateCapacity)
-        {
-            g_Candidates[candidateSlot] = objectIndex;
-        }
+        g_Candidates[candidateBase + candidateOffset] = objectIndex;
     }
 
     // ---- the visible list (the slot becomes SV_InstanceID) -----------------
@@ -384,13 +385,12 @@ void CullPhase1(uint3 threadId : SV_DispatchThreadID)
     visibleBase = WaveReadLaneFirst(visibleBase);
 
     const uint visibleOffset = WavePrefixCountBits(visible);
-    if (visible)
+    const uint visibleReserved = (visibleBase < g_Cull.Phase1Capacity)
+                                     ? min(visibleCount, g_Cull.Phase1Capacity - visibleBase)
+                                     : 0u;
+    if (visible && (visibleOffset < visibleReserved))
     {
-        const uint slot = visibleBase + visibleOffset;
-        if (slot < g_Cull.Phase1Capacity)
-        {
-            g_Visible1[slot] = objectIndex;
-        }
+        g_Visible1[visibleBase + visibleOffset] = objectIndex;
     }
 }
 
@@ -425,6 +425,12 @@ void CullPhase2(uint3 threadId : SV_DispatchThreadID)
     if (threadId.x < candidateCount)
     {
         objectIndex = g_Candidates[threadId.x];
+
+        // Checked before the dereference, exactly as in ConeCull: the candidate list is
+        // phase 1's output, but a stale entry would otherwise index the object table
+        // out of range - a page fault on hardware, not a wrong pixel.
+        if (objectIndex >= g_Cull.ObjectCount) objectIndex = 0u;
+
         const GpuObject object = g_Objects[objectIndex];
 
         // Same test, new pyramid, current matrix: only what is *still* hidden stays
@@ -446,13 +452,12 @@ void CullPhase2(uint3 threadId : SV_DispatchThreadID)
     base = WaveReadLaneFirst(base);
 
     const uint offset = WavePrefixCountBits(rescued);
-    if (rescued)
+    const uint reserved = (base < g_Cull.Phase2Capacity)
+                              ? min(rescuedCount, g_Cull.Phase2Capacity - base)
+                              : 0u;
+    if (rescued && (offset < reserved))
     {
-        const uint slot = base + offset;
-        if (slot < g_Cull.Phase2Capacity)
-        {
-            g_Visible2[slot] = objectIndex;
-        }
+        g_Visible2[base + offset] = objectIndex;
     }
 }
 

@@ -1071,6 +1071,17 @@ namespace VZ
                                                   m_Bindless.ClearCpuHandle(m_CounterClearView),
                                                   m_Counter.Resource(),
                                                   zeroes, 0, nullptr);
+
+        // A clear is a UAV *write*, and D3D12 tracks no UAV hazards for you: without a
+        // barrier the culling dispatch that follows is free to read the counters while
+        // the clear is still replacing them. A driver that executes the clear as a
+        // deferred operation - which is what a real GPU does and WARP does not - then
+        // hands the pass the *previous* frame's append cursors, every list it writes
+        // starts at a non-zero offset, and the draw arguments built from those counters
+        // describe entries nobody wrote. On hardware that is 0x887A0006; the bounds
+        // checks in the shaders are the seat belt, this is the brake.
+        m_Barriers.Uav(nullptr);
+        FlushBarriers();
         return true;
     }
 
@@ -1134,6 +1145,7 @@ namespace VZ
         draw.TriangleSlot = triangleSlot;
         draw.VertexShift = Geometry::kVertexShift;
         draw.MeshletSlot = Rhi::BindlessHeap::kInvalidSlot;
+        draw.ObjectCount = FrameObjectCount();
         commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
 
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1188,6 +1200,11 @@ namespace VZ
                                                                          : CullCounter::ClusterAppend2);
         constants.StreamAppendIndex = static_cast<u32>(phaseNumber == 1u ? CullCounter::StreamAppend1
                                                                         : CullCounter::StreamAppend2);
+        // What the two kernels validate their own lists against. A stale entry then
+        // costs a triangle instead of an out-of-range load, which on hardware is the
+        // difference between a missing triangle and 0x887A0006.
+        constants.ObjectCount = FrameObjectCount();
+        constants.MeshTriangleCount = m_MeshTriangleCount;
 
         TriangleCullPipeline::Resources resources{};
         resources.FrameConstants = frameConstants;
@@ -1266,6 +1283,7 @@ namespace VZ
         draw.VisibleSlot = visibleSlot;
         draw.ObjectSlot = m_ObjectSlot;
         draw.VertexCount = kVertexCount;
+        draw.ObjectCount = FrameObjectCount();
         commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
 
         // Vertex pulling: the input assembler only needs a topology.

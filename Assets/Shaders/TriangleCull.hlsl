@@ -161,8 +161,8 @@ struct TriangleConstants
     uint VertexStride;              // bytes per pulled vertex (8)
     uint ClusterAppendIndex;        // this phase's cluster-list append counter
     uint StreamAppendIndex;         // this phase's stream append counter
-    uint Reserved2;
-    uint Reserved3;
+    uint ObjectCount;               // object records in this frame's instance buffer
+    uint MeshTriangleCount;         // triangles in g_Indices (three indices each)
 };
 
 // b1: root CBV, rewritten every frame.
@@ -198,6 +198,19 @@ static const uint kCounterTrianglesEmitted    = 18u;
 static const uint kCounterTrianglesDrawn      = 19u;
 // The append counters are per phase (the two phases must not share a cursor), so
 // they are addressed through the constants rather than by a fixed index.
+
+// Clamps an index into [0, count-1]. Loads through a root SRV, a structured buffer
+// or a byte-address buffer carry no bounds for the hardware to fault against, so an
+// out-of-range index is not a wrong pixel - it is a page fault, which the runtime
+// reports as 0x887A0006 DXGI_ERROR_DEVICE_HUNG and the driver answers by removing
+// the device. Every index this pass takes out of a GPU-written list goes through
+// here before it is used, including the ones that were also checked for validity:
+// a branch decides whether an entry is *used*, this decides whether reading it can
+// fault, and a compiler is free to hoist the load above the branch.
+uint ClampIndex(uint index, uint count)
+{
+    return min(index, max(count, 1u) - 1u);
+}
 
 // One bit per clip plane: 0..4 are x, y, z (min and max) and the near plane.
 uint OutsideMask(float4 clip)
@@ -248,7 +261,11 @@ void ConeCull(uint3 threadId : SV_DispatchThreadID)
     {
         tested = true;
 
-        const uint objectIndex = g_Visible[slot];
+        // The instance index comes out of a GPU-written list, so it is clamped to the
+        // object table before it is used: in a healthy frame the list holds exactly
+        // what the cull pass put there, and a stale one then costs a wrong object
+        // instead of an out-of-range load (see ClampIndex).
+        const uint objectIndex = ClampIndex(g_Visible[slot], g_Cull.ObjectCount);
         const GpuObject object = g_Objects[objectIndex];
         const Meshlet cluster = g_Meshlets[clusterIndex];
         const float scale = ObjectScale(object);
@@ -261,8 +278,8 @@ void ConeCull(uint3 threadId : SV_DispatchThreadID)
         const float3 viewDirection = center * invDistance;
 
         // Conservative cutoff: the cone's own angular width plus the cluster's
-        // angular radius as seen from the camera. A cluster that reaches in front
-        // of the camera can never be rejected here, and a cluster seen from behind
+        // angular radius as seen from the camera. A cluster that reaches in front of
+        // the camera can never be rejected here, and a cluster seen from behind
         // always is.
         const float radius = cluster.Radius * scale;
         const float cutoff = cluster.ConeCutoff + (radius * invDistance);
@@ -281,6 +298,12 @@ void ConeCull(uint3 threadId : SV_DispatchThreadID)
     }
 
     // ---- one atomic per wave ------------------------------------------------
+    //
+    // The reservation is clamped to what the list can still hold *before* the lanes
+    // use it, so the append counter can never describe an entry the buffer does not
+    // have: whatever the draw arguments are built from is then exactly the region
+    // this frame wrote. The clamp is wave-uniform (count and base both are), so the
+    // branch that writes the entries stays uniform as well.
     const uint survivorCount = WaveActiveCountBits(survived);
     uint clusterBase = 0u;
     if ((survivorCount != 0u) && firstLane)
@@ -289,14 +312,16 @@ void ConeCull(uint3 threadId : SV_DispatchThreadID)
     }
     clusterBase = WaveReadLaneFirst(clusterBase);
 
-    const uint survivorOffset = WavePrefixCountBits(survived);
-    if (survived)
+    uint reserved = 0u;
+    if (clusterBase < g_Cull.ClusterCapacity)
     {
-        const uint entry = clusterBase + survivorOffset;
-        if (entry < g_Cull.ClusterCapacity)
-        {
-            g_ClusterList[entry] = packedCluster;
-        }
+        reserved = min(survivorCount, g_Cull.ClusterCapacity - clusterBase);
+    }
+
+    const uint survivorOffset = WavePrefixCountBits(survived);
+    if (survived && (survivorOffset < reserved))
+    {
+        g_ClusterList[clusterBase + survivorOffset] = packedCluster;
     }
 
     // The funnel counters are aggregated the same way: the variable-sized one needs
@@ -321,6 +346,7 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
     const uint localIndex = threadId.x - (entry * maxTriangles);
 
     const uint clusterCount = min(g_Counters[g_Cull.ClusterAppendIndex], g_Cull.ClusterCapacity);
+    const uint visibleCount = min(g_Counters[g_Cull.PhaseCountIndex], g_Cull.VisibleCapacity);
     const bool firstLane = WaveIsFirstLane();
 
     // Flags, not early returns: see the note in ConeCull. `owned` separates "this
@@ -339,17 +365,33 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
         const uint packedCluster = g_ClusterList[entry];
         const uint slot = packedCluster >> 8u;
         const uint clusterIndex = packedCluster & 255u;
-        const Meshlet cluster = g_Meshlets[clusterIndex];
 
-        if (localIndex < cluster.TriangleCount)
+        // Validated before anything is dereferenced with it. The cluster list is this
+        // pass's own input, but a stale entry - a counter that outlived its frame, a
+        // list from a frame with more objects - used to reach g_Meshlets[clusterIndex]
+        // with clusterIndex up to 255 on a six-entry table, and from there an index
+        // load at cluster.FirstTriangle + localIndex: an out-of-range read of a root
+        // SRV, which hardware answers with a page fault (0x887A0006,
+        // DXGI_ERROR_DEVICE_HUNG) rather than with a wrong pixel. Checked, the worst
+        // case is one triangle that does not get drawn.
+        const bool entryValid = (clusterIndex < g_Cull.MeshletCount) && (slot < visibleCount);
+
+        // Every load below is clamped rather than guarded, because a guarded load is
+        // not a safe load: `entryValid` decides whether the entry is *used*, and these
+        // clamps decide whether reading it can fault.
+        const Meshlet cluster = g_Meshlets[ClampIndex(clusterIndex, g_Cull.MeshletCount)];
+        const uint candidate = ClampIndex(g_Visible[ClampIndex(slot, visibleCount)], g_Cull.ObjectCount);
+        const uint triangleIndex = ClampIndex(cluster.FirstTriangle + localIndex, g_Cull.MeshTriangleCount);
+
+        if (entryValid && (localIndex < cluster.TriangleCount) &&
+            ((cluster.FirstTriangle + localIndex) < g_Cull.MeshTriangleCount))
         {
             owned = true;
+            objectIndex = candidate;
 
-            objectIndex = g_Visible[slot];
             const GpuObject object = g_Objects[objectIndex];
             const float scale = ObjectScale(object);
 
-            const uint triangleIndex = cluster.FirstTriangle + localIndex;
             corners = uint3(g_Indices[(triangleIndex * 3u) + 0u],
                             g_Indices[(triangleIndex * 3u) + 1u],
                             g_Indices[(triangleIndex * 3u) + 2u]);
@@ -425,15 +467,18 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
     // diverges on `keep`: the prefix is what makes the reservation a compaction.
     const uint keepOffset = WavePrefixCountBits(keep);
 
-    if (keep)
+    // Clamped to whole triangles that still fit, so a wave never writes a partial
+    // triangle and the stream never ends on an entry this frame did not write: the
+    // draw arguments are built straight out of this counter.
+    const uint limit = g_Cull.StreamCapacity - (g_Cull.StreamCapacity % 3u);
+    const uint reserved = (streamBase < limit) ? min(emittedCount * 3u, limit - streamBase) : 0u;
+
+    if (keep && ((keepOffset * 3u) < reserved))
     {
         const uint offset = streamBase + (keepOffset * 3u);
-        if ((offset + 3u) <= g_Cull.StreamCapacity)
-        {
-            g_Stream[offset + 0u] = (objectIndex << g_Cull.VertexShift) | corners.x;
-            g_Stream[offset + 1u] = (objectIndex << g_Cull.VertexShift) | corners.y;
-            g_Stream[offset + 2u] = (objectIndex << g_Cull.VertexShift) | corners.z;
-        }
+        g_Stream[offset + 0u] = (objectIndex << g_Cull.VertexShift) | corners.x;
+        g_Stream[offset + 1u] = (objectIndex << g_Cull.VertexShift) | corners.y;
+        g_Stream[offset + 2u] = (objectIndex << g_Cull.VertexShift) | corners.z;
     }
 
     const uint testedCount = WaveActiveCountBits(owned);
@@ -459,19 +504,19 @@ void BuildTriangleArguments(uint3 threadId : SV_DispatchThreadID)
     // Whole triangles only. The append counter is a multiple of three by
     // construction (every reservation reserves three entries) and the capacity is a
     // multiple of three too, so this clamp cannot split a triangle.
-    const uint appended = min(g_Counters[g_Cull.StreamAppendIndex], g_Cull.StreamCapacity);
-    const uint vertices = appended - (appended % 3u);
+    const uint limit = g_Cull.StreamCapacity - (g_Cull.StreamCapacity % 3u);
+    const uint appended = min(g_Counters[g_Cull.StreamAppendIndex], limit);
 
     DrawArguments arguments;
-    arguments.VertexCountPerInstance = vertices;
-    arguments.InstanceCount = (vertices != 0u) ? 1u : 0u;
+    arguments.VertexCountPerInstance = appended;
+    arguments.InstanceCount = (appended != 0u) ? 1u : 0u;
     arguments.StartVertexLocation = 0u;
     arguments.StartInstanceLocation = 0u;
     g_Args[0] = arguments;
 
     // Both phases append here: a store would let phase 2 erase phase 1's number.
-    if (vertices != 0u)
+    if (appended != 0u)
     {
-        InterlockedAdd(g_Counters[kCounterTrianglesDrawn], vertices / 3u);
+        InterlockedAdd(g_Counters[kCounterTrianglesDrawn], appended / 3u);
     }
 }

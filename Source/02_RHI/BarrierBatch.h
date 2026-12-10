@@ -18,6 +18,12 @@
 //   * It skips a transition when the resource is already in the requested state.
 //     The renderer tracks resource states itself, so a batch that sees identical
 //     state records nothing at all - a no-op batch submits no barrier.
+//   * It folds repeated asks for the same resource into one barrier: (B -> A)
+//     followed by (A -> C) is recorded as (B -> C), and (B -> A) followed by
+//     (A -> B) is dropped entirely. A resource therefore never appears twice in
+//     the same ResourceBarrier call, which the runtime does not define - a state
+//     that is only ever "pending" in this class would otherwise disagree with the
+//     state the GPU ends up in.
 //   * It counts what it coalesced, so the frame can report "6 transitions in 1
 //     call" instead of leaving the claim to a comment.
 //

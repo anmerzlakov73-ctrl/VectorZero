@@ -1078,6 +1078,74 @@ jobs:
         }
         Write-Host "descriptor-table path OK: one frame presented, exit 0"
 
+    # GPU-based validation: the one configuration of this test that can see what a
+    # hanging driver sees.
+    #
+    # WARP does not fault. An out-of-range load through a root SRV, a load of a
+    # descriptor that was written for a different layout, a UAV the dispatches pass
+    # to each other without a barrier between them - a software rasterizer answers
+    # all three with zeroes or with the right value anyway, and then the same pass
+    # removes the device on real hardware with 0x887A0006 (DXGI_ERROR_DEVICE_HUNG).
+    # That is exactly the gap this step closes: the shaders are recompiled with the
+    # debug layer's instrumentation, so the same three frames are also an audit of
+    # every access.
+    #
+    # Only the Debug build has a debug layer, so only it runs this. A runner without
+    # the "Graphics Tools" feature cannot validate anything, and says so as a notice
+    # instead of pretending it passed.
+    - name: Run smoke test (--smoke --gpu-validation, instrumented shaders)
+      if: success() && matrix.configuration == 'Debug'
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "gbv-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke','--gpu-validation' -PassThru `
+          -RedirectStandardOutput "gbv-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "gbv-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(600000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke --gpu-validation did not finish within 600 s. Instrumented shaders are slow, but not that slow: this looks like the hang. trace: $partial"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($trace -notmatch 'GPU validation on') {
+          $reason = if ($trace -match 'GPU validation off') { 'the debug layer did not enable it' } else { 'the run never reached the device' }
+          Write-Host "::notice::GPU-based validation unavailable in ${{ matrix.configuration }} ($reason, exit code $($process.ExitCode)) - no instrumented audit was possible on this runner. trace: $trace"
+          exit 0
+        }
+
+        if ($process.ExitCode -ne 0) {
+          Write-Host "::error::--smoke --gpu-validation exited with code $($process.ExitCode) - the instrumented run failed where the plain one passed. trace: $trace"
+          exit 1
+        }
+        if ($trace -match 'D3D12 ERROR #[0-9]+') {
+          Write-Host "::error::GPU-based validation reported an error (a D3D12 ERROR # line in the trace). trace: $trace"
+          exit 1
+        }
+
+        # Report what the audit looked at, so "it passed" is a number and not a claim.
+        $verdict = [regex]::Match($trace, 'd3d12: ([0-9]+) debug layer error[(]s[)], ([0-9]+) message[(]s[)], layer active')
+        $hazards = [regex]::Matches($trace, 'BARRIER[A-Z_]*|OUT_OF_RANGE|HAZARD|UNINITIALIZED[A-Z_]*')
+        if ($hazards.Count -gt 0) {
+          Write-Host "::error::GPU-based validation named $(($hazards | ForEach-Object { $_.Value } | Select-Object -Unique) -join ', '). trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::gpu validation: instrumented smoke run clean - $($verdict.Groups[1].Value) error(s), $($verdict.Groups[2].Value) message(s) under GPU-based validation"
+
     # The default launch is the actual product: no arguments must mean a visible
     # window running the loop until the user closes it. That cannot be asserted by
     # waiting for an exit code - the process is supposed to keep running - so the

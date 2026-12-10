@@ -80,8 +80,10 @@ namespace VZ
             // and a shared cursor would let phase 2 append behind phase 1's back.
             u32 ClusterAppendIndex = 20;
             u32 StreamAppendIndex = 21;
-            u32 Reserved2 = 0;
-            u32 Reserved3 = 0;
+            // Bounds the shaders validate their own lists against (see ConeCull and
+            // TriangleCull): the object table and the index table they dereference.
+            u32 ObjectCount = 1;
+            u32 MeshTriangleCount = 1;
         };
 
         static_assert(sizeof(Constants) == (kRootConstantCount * 4u),
