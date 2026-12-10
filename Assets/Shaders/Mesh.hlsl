@@ -35,6 +35,10 @@ struct DrawConstants
     uint VisibleSlot;   // bindless slot of the compacted visible object indices
     uint ObjectSlot;    // bindless slot of the camera-relative object array
     uint VertexCount;   // 36
+    uint TriangleSlot;  // bindless slot of the compacted triangle stream
+    uint VertexShift;   // 8: a stream entry is (object << 8) | vertex
+    uint MeshletSlot;   // bindless slot of the cooked cluster table (unused here)
+    uint Reserved;
 };
 
 // b1: root CBV, written into the upload ring every frame.
@@ -67,6 +71,44 @@ VsOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
 
     // The cube is baked per face colour; the object colour tints it.
     const uint vertexOffset = vertexId * 24u;
+    const float3 localPosition = asfloat(vertices.Load3(vertexOffset));
+    const float3 localColor    = asfloat(vertices.Load3(vertexOffset + 12u));
+
+    const float4 worldPosition = float4((localPosition * colorScale.w) + centerRadius.xyz, 1.0f);
+
+    VsOutput output;
+    output.Position = mul(g_Frame.ViewProjection, worldPosition);
+    output.Color = localColor * colorScale.rgb;
+    output.WorldPos = worldPosition.xyz;
+    return output;
+}
+
+// -----------------------------------------------------------------------------
+// VSMainTriangles - the same geometry, driven by the triangle stream.
+//
+// One ExecuteIndirect draw covers every triangle the two culling levels let
+// through: the draw is a plain (non-indexed) draw of 3 * triangles vertices with
+// triangle-list topology, and SV_VertexID is the position in the compact stream.
+// Each entry is a packed (object, mesh-local vertex) pair written by the compute
+// pass, so there is no index buffer, no input layout and nothing for the CPU to
+// know. Vertices are not shared between triangles here: the stream is a list of
+// triangles, which is what makes compaction possible in the first place.
+// -----------------------------------------------------------------------------
+VsOutput VSMainTriangles(uint vertexId : SV_VertexID)
+{
+    ByteAddressBuffer triangles = ResourceDescriptorHeap[g_Draw.TriangleSlot];
+    ByteAddressBuffer objects   = ResourceDescriptorHeap[g_Draw.ObjectSlot];
+    ByteAddressBuffer vertices  = ResourceDescriptorHeap[g_Draw.VertexSlot];
+
+    const uint packed = triangles.Load(vertexId * 4u);
+    const uint objectIndex = packed >> g_Draw.VertexShift;
+    const uint localVertex = packed & ((1u << g_Draw.VertexShift) - 1u);
+
+    const uint objectOffset = objectIndex * 32u;
+    const float4 centerRadius = asfloat(objects.Load4(objectOffset));
+    const float4 colorScale = asfloat(objects.Load4(objectOffset + 16u));
+
+    const uint vertexOffset = localVertex * 24u;
     const float3 localPosition = asfloat(vertices.Load3(vertexOffset));
     const float3 localColor    = asfloat(vertices.Load3(vertexOffset + 12u));
 

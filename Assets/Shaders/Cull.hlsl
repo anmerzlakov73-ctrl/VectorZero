@@ -39,6 +39,9 @@
 //   [1]  phase-1 append index         [2]  objects that passed the frustum
 //   [3]  objects the pyramid rejected [4]  candidate append index
 //   [5]  phase-2 append index         [6]  phase-1 count, resolved
+//   [11..23] the triangle funnel (see TriangleCull.hlsl and CullPipeline.h): the
+//            instance culling does not touch them, but they live in the same block
+//            so one readback describes the whole frame.
 //
 // All four entry points are compiled from this file by 05_AssetCooker as cs_6_0:
 // no wave intrinsics, no heap indexing, nothing a 6.0 target cannot express.

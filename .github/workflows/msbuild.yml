@@ -167,14 +167,35 @@ jobs:
         $cooked = @(Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") -Filter *.dxil | ForEach-Object { $_.Name })
         Write-Host "cooked blobs: $($cooked -join ', ')"
         foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil',
+                                'MeshTriangles.vs.dxil','MeshTableTriangles.vs.dxil',
                                 'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
-                                'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil')) {
+                                'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil',
+                                'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::the shader cooker did not produce '$expected'"
             exit 1
           }
         }
+        if ($cooked.Count -ne 15) {
+          Write-Host "::error::expected 15 DXIL blobs, found $($cooked.Count): $($cooked -join ', ')"
+          exit 1
+        }
         Write-Host "::notice::cooked $($cooked.Count) DXIL blobs: $($cooked -join ', ')"
+
+        # The meshlet bake is the other half of the geometry pipeline: one blob per
+        # cooked mesh, written next to the shaders by the same tool. A missing table
+        # is a runtime failure, not a visual one, so it is gated here.
+        $meshletFile = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Meshes/unit_cube.meshlets.bin"
+        if (-not (Test-Path $meshletFile)) {
+          Write-Host "::error::the cooker did not write the unit-cube meshlet table ($meshletFile)"
+          exit 1
+        }
+        $meshletBytes = (Get-Item $meshletFile).Length
+        if ($meshletBytes -ne 464) {
+          Write-Host "::error::unit_cube.meshlets.bin is $meshletBytes bytes, expected 464 (32-byte header, 36 indices, 6 clusters of 48 bytes)"
+          exit 1
+        }
+        Write-Host "::notice::cooked the unit-cube meshlet table: $meshletBytes bytes"
 
     # /WX is passed as an explicit compiler flag, not as /p:TreatWarningsAsErrors:
     # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
@@ -564,6 +585,59 @@ jobs:
         }
         Write-Host "::notice::two-phase culling (last frame): $frustum passed the frustum, $occluded occluded by Hi-Z, $rescued rescued by phase 2, $visible drawn by phase 1"
 
+        # ---- the geometry funnel ------------------------------------------------
+        #
+        # The instance numbers above say which objects were drawn; this line says
+        # what happened to their triangles. It has to close: every triangle of a
+        # visible instance is either dropped by the normal cone (with its cluster) or
+        # tested individually, and every tested triangle is either rejected by one of
+        # the three tests or emitted into the stream. A funnel that does not add up is
+        # a culling pass that is losing geometry silently - the one failure a picture
+        # cannot be trusted to show.
+        if ($trace -notmatch 'geometry[(]last[)]: ([0-9,]+) triangles in the visible instances [|] cone culled ([0-9,]+) in ([0-9,]+) of ([0-9,]+) clusters [|] tested ([0-9,]+) -> ([0-9,]+) back-facing, ([0-9,]+) off-screen, ([0-9,]+) sub-pixel, ([0-9,]+) emitted [|] ([0-9,]+) reached rasterization') {
+          Write-Host "::error::the geometry-culling statistics are missing (expected 'geometry(last): <n> triangles in the visible instances | cone culled <n> in <n> of <n> clusters | tested <n> -> <n> back-facing, <n> off-screen, <n> sub-pixel, <n> emitted | <n> reached rasterization'). trace: $trace"
+          exit 1
+        }
+        $totalTriangles = [int]($Matches[1] -replace ',', '')
+        $coneTriangles = [int]($Matches[2] -replace ',', '')
+        $coneClusters = [int]($Matches[3] -replace ',', '')
+        $testedClusters = [int]($Matches[4] -replace ',', '')
+        $testedTriangles = [int]($Matches[5] -replace ',', '')
+        $backfacing = [int]($Matches[6] -replace ',', '')
+        $offscreen = [int]($Matches[7] -replace ',', '')
+        $subpixel = [int]($Matches[8] -replace ',', '')
+        $emitted = [int]($Matches[9] -replace ',', '')
+        $rasterized = [int]($Matches[10] -replace ',', '')
+
+        if (($coneTriangles + $testedTriangles) -ne $totalTriangles) {
+          Write-Host "::error::$coneTriangles cone-culled + $testedTriangles tested triangles do not add up to the $totalTriangles the visible instances contain. trace: $trace"
+          exit 1
+        }
+        if (($backfacing + $offscreen + $subpixel + $emitted) -ne $testedTriangles) {
+          Write-Host "::error::the triangle funnel does not close: $backfacing back-facing + $offscreen off-screen + $subpixel sub-pixel + $emitted emitted != $testedTriangles tested. trace: $trace"
+          exit 1
+        }
+        if (($rasterized -ne $emitted) -or ($rasterized -le 0)) {
+          Write-Host "::error::$emitted triangles were emitted but the indirect draw was told to rasterize $rasterized (the argument builder and the append counter disagree). trace: $trace"
+          exit 1
+        }
+        if ($coneClusters -le 0) {
+          Write-Host "::error::the normal-cone test rejected no cluster at all - level 1 is not culling anything. trace: $trace"
+          exit 1
+        }
+        if ($backfacing -le 0) {
+          Write-Host "::error::the per-triangle back-face test rejected nothing - level 2 is not running, or its winding test has the wrong sign. trace: $trace"
+          exit 1
+        }
+        # A convex cube shows at most half its triangles from outside, so a working
+        # culling pass must drop a large part of them. This is the check that would
+        # have caught a pass that ran, counted, and drew everything anyway.
+        if (($rasterized * 4) -gt ($totalTriangles * 3)) {
+          Write-Host "::error::$rasterized of $totalTriangles triangles reached rasterization - the cone and back-face tests are not removing geometry. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::geometry culling (last frame): $totalTriangles triangles in the visible instances, $coneTriangles cone-culled in $coneClusters of $testedClusters clusters, $backfacing back-facing, $offscreen off-screen, $subpixel sub-pixel, $rasterized of $totalTriangles reached rasterization"
+
         # Conservative-culling gate: the last frame is captured too, and its picture
         # must cover the same pixels as frame one (which was drawn with occlusion
         # off). A visible-count cannot see over-culling; the pixels can.
@@ -820,13 +894,14 @@ jobs:
         # anchor, and object 0 - camera position plus its camera-relative centre - has
         # to still be where it was. A frozen array makes those two numbers equal, which
         # is exactly the bug this step exists to catch.
-        if ($trace -notmatch 'frozen: render camera moved ([0-9.]+) m [|] object 0 moved in the world ([0-9.]+) m [|] the freeze frame listed ([0-9,]+) objects') {
-          Write-Host "::error::the run did not report the freeze comparison ('frozen: render camera moved <d> m | object 0 moved in the world <d> m | the freeze frame listed <n> objects'). trace: $trace"
+        if ($trace -notmatch 'frozen: render camera moved ([0-9.]+) m [|] object 0 moved in the world ([0-9.]+) m [|] the freeze frame listed ([0-9,]+) objects [|] the frozen stream holds ([0-9,]+) triangles') {
+          Write-Host "::error::the run did not report the freeze comparison ('frozen: render camera moved <d> m | object 0 moved in the world <d> m | the freeze frame listed <n> objects | the frozen stream holds <n> triangles'). trace: $trace"
           exit 1
         }
         $cameraMoved = [double]$Matches[1]
         $objectMoved = [double]$Matches[2]
         $frozenObjects = [int]($Matches[3] -replace ',', '')
+        $frozenTriangles = [int]($Matches[4] -replace ',', '')
 
         if ($cameraMoved -lt 50.0) {
           Write-Host "::error::the render camera only moved $cameraMoved m while frozen - the test is not exercising the flight. trace: $trace"
@@ -840,7 +915,11 @@ jobs:
           Write-Host "::error::the freeze frame listed no objects - the freeze froze nothing. trace: $trace"
           exit 1
         }
-        Write-Host "::notice::freeze: render camera moved $cameraMoved m, object 0 stayed put (moved $objectMoved m), the freeze frame listed $frozenObjects objects"
+        if ($frozenTriangles -le 0) {
+          Write-Host "::error::the frozen frame drew no triangles - the triangle stream was not frozen with the index lists. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::freeze: render camera moved $cameraMoved m, object 0 stayed put (moved $objectMoved m), the freeze frame listed $frozenObjects objects, the frozen stream holds $frozenTriangles triangles"
 
         # The frozen run never reports that the freeze had to be dropped: that line means
         # the frozen index list stopped fitting the live array, which is exactly the
@@ -862,6 +941,93 @@ jobs:
         $frozenFrames = ([regex]::Matches($trace, 'frozen: frame [0-9]+ presented, render camera')).Count
         Write-Host "::notice::freeze: $frozenFrames progress lines, the camera flew while the culling stayed pinned"
         Write-Host "--frames 64 --fly --freeze OK: cull camera pinned, render camera free"
+
+    # ---- the geometry A/B -------------------------------------------------
+    #
+    # The same frame, the same camera, drawn two ways: from the compacted
+    # triangle stream the compute pass built, and whole (36 vertices per visible
+    # instance, rasterizer culling on). A compute pass that dropped a triangle
+    # the rasterizer would have kept shows up here as missing pixels; a pass that
+    # dropped nothing shows up as identical coverage *and* a funnel that did not
+    # move. The counters alone cannot tell those two apart from a correct pass -
+    # only the picture can.
+    - name: Compare the triangle-stream frame against the whole-instance frame
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $cfg = "${{ matrix.configuration }}"
+
+        # One frame, one trace, one string back. A failure inside reports its own
+        # error annotation and exits: a comparison against a run that did not finish
+        # would be a comparison against nothing.
+        function Invoke-GeometrySmoke {
+          param([string]$Tag, [string[]]$ExtraArguments)
+          $traceFile = Join-Path $env:GITHUB_WORKSPACE "triangle-$Tag-$cfg-trace.log"
+          $env:VZ_TRACE_FILE = $traceFile
+          $arguments = @('--smoke') + $ExtraArguments
+          $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru `
+            -RedirectStandardOutput "triangle-$Tag-$cfg-stdout.txt" `
+            -RedirectStandardError "triangle-$Tag-$cfg-stderr.txt"
+          if (-not $process.WaitForExit(180000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            Write-Host "::error::--smoke $($ExtraArguments -join ' ') did not finish within 180 s"
+            exit 1
+          }
+          $trace = ''
+          if (Test-Path $traceFile) {
+            $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          if ($process.ExitCode -ne 0) {
+            Write-Host "::error::--smoke $($ExtraArguments -join ' ') exited with code $($process.ExitCode). trace: $trace"
+            exit 1
+          }
+          if ($trace -eq '') {
+            Write-Host "::error::--smoke $($ExtraArguments -join ' ') wrote no trace"
+            exit 1
+          }
+          return $trace
+        }
+
+        $streamTrace = Invoke-GeometrySmoke 'stream' @()
+        $wholeTrace = Invoke-GeometrySmoke 'whole' @('--no-triangle-cull')
+
+        $streamMatch = [regex]::Match($streamTrace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
+        $wholeMatch = [regex]::Match($wholeTrace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
+        if (-not $streamMatch.Success) {
+          Write-Host "::error::the triangle-stream run reported no picture. trace: $streamTrace"
+          exit 1
+        }
+        if (-not $wholeMatch.Success) {
+          Write-Host "::error::the whole-instance run reported no picture. trace: $wholeTrace"
+          exit 1
+        }
+
+        $streamDrawn = [int]$streamMatch.Groups[1].Value
+        $totalPixels = [int]$streamMatch.Groups[2].Value
+        $wholeDrawn = [int]$wholeMatch.Groups[1].Value
+        $tolerance = [Math]::Max(16, [int]($totalPixels / 200))
+
+        if ([Math]::Abs($streamDrawn - $wholeDrawn) -gt $tolerance) {
+          Write-Host "::error::the triangle stream covered $streamDrawn pixels where the whole-instance draw covered $wholeDrawn (tolerance $tolerance of $totalPixels) - the compute pass removed geometry the rasterizer would have kept. stream trace: $streamTrace || whole trace: $wholeTrace"
+          exit 1
+        }
+
+        # A pass that drew every triangle would match the picture too, so the funnel
+        # has to show work as well: the cone must have cut whole clusters before the
+        # comparison means anything.
+        $funnel = [regex]::Match($streamTrace, 'geometry: ([0-9,]+) triangles in the visible instances [|] cone culled ([0-9,]+) in ([0-9,]+) of ([0-9,]+) clusters')
+        if (-not $funnel.Success) {
+          Write-Host "::error::the triangle-stream run reported no geometry funnel. trace: $streamTrace"
+          exit 1
+        }
+        $coneCulled = [int]($funnel.Groups[2].Value -replace ',', '')
+        if ($coneCulled -le 0) {
+          Write-Host "::error::the normal cone rejected nothing in the stream run - the two frames match because nothing was culled. trace: $streamTrace"
+          exit 1
+        }
+        Write-Host "::notice::geometry A/B: $streamDrawn of $totalPixels pixels from the triangle stream, $wholeDrawn from whole instances (tolerance $tolerance), $coneCulled triangles cone-culled"
 
     # The portable bindless path (unbounded SRV descriptor table) is what every
     # D3D12 part can run, so it gets its own one-frame run: a fallback nobody
@@ -991,11 +1157,17 @@ jobs:
         if (Test-Path $cookedDir) { $cooked = @(Get-ChildItem $cookedDir -Filter *.dxil | ForEach-Object { $_.Name }) }
         Write-Host "cooked shader blobs: $($cooked -join ', ')"
         foreach ($expected in @('Mesh.vs.dxil','Mesh.ps.dxil','MeshTable.vs.dxil','MeshTable.ps.dxil',
+                                'MeshTriangles.vs.dxil','MeshTableTriangles.vs.dxil',
                                 'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
-                                'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil')) {
+                                'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil',
+                                'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::cooked shader blob '$expected' is missing (05_AssetCooker): $($cookLines -join ' || ')"
           }
+        }
+        $meshletBlob = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Meshes/unit_cube.meshlets.bin"
+        if (-not (Test-Path $meshletBlob)) {
+          Write-Host "::error::the unit-cube meshlet table is missing (05_AssetCooker): $($cookLines -join ' || ')"
         }
 
         # --- diagnostics surfaced as CI annotations (cl logs are often cut) ---

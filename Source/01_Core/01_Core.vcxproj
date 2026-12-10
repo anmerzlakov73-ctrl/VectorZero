@@ -156,6 +156,8 @@
     <ClInclude Include="Containers\HandleArray.h" />
     <ClInclude Include="Containers\FlatHashMap.h" />
     <ClInclude Include="Diagnostics\StartupTrace.h" />
+    <ClInclude Include="Geometry\UnitCube.h" />
+    <ClInclude Include="Geometry\Meshlets.h" />
     <ClInclude Include="Telemetry\Timer.h" />
     <ClCompile Include="Diagnostics\StartupTrace.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

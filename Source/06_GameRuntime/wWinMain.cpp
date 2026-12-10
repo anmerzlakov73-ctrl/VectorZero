@@ -35,6 +35,12 @@ namespace
         bool Turn = false;                  // --turn: yaw the camera each frame (phase-2 test)
         bool Fly = false;                   // --fly: move the camera every frame (freeze test)
         bool Freeze = false;                // --freeze: engage the cull freeze on frame 2
+        // --no-triangle-cull: draw the visible instances whole (36 vertices each,
+        // rasterizer culling on) instead of the compacted triangle stream. It is the
+        // A/B the CI compares pictures with: same camera, same scene, two ways of
+        // drawing it - so 'the compute pass removed exactly what the rasterizer
+        // would have removed' becomes a pixel count instead of an opinion.
+        bool NoTriangleCull = false;
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -131,6 +137,7 @@ namespace
         // phase 1 still trusts a depth map from a frame that drew with occlusion off, so
         // phase 2 has to rescue almost everything it rejected.
         options.Freeze = HasArgument(commandLine, L"--freeze");
+        options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
 
         // --frames N: present N frames instead of one and exit. This exists because
         // a one-frame smoke test cannot see a lifetime bug: the upload ring used to
@@ -260,7 +267,9 @@ namespace
                         VZ::i32 chunkZ,
                         VZ::u32 drawCount,
                         VZ::u32 visibleCount,
-                        bool visibleKnown) noexcept
+                        bool visibleKnown,
+                        VZ::u32 visibleTriangles,
+                        VZ::u32 rasterizedTriangles) noexcept
     {
         VZ::u32 length = 0;
         if ((buffer == nullptr) || (capacity == 0u)) return;
@@ -293,6 +302,17 @@ namespace
             AppendText(buffer, capacity, length, L" | ");
             AppendGrouped(buffer, capacity, length, visibleCount);
             AppendText(buffer, capacity, length, L" visible");
+
+            // What the geometry pass did with those instances: the triangles they
+            // contain, against the triangles that survived the cone, the back-face
+            // test and the sub-pixel test. Two draws of the same scene at the same
+            // camera read the same numbers; flying behind an object shows the second
+            // number fall while the first stays put.
+            AppendText(buffer, capacity, length, L" | ");
+            AppendGrouped(buffer, capacity, length, rasterizedTriangles);
+            AppendText(buffer, capacity, length, L" of ");
+            AppendGrouped(buffer, capacity, length, visibleTriangles);
+            AppendText(buffer, capacity, length, L" triangles rasterized");
         }
     }
 
@@ -317,7 +337,9 @@ namespace
     // frustum kept, how many of those the previous frame's pyramid proved hidden,
     // how many phase 2 had to rescue once this frame's depth existed, and how many
     // indirect draws the two lists turned into.
-    void WriteCullLine(const VZ::DemoRenderer& renderer, const wchar_t* prefix) noexcept
+    void WriteCullLine(const VZ::DemoRenderer& renderer,
+                       const wchar_t* prefix,
+                       const wchar_t* geometryPrefix) noexcept
     {
         wchar_t line[256] = {};
         VZ::u32 length = 0;
@@ -352,6 +374,53 @@ namespace
         if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
         if (renderer.CullFrozen()) AppendText(line, 256, length, L" | cull frozen");
         VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+
+        // ---- the geometry funnel ----------------------------------------------
+        //
+        // The cull line above counts *instances*; this one counts *triangles*. It
+        // starts from the triangles the visible instances contain and works down
+        // through the two compute levels: the normal cone (whole clusters, one dot
+        // product each) removes a block at a time, then the per-triangle pass
+        // removes back faces, off-screen triangles and sub-pixel specks. What is
+        // left is what `ExecuteIndirect` was told to rasterize - so the last number
+        // is checked against the stream length, not derived from it.
+        //
+        // A funnel that does not close (tested != emitted + the three rejects) means
+        // the pass is dropping geometry it never accounted for; the counts are the
+        // only place that would show up.
+        wchar_t geometry[512] = {};
+        VZ::u32 geometryLength = 0;
+        AppendText(geometry, 512, geometryLength, geometryPrefix);
+        AppendUnsigned(geometry, 512, geometryLength, renderer.VisibleTriangleCount());
+        AppendText(geometry, 512, geometryLength, L" triangles in the visible instances | cone culled ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesConeCulled());
+        AppendText(geometry, 512, geometryLength, L" in ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.ClustersConeCulled());
+        AppendText(geometry, 512, geometryLength, L" of ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.ClustersTested());
+        AppendText(geometry, 512, geometryLength, L" clusters | tested ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesTested());
+        AppendText(geometry, 512, geometryLength, L" -> ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesBackface());
+        AppendText(geometry, 512, geometryLength, L" back-facing, ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesFrustum());
+        AppendText(geometry, 512, geometryLength, L" off-screen, ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesSubpixel());
+        AppendText(geometry, 512, geometryLength, L" sub-pixel, ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesEmitted());
+        AppendText(geometry, 512, geometryLength, L" emitted | ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.TrianglesDrawn());
+        AppendText(geometry, 512, geometryLength, L" reached rasterization (");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.MeshletCount());
+        AppendText(geometry, 512, geometryLength, L" meshlets, widest ");
+        AppendUnsigned(geometry, 512, geometryLength, renderer.MaxTrianglesPerCluster());
+        AppendText(geometry, 512, geometryLength, L" triangles)");
+        if (!renderer.TriangleCullingEnabled())
+        {
+            AppendText(geometry, 512, geometryLength, L" | triangle culling off");
+        }
+        VZ::StartupTrace::Write(geometry);
         VZ::StartupTrace::Write(L"\n");
     }
 
@@ -964,7 +1033,7 @@ int WINAPI wWinMain(
         const VZ::u32 failureCode = renderer->LastExitCode();     // 50 + InitStage
         ReportFatal(L"scene pipeline creation (50 shaders, 51 heap, 52 root sig, "
                     L"53 PSO, 54 ring, 55 buffer, 56 upload, 57 descriptors, "
-                    L"58 scene, 59 culling, 60 indirect arguments)",
+                    L"58 scene, 59 culling, 60 indirect arguments + meshlets)",
                     static_cast<VZ::i32>(failureCode),
                     interactive,
                     renderer->LastDiagnostic());
@@ -975,6 +1044,13 @@ int WINAPI wWinMain(
         input.Shutdown();
         window.Destroy();
         return static_cast<int>(failureCode);
+    }
+
+    // The A/B switch of the geometry pass, before the first frame is recorded.
+    if (options.NoTriangleCull)
+    {
+        renderer->SetTriangleCullingEnabled(false);
+        VZ::StartupTrace::Write(L"triangles: compute culling off (--no-triangle-cull)\n");
     }
 
     // The camera itself is cheap (a position and two angles) and was described
@@ -1153,6 +1229,20 @@ int WINAPI wWinMain(
         {
             const bool enabled = renderer->ToggleOcclusion();
             VZ::StartupTrace::Write(enabled ? L"occlusion: on\n" : L"occlusion: off\n");
+        }
+
+        // 'T' switches the per-triangle stage off and on. Off, the frame draws the
+        // visible instances with the mesh pipeline (36 vertices each, rasterizer
+        // culling on); on, it draws the compacted stream. Same camera, same scene,
+        // one difference - so the geometry line's last number is the only thing that
+        // changes, and a bug in the compute test shows up as geometry that vanished
+        // rather than as a number that disagrees with the picture.
+        if (input.WasPressed(VZ::Key::T))
+        {
+            const bool enabled = !renderer->TriangleCullingEnabled();
+            renderer->SetTriangleCullingEnabled(enabled);
+            VZ::StartupTrace::Write(enabled ? L"triangles: compute culling on\n"
+                                            : L"triangles: compute culling off\n");
         }
 
         if (input.WasPressed(VZ::Key::F))
@@ -1393,7 +1483,7 @@ int WINAPI wWinMain(
             // and how many indirect draws the two lists became.
             if (captureThisFrame && renderer->StatsAvailable())
             {
-                WriteCullLine(*renderer, L"cull: ");
+                WriteCullLine(*renderer, L"cull: ", L"geometry: ");
 
                 // The head of the GPU's visible list: the indices the vertex shader
                 // will turn into objects. A list of zeros draws object 0 for every
@@ -1607,19 +1697,24 @@ int WINAPI wWinMain(
                 smoothedFrameMs += (frameMilliseconds - smoothedFrameMs) * (1.0f / 16.0f);
             }
 
-            wchar_t title[256] = {};
+            // 384 characters: the title now carries the instance count *and* the
+            // triangle funnel, and a title clipped by a 256-character buffer would
+            // silently drop the number the geometry culling is judged on.
+            wchar_t title[384] = {};
             const VZ::ChunkStreamer::ChunkCoord displayedChunk = streamer->CenterChunk();
             const bool refreshTitle = (telemetryWindow != nullptr) && ((framesPresented % 8u) == 0u);
             if (refreshTitle || (framesPresented == 1u))
             {
-                BuildTelemetry(title, 256, smoothedFrameMs,
+                BuildTelemetry(title, 384, smoothedFrameMs,
                                world->Count(),
                                streamer->ActiveChunkCount(),
                                displayedChunk.X,
                                displayedChunk.Z,
                                renderer->IndirectDrawCount(),
                                renderer->VisibleCount(),
-                               renderer->StatsAvailable());
+                               renderer->StatsAvailable(),
+                               renderer->VisibleTriangleCount(),
+                               renderer->TrianglesDrawn());
             }
 
             // The two debug modes are part of the title: a frozen frame looks like a
@@ -1627,9 +1722,13 @@ int WINAPI wWinMain(
             if (refreshTitle || (framesPresented == 1u))
             {
                 VZ::u32 titleLength = 0;
-                while ((title[titleLength] != L'\0') && (titleLength < 255u)) ++titleLength;
-                if (!renderer->OcclusionEnabled()) AppendText(title, 256, titleLength, L" | occlusion off");
-                if (renderer->CullFrozen()) AppendText(title, 256, titleLength, L" | cull frozen");
+                while ((title[titleLength] != L'\0') && (titleLength < 383u)) ++titleLength;
+                if (!renderer->OcclusionEnabled()) AppendText(title, 384, titleLength, L" | occlusion off");
+                if (!renderer->TriangleCullingEnabled())
+                {
+                    AppendText(title, 384, titleLength, L" | triangle culling off");
+                }
+                if (renderer->CullFrozen()) AppendText(title, 384, titleLength, L" | cull frozen");
             }
 
             if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);
@@ -1653,7 +1752,7 @@ int WINAPI wWinMain(
             // rescue them, so the counts are the real two-phase ones instead of the
             // first frame's "nothing was hidden yet" zeros. It is printed for every
             // frame of the tail, and CI judges the maximum over them.
-            WriteCullLine(*renderer, L"cull(last): ");
+            WriteCullLine(*renderer, L"cull(last): ", L"geometry(last): ");
         }
 
         // While the cull camera is frozen, the two cameras have to be seen to be
@@ -1688,6 +1787,12 @@ int WINAPI wWinMain(
             AppendText(frozenLine, 256, frozenLength, L" m | the freeze frame listed ");
             AppendUnsigned(frozenLine, 256, frozenLength, renderer->FrozenObjectCount());
             AppendText(frozenLine, 256, frozenLength, L" objects");
+            // The geometry decision is frozen with the instance one: the stream the
+            // draw reads is the freeze frame's, so this number must not move while
+            // the render camera flies behind the object.
+            AppendText(frozenLine, 256, frozenLength, L" | the frozen stream holds ");
+            AppendUnsigned(frozenLine, 256, frozenLength, renderer->TrianglesDrawn());
+            AppendText(frozenLine, 256, frozenLength, L" triangles");
             VZ::StartupTrace::Write(frozenLine);
             VZ::StartupTrace::Write(L"\n");
         }

@@ -31,6 +31,9 @@
     <Filter Include="Platform">
       <UniqueIdentifier>{DAF71425-CE60-4b8c-BF94-8A51AC13DE4E}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Geometry">
+      <UniqueIdentifier>{3C1F6A24-9B7D-4E15-8A62-5D4E7C9B1A30}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Diagnostics">
       <UniqueIdentifier>{E3F8A1B2-7C4D-4e5f-A6B7-8C9D0E1F2A3B}</UniqueIdentifier>
     </Filter>
@@ -80,6 +83,12 @@
     </ClInclude>
     <ClInclude Include="Telemetry\Timer.h">
       <Filter>Telemetry</Filter>
+    </ClInclude>
+    <ClInclude Include="Geometry\UnitCube.h">
+      <Filter>Geometry</Filter>
+    </ClInclude>
+    <ClInclude Include="Geometry\Meshlets.h">
+      <Filter>Geometry</Filter>
     </ClInclude>
     <ClInclude Include="Diagnostics\StartupTrace.h">
       <Filter>Diagnostics</Filter>

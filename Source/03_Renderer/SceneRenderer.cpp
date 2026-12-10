@@ -7,6 +7,9 @@
 #include "02_RHI/RhiDevice.h"
 #include "02_RHI/RhiSwapChain.h"
 #include "01_Core/Diagnostics/StartupTrace.h"
+#include "01_Core/Geometry/Meshlets.h"
+#include "01_Core/Geometry/UnitCube.h"
+#include "03_Renderer/MeshletAsset.h"
 
 #if defined(_MSC_VER) && defined(_DEBUG)
 #include <windows.h>
@@ -73,49 +76,21 @@ namespace VZ
             return out;
         }
 
-        // 36 vertices, position + flat per-face colour, 24 bytes each.
-        constexpr SceneRenderer::Vertex kCubeVertices[SceneRenderer::kVertexCount] =
-        {
-            {    1.0f,   -1.0f,   -1.0f, 1.00f, 0.25f, 0.25f },   // +X
-            {    1.0f,    1.0f,   -1.0f, 1.00f, 0.25f, 0.25f },   // +X
-            {    1.0f,    1.0f,    1.0f, 1.00f, 0.25f, 0.25f },   // +X
-            {    1.0f,   -1.0f,   -1.0f, 1.00f, 0.25f, 0.25f },   // +X
-            {    1.0f,    1.0f,    1.0f, 1.00f, 0.25f, 0.25f },   // +X
-            {    1.0f,   -1.0f,    1.0f, 1.00f, 0.25f, 0.25f },   // +X
-            {   -1.0f,   -1.0f,    1.0f, 0.25f, 0.85f, 0.95f },   // -X
-            {   -1.0f,    1.0f,    1.0f, 0.25f, 0.85f, 0.95f },   // -X
-            {   -1.0f,    1.0f,   -1.0f, 0.25f, 0.85f, 0.95f },   // -X
-            {   -1.0f,   -1.0f,    1.0f, 0.25f, 0.85f, 0.95f },   // -X
-            {   -1.0f,    1.0f,   -1.0f, 0.25f, 0.85f, 0.95f },   // -X
-            {   -1.0f,   -1.0f,   -1.0f, 0.25f, 0.85f, 0.95f },   // -X
-            {   -1.0f,    1.0f,   -1.0f, 0.35f, 0.90f, 0.35f },   // +Y
-            {   -1.0f,    1.0f,    1.0f, 0.35f, 0.90f, 0.35f },   // +Y
-            {    1.0f,    1.0f,    1.0f, 0.35f, 0.90f, 0.35f },   // +Y
-            {   -1.0f,    1.0f,   -1.0f, 0.35f, 0.90f, 0.35f },   // +Y
-            {    1.0f,    1.0f,    1.0f, 0.35f, 0.90f, 0.35f },   // +Y
-            {    1.0f,    1.0f,   -1.0f, 0.35f, 0.90f, 0.35f },   // +Y
-            {   -1.0f,   -1.0f,    1.0f, 0.85f, 0.35f, 0.85f },   // -Y
-            {   -1.0f,   -1.0f,   -1.0f, 0.85f, 0.35f, 0.85f },   // -Y
-            {    1.0f,   -1.0f,   -1.0f, 0.85f, 0.35f, 0.85f },   // -Y
-            {   -1.0f,   -1.0f,    1.0f, 0.85f, 0.35f, 0.85f },   // -Y
-            {    1.0f,   -1.0f,   -1.0f, 0.85f, 0.35f, 0.85f },   // -Y
-            {    1.0f,   -1.0f,    1.0f, 0.85f, 0.35f, 0.85f },   // -Y
-            {   -1.0f,   -1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
-            {    1.0f,   -1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
-            {    1.0f,    1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
-            {   -1.0f,   -1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
-            {    1.0f,    1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
-            {   -1.0f,    1.0f,    1.0f, 0.35f, 0.55f, 1.00f },   // +Z
-            {    1.0f,   -1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
-            {   -1.0f,   -1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
-            {   -1.0f,    1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
-            {    1.0f,   -1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
-            {   -1.0f,    1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
-            {    1.0f,    1.0f,   -1.0f, 0.95f, 0.85f, 0.30f },   // -Z
-        };
+        // The cube is not defined here any more: 01_Core/Geometry/UnitCube.h owns
+        // it, because 05_AssetCooker cuts that same table into meshlets and a
+        // second copy would be a second chance for the cooked clusters to describe a
+        // mesh nobody draws. What stays here is the compile-time proof that the
+        // table faces outwards - the rasterizer's winding rule is not negotiable and
+        // a flipped cube looks like a culling bug, not like a winding bug.
+        using Geometry::kUnitCubeIndices;
+        using Geometry::kUnitCubeVertexCount;
+        using Geometry::kUnitCubeVertices;
+        using Geometry::UnitCubeVertex;
 
-        static_assert(sizeof(SceneRenderer::Vertex) == SceneRenderer::kVertexStride,
-                      "Vertex struct must stay tightly packed at 24 bytes");
+        static_assert(sizeof(UnitCubeVertex) == SceneRenderer::kVertexStride,
+                      "the pulled vertex layout must stay at 24 bytes");
+        static_assert(kUnitCubeVertexCount == SceneRenderer::kVertexCount,
+                      "the renderer's vertex count must match the shared cube");
 
         // ---- winding guard (compile time) --------------------------------------
         // D3D12_CULL_MODE_BACK with FrontCounterClockwise = FALSE means: a triangle
@@ -124,13 +99,17 @@ namespace VZ
         // (v1 - v0) x (v2 - v0) points away from the object". The check runs at
         // compile time, so no build can produce a cube the rasterizer draws inside
         // out - which is invisible in a header and obvious on screen.
+        //
+        // It also pins the convention the *compute* back-face test uses (see
+        // TriangleCull.hlsl): a front face has a positive signed area in
+        // render-target space, which is the same statement as this one.
         constexpr bool CubeWindingFacesOutward() noexcept
         {
-            for (u32 triangle = 0; triangle < (SceneRenderer::kVertexCount / 3u); ++triangle)
+            for (u32 triangle = 0; triangle < (kUnitCubeVertexCount / 3u); ++triangle)
             {
-                const SceneRenderer::Vertex& a = kCubeVertices[(triangle * 3u) + 0u];
-                const SceneRenderer::Vertex& b = kCubeVertices[(triangle * 3u) + 1u];
-                const SceneRenderer::Vertex& c = kCubeVertices[(triangle * 3u) + 2u];
+                const UnitCubeVertex& a = kUnitCubeVertices[(triangle * 3u) + 0u];
+                const UnitCubeVertex& b = kUnitCubeVertices[(triangle * 3u) + 1u];
+                const UnitCubeVertex& c = kUnitCubeVertices[(triangle * 3u) + 2u];
 
                 const f32 edge1[3] = { b.Position[0] - a.Position[0],
                                        b.Position[1] - a.Position[1],
@@ -318,7 +297,7 @@ namespace VZ
 
         m_LastStage = InitStage::VertexUpload;
         VZ::StartupTrace::Write(L"  stage 56: cube vertex upload (blocking copy)\n");
-        if (!m_CubeVertices.UploadSync(d3dDevice, device.CommandQueue(), kCubeVertices,
+        if (!m_CubeVertices.UploadSync(d3dDevice, device.CommandQueue(), kUnitCubeVertices,
                                        kVertexBufferSize, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
         {
             VZ::StartupTrace::Write(L"  vertex upload failed at step ");
@@ -437,6 +416,12 @@ namespace VZ
             return false;
         }
 
+        if (!CreateMeshletResources(device, failedStage))
+        {
+            m_LastStage = failedStage;
+            return false;
+        }
+
         m_LastStage = InitStage::Count;
         VZ::StartupTrace::Write(L"  pipeline ready: two-phase cull - 2 indirect draws per frame\n");
         return true;
@@ -509,6 +494,37 @@ namespace VZ
             DumpDebugLayerMessages(d3dDevice);
 #endif
             // Leave no half-configured state behind for the fallback attempt.
+            m_PipelineState.Shutdown();
+            m_RootSignature.Shutdown();
+            return false;
+        }
+
+        // ---- the triangle-stream pipeline state ---------------------------------
+        //
+        // Same pixel shader, different vertex shader (the one that pulls the packed
+        // stream), and - the point of the exercise - no rasterizer culling at all.
+        // The back faces were removed by the compute pass before this draw was
+        // issued, so leaving D3D12_CULL_MODE_NONE here is what makes the geometry
+        // cut verifiable: if the compute test were wrong, the picture would show
+        // the inside of the cube instead of quietly being rescued by the rasterizer.
+        Rhi::PipelineDesc trianglesDesc = pipelineDesc;
+        trianglesDesc.VertexShaderBytecode =
+            m_Shaders.Bytecode(useTable ? ShaderCache::Id::MeshTableTrianglesVS : ShaderCache::Id::MeshTrianglesVS);
+        trianglesDesc.VertexShaderSize =
+            m_Shaders.Size(useTable ? ShaderCache::Id::MeshTableTrianglesVS : ShaderCache::Id::MeshTrianglesVS);
+        trianglesDesc.CullMode = D3D12_CULL_MODE_NONE;
+        trianglesDesc.FrontCounterClockwise = false;
+
+        if (!m_TrianglePipelineState.Initialize(d3dDevice, m_RootSignature.Get(), trianglesDesc,
+                                                useTable ? L"VectorZero Triangle Mesh PSO (table)"
+                                                         : L"VectorZero Triangle Mesh PSO"))
+        {
+            VZ::StartupTrace::WriteHex(L"  CreateGraphicsPipelineState(triangles) hresult=",
+                                       static_cast<unsigned long>(m_TrianglePipelineState.LastResult()));
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
+            m_TrianglePipelineState.Shutdown();
             m_PipelineState.Shutdown();
             m_RootSignature.Shutdown();
             return false;
@@ -590,6 +606,36 @@ namespace VZ
         VZ::StartupTrace::Write(L" mips, ");
         WriteDecimal(m_HiZ.DispatchCount());
         VZ::StartupTrace::Write(L" build dispatches\n");
+
+        // ---- two-level geometry culling --------------------------------------
+        // Same stage as the instance culling: they are one mechanism (which
+        // objects, then which triangles of those objects), and a frame cannot run
+        // one without the other - the draws read the triangle stream.
+        VZ::StartupTrace::Write(L"  stage 59: triangle cull root signature + pipeline states\n");
+        if (!m_TriangleCull.Initialize(d3dDevice,
+                                       m_Shaders.Bytecode(ShaderCache::Id::ConeCullCS),
+                                       m_Shaders.Size(ShaderCache::Id::ConeCullCS),
+                                       m_Shaders.Bytecode(ShaderCache::Id::TriangleCullCS),
+                                       m_Shaders.Size(ShaderCache::Id::TriangleCullCS),
+                                       m_Shaders.Bytecode(ShaderCache::Id::TriangleArgumentsCS),
+                                       m_Shaders.Size(ShaderCache::Id::TriangleArgumentsCS),
+                                       L"VectorZero Triangle Cull Root Signature"))
+        {
+            stage = InitStage::CullPipeline;
+            VZ::StartupTrace::WriteHex(L"  triangle cull hresult=",
+                                       static_cast<unsigned long>(m_TriangleCull.LastResult()));
+            if (m_TriangleCull.LastErrorText()[0] != '\0')
+            {
+                VZ::StartupTrace::WriteAscii("  triangle cull: ");
+                VZ::StartupTrace::WriteAscii(m_TriangleCull.LastErrorText());
+                VZ::StartupTrace::WriteAscii("\n");
+                WriteDiagnostic("triangle cull pipeline: ", m_TriangleCull.LastErrorText());
+            }
+#if defined(_MSC_VER) && defined(_DEBUG)
+            DumpDebugLayerMessages(d3dDevice);
+#endif
+            return false;
+        }
 
         return true;
     }
@@ -737,6 +783,131 @@ namespace VZ
         return true;
     }
 
+    bool SceneRenderer::CreateMeshletResources(Rhi::RhiDevice& device, InitStage& stage) noexcept
+    {
+        ID3D12Device* d3dDevice = device.Device();
+        if (d3dDevice == nullptr) return false;
+
+        stage = InitStage::CullBuffers;
+        VZ::StartupTrace::Write(L"  stage 60: meshlet table, triangle stream, cluster lists\n");
+
+        // ---- the cooked blob --------------------------------------------------
+        // Read, then cross-check against the cube the renderer already uploaded.
+        // Both steps report through the same path: the trace gets the file name and
+        // the reason, the caller gets a one-line diagnostic.
+        const bool loaded = m_MeshletAsset.Load(m_Shaders.Directory()) &&
+                            m_MeshletAsset.Validate(kVertexCount, Geometry::kUnitCubeTriangleCount,
+                                                    Geometry::kUnitCubeIndices, kMaxClustersPerObject);
+        if (!loaded)
+        {
+            VZ::StartupTrace::Write(L"  meshlets: ");
+            if (m_MeshletAsset.Path()[0] != L'\0')
+            {
+                VZ::StartupTrace::Write(m_MeshletAsset.Path());
+            }
+            else
+            {
+                VZ::StartupTrace::Write(L"(not loaded)");
+            }
+            VZ::StartupTrace::Write(L"\n  meshlets: ");
+            VZ::StartupTrace::WriteAscii(m_MeshletAsset.FailureReason());
+            VZ::StartupTrace::Write(L"\n");
+            return WriteDiagnostic("cooked meshlet table: ", m_MeshletAsset.FailureReason());
+        }
+
+        const Geometry::MeshletBlobView& view = m_MeshletAsset.View();
+        m_MeshletCount = view.MeshletCount;
+        m_MeshTriangleCount = view.TriangleCount;
+        m_MaxTrianglesPerCluster = view.MaxTrianglesPerCluster;
+
+        // Every instance can contribute the whole mesh at most, and each triangle
+        // reserves three entries. Rounded up to a multiple of three so a clamp can
+        // never split a triangle.
+        m_StreamCapacity = kMaxFrameObjects * m_MeshTriangleCount * kStreamEntriesPerTriangle;
+
+        VZ::StartupTrace::Write(L"  meshlets: ");
+        WriteDecimal(m_MeshletCount);
+        VZ::StartupTrace::Write(L" clusters for ");
+        WriteDecimal(m_MeshTriangleCount);
+        VZ::StartupTrace::Write(L" triangles (widest cluster ");
+        WriteDecimal(m_MaxTrianglesPerCluster);
+        VZ::StartupTrace::Write(L" triangles), sphere + normal cone per cluster\n");
+
+        // ---- the two tables the culling pass reads ----------------------------
+        const u64 indexBytes = static_cast<u64>(m_MeshTriangleCount) * 3ull * 4ull;
+        if (!m_MeshIndices.Initialize(d3dDevice, indexBytes, D3D12_RESOURCE_STATE_COMMON,
+                                      L"VectorZero Mesh Indices"))
+        {
+            return WriteDiagnostic("mesh index buffer creation failed", nullptr);
+        }
+        if (!m_MeshIndices.UploadSync(d3dDevice, device.CommandQueue(), view.Indices, indexBytes,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+        {
+            return WriteDiagnostic("mesh index upload failed", nullptr);
+        }
+
+        const u64 meshletBytes = static_cast<u64>(m_MeshletCount) * 48ull;
+        if (!m_MeshletTable.Initialize(d3dDevice, meshletBytes, D3D12_RESOURCE_STATE_COMMON,
+                                       L"VectorZero Meshlet Table"))
+        {
+            return WriteDiagnostic("meshlet table creation failed", nullptr);
+        }
+        if (!m_MeshletTable.UploadSync(d3dDevice, device.CommandQueue(), view.Meshlets, meshletBytes,
+                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+        {
+            return WriteDiagnostic("meshlet table upload failed", nullptr);
+        }
+
+        // ---- per-phase cluster lists, triangle streams and arguments ----------
+        // Sized for the ceiling, never for "what usually happens": a list that is
+        // clipped by a buffer that was too small draws less than the frame contains,
+        // which is the one failure mode this whole pass exists to make visible.
+        const u64 clusterBytes = static_cast<u64>(kMaxFrameObjects) * m_MeshletCount * 4ull;
+        const u64 streamBytes = static_cast<u64>(m_StreamCapacity) * 4ull;
+
+        if (!m_ClusterList1.Initialize(d3dDevice, clusterBytes, D3D12_RESOURCE_STATE_COMMON,
+                                       L"VectorZero Cluster List (phase 1)", true) ||
+            !m_ClusterList2.Initialize(d3dDevice, clusterBytes, D3D12_RESOURCE_STATE_COMMON,
+                                       L"VectorZero Cluster List (phase 2)", true))
+        {
+            return WriteDiagnostic("cluster list creation failed", nullptr);
+        }
+
+        if (!m_TriangleStream1.Initialize(d3dDevice, streamBytes, D3D12_RESOURCE_STATE_COMMON,
+                                          L"VectorZero Triangle Stream (phase 1)", true) ||
+            !m_TriangleStream2.Initialize(d3dDevice, streamBytes, D3D12_RESOURCE_STATE_COMMON,
+                                          L"VectorZero Triangle Stream (phase 2)", true))
+        {
+            return WriteDiagnostic("triangle stream creation failed", nullptr);
+        }
+
+        if (!m_TriangleArguments1.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
+                                             L"VectorZero Triangle Arguments (phase 1)", true) ||
+            !m_TriangleArguments2.Initialize(d3dDevice, kArgumentBytes, D3D12_RESOURCE_STATE_COMMON,
+                                             L"VectorZero Triangle Arguments (phase 2)", true))
+        {
+            return WriteDiagnostic("triangle argument buffer creation failed", nullptr);
+        }
+
+        // The draws read the streams through the bindless heap, like every other
+        // buffer the vertex shader pulls from.
+        m_TriangleStreamSlot1 = m_Bindless.CreateRawBufferSrv(m_TriangleStream1);
+        m_TriangleStreamSlot2 = m_Bindless.CreateRawBufferSrv(m_TriangleStream2);
+        if ((m_TriangleStreamSlot1 == Rhi::BindlessHeap::kInvalidSlot) ||
+            (m_TriangleStreamSlot2 == Rhi::BindlessHeap::kInvalidSlot))
+        {
+            return WriteDiagnostic("bindless SRV for the triangle streams failed (heap full)", nullptr);
+        }
+
+        VZ::StartupTrace::Write(L"  triangles: stream capacity ");
+        WriteDecimal(m_StreamCapacity / 3u);
+        VZ::StartupTrace::Write(L" triangles per phase, ");
+        WriteDecimal(clusterBytes / 1024ull);
+        VZ::StartupTrace::Write(L" KiB of cluster list\n");
+
+        return true;
+    }
+
     void SceneRenderer::Shutdown() noexcept
     {
         if (m_StatsBuffer != nullptr)
@@ -749,6 +920,16 @@ namespace VZ
             m_CommandSignature->Release();
             m_CommandSignature = nullptr;
         }
+        m_TriangleArguments1.Shutdown();
+        m_TriangleArguments2.Shutdown();
+        m_TriangleStream1.Shutdown();
+        m_TriangleStream2.Shutdown();
+        m_ClusterList1.Shutdown();
+        m_ClusterList2.Shutdown();
+        m_MeshletTable.Shutdown();
+        m_MeshIndices.Shutdown();
+        m_MeshletAsset.Shutdown();
+
         m_ArgumentsPhase1.Shutdown();
         m_ArgumentsPhase2.Shutdown();
         m_Counter.Shutdown();
@@ -759,6 +940,8 @@ namespace VZ
 
         if (m_Bindless.IsValid()) m_HiZ.ReleaseDescriptors(m_Bindless);
         m_HiZ.Shutdown();
+        m_TriangleCull.Shutdown();
+        m_TrianglePipelineState.Shutdown();
         m_CullPipeline.Shutdown();
         m_PipelineState.Shutdown();
         m_RootSignature.Shutdown();
@@ -771,7 +954,35 @@ namespace VZ
             m_Bindless.Release(m_VisibleSlot);
             m_Bindless.Release(m_VisiblePhase2Slot);
             m_Bindless.Release(m_VertexSlot);
+            m_Bindless.Release(m_TriangleStreamSlot1);
+            m_Bindless.Release(m_TriangleStreamSlot2);
         }
+        m_TriangleStreamSlot1 = Rhi::BindlessHeap::kInvalidSlot;
+        m_TriangleStreamSlot2 = Rhi::BindlessHeap::kInvalidSlot;
+        m_MeshletCount = 0;
+        m_MeshTriangleCount = 0;
+        m_MaxTrianglesPerCluster = 0;
+        m_StreamCapacity = 0;
+        m_Cluster1State = D3D12_RESOURCE_STATE_COMMON;
+        m_Cluster2State = D3D12_RESOURCE_STATE_COMMON;
+        m_Stream1State = D3D12_RESOURCE_STATE_COMMON;
+        m_Stream2State = D3D12_RESOURCE_STATE_COMMON;
+        m_TriangleArguments1State = D3D12_RESOURCE_STATE_COMMON;
+        m_TriangleArguments2State = D3D12_RESOURCE_STATE_COMMON;
+        // Back to the default, not to "off": Initialize() begins with Shutdown(),
+        // and a reset that turned the pass off would leave every run drawing the
+        // fallback path while the telemetry said it was culling.
+        m_TriangleCullingEnabled = true;
+        m_ClustersTested = 0;
+        m_ClustersConeCulled = 0;
+        m_TrianglesConeCulled = 0;
+        m_TrianglesTested = 0;
+        m_TrianglesBackface = 0;
+        m_TrianglesFrustum = 0;
+        m_TrianglesSubpixel = 0;
+        m_TrianglesEmitted = 0;
+        m_TrianglesDrawn = 0;
+        m_TriangleCullingActive = false;
         m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
         m_CounterClearView = Rhi::BindlessHeap::kInvalidClearView;
         m_IndirectReady = false;
@@ -870,6 +1081,138 @@ namespace VZ
 
         commandList->ResourceBarrier(1, &barrier);
         current = next;
+    }
+
+    void SceneRenderer::RecordTriangleDraw(ID3D12GraphicsCommandList* commandList,
+                                           ID3D12Resource* arguments,
+                                           u32 triangleSlot,
+                                           D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept
+    {
+        m_Bindless.Bind(commandList);        // SetDescriptorHeaps
+        commandList->SetGraphicsRootSignature(m_RootSignature.Get());
+        commandList->SetPipelineState(m_TrianglePipelineState.Get());
+
+        if (UsingDescriptorTable())
+        {
+            commandList->SetGraphicsRootDescriptorTable(kDescriptorTableRootParameter, m_Bindless.TableStart());
+        }
+
+        commandList->SetGraphicsRootConstantBufferView(1, frameConstants);
+
+        // Same root constants as RecordDraw, except the index list: there is none.
+        // The vertex shader reads the compact stream the compute pass wrote and
+        // turns each entry into (instance, mesh vertex) itself, so the draw needs
+        // no index buffer bound at all - VertexCountPerInstance is 3 * triangles.
+        DrawConstants draw{};
+        draw.VertexSlot = m_VertexSlot;
+        draw.VisibleSlot = m_VisibleSlot;
+        draw.ObjectSlot = m_ObjectSlot;
+        draw.VertexCount = kVertexCount;
+        draw.TriangleSlot = triangleSlot;
+        draw.VertexShift = Geometry::kVertexShift;
+        draw.MeshletSlot = Rhi::BindlessHeap::kInvalidSlot;
+        commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+
+        commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        commandList->ExecuteIndirect(m_CommandSignature,
+                                     1,                              // one draw command
+                                     arguments,
+                                     0,                              // argument offset
+                                     nullptr,                        // count buffer
+                                     0);                             // count offset
+    }
+
+    bool SceneRenderer::RecordTriangleCull(ID3D12GraphicsCommandList* commandList,
+                                           ID3D12Resource* visibleList,
+                                           ID3D12Resource* clusterList,
+                                           D3D12_RESOURCE_STATES& clusterState,
+                                           ID3D12Resource* stream,
+                                           D3D12_RESOURCE_STATES& streamState,
+                                           ID3D12Resource* arguments,
+                                           D3D12_RESOURCE_STATES& argumentsState,
+                                           D3D12_GPU_VIRTUAL_ADDRESS frameConstants,
+                                           D3D12_GPU_VIRTUAL_ADDRESS objects,
+                                           u32 phaseNumber,
+                                           u32 phaseCounterIndex) noexcept
+    {
+        if ((commandList == nullptr) || (visibleList == nullptr) || (clusterList == nullptr) ||
+            (stream == nullptr) || (arguments == nullptr))
+        {
+            return WriteDiagnostic("triangle cull: a resource is missing", nullptr);
+        }
+        if (!m_TriangleCull.IsValid())
+        {
+            return WriteDiagnostic("triangle cull: ", m_TriangleCull.LastErrorText());
+        }
+
+        // The instance list was written by the cull pass; the rest of the pass owns
+        // its outputs for the whole dispatch chain.
+        TransitionTo(commandList, clusterList, clusterState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, stream, streamState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionTo(commandList, arguments, argumentsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        TriangleCullPipeline::Constants constants{};
+        constants.VisibleCapacity = kMaxFrameObjects;
+        constants.ClusterCapacity = kMaxFrameObjects * m_MeshletCount;
+        constants.MaxTrianglesPerCluster = m_MaxTrianglesPerCluster;
+        constants.StreamCapacity = m_StreamCapacity;
+        constants.MeshletCount = m_MeshletCount;
+        constants.PhaseCountIndex = phaseCounterIndex;
+        constants.VertexShift = Geometry::kVertexShift;
+        constants.VertexStride = kVertexStride;
+        constants.ClusterAppendIndex = static_cast<u32>(phaseNumber == 1u ? CullCounter::ClusterAppend1
+                                                                         : CullCounter::ClusterAppend2);
+        constants.StreamAppendIndex = static_cast<u32>(phaseNumber == 1u ? CullCounter::StreamAppend1
+                                                                        : CullCounter::StreamAppend2);
+
+        TriangleCullPipeline::Resources resources{};
+        resources.FrameConstants = frameConstants;
+        resources.Objects = objects;
+        resources.Visible = visibleList->GetGPUVirtualAddress();
+        resources.Indices = m_MeshIndices.GpuAddress();
+        resources.Vertices = m_CubeVertices.GpuAddress();
+        resources.Meshlets = m_MeshletTable.GpuAddress();
+        resources.ClusterList = clusterList->GetGPUVirtualAddress();
+        resources.Stream = stream->GetGPUVirtualAddress();
+        resources.Counters = m_Counter.GpuAddress();
+        resources.Arguments = arguments->GetGPUVirtualAddress();
+
+        // D3D12 does not track UAV hazards for you: two dispatches on the same
+        // command list that communicate through a UAV *must* be separated by a
+        // barrier, or the second one reads whatever happened to be in flight. A
+        // global barrier (pResource = nullptr) is the cheap, correct form here -
+        // every dispatch in the chain touches the same three buffers.
+        const auto uavBarrier = [commandList]() noexcept
+        {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier.UAV.pResource = nullptr;
+            commandList->ResourceBarrier(1, &barrier);
+        };
+
+        m_TriangleCull.Bind(commandList, constants, resources);
+
+        m_TriangleCull.DispatchCone(commandList, kMaxFrameObjects * m_MeshletCount);
+        uavBarrier();       // the cluster list the next dispatch enumerates
+
+        // The triangle dispatch cannot be sized from the CPU: how many clusters
+        // survived is a GPU-side number. So the cone pass and the triangle pass use
+        // the same ceiling and each thread reads the survive list it was given -
+        // level 2 reads the cluster list the cone pass just built, and the cursor
+        // tells it how much of it is real.
+        const u32 ceiling = kMaxFrameObjects * m_MeshletCount;
+        m_TriangleCull.DispatchTriangles(commandList, ceiling * m_MaxTrianglesPerCluster);
+        uavBarrier();       // the stream length the argument builder reads
+
+        m_TriangleCull.DispatchArguments(commandList);
+
+        // One barrier closes the chain: the draws are recorded right after this, and
+        // nothing between here and them reads the stream on the CPU.
+        uavBarrier();
+
+        return true;
     }
 
     void SceneRenderer::RecordDraw(ID3D12GraphicsCommandList* commandList,
@@ -1062,6 +1405,32 @@ namespace VZ
         cullFrame->HiZMipCount = static_cast<f32>(m_HiZ.MipCount());
         cullFrame->Reserved = 0.0f;
 
+        // ---- triangle cull constants -------------------------------------------
+        // The triangle pass tests with the *render* camera's matrix, because that is
+        // the matrix the draw uses: what it rejects must be what the picture would
+        // not have shown. (The instance lists come from the cull camera; the geometry
+        // inside them is judged by the eye that is drawing the frame.)
+        const Rhi::UploadRingBuffer::Allocation triangleFrameAllocation =
+            m_UploadRing.Allocate(sizeof(TriangleCullPipeline::FrameConstants),
+                                  Rhi::UploadRingBuffer::kDefaultAlignment);
+        if (!triangleFrameAllocation.IsValid())
+        {
+            return WriteDiagnostic("upload ring window is too small (triangle cull constants)", nullptr);
+        }
+
+        TriangleCullPipeline::FrameConstants* triangleFrame =
+            static_cast<TriangleCullPipeline::FrameConstants*>(triangleFrameAllocation.Cpu);
+        for (u32 index = 0; index < 16u; ++index)
+        {
+            triangleFrame->ViewProjection[index] = viewProjection.m[index];
+        }
+        const f32 screenWidth = static_cast<f32>(m_SwapChain->Width() > 0u ? m_SwapChain->Width() : 1u);
+        const f32 screenHeight = static_cast<f32>(m_SwapChain->Height() > 0u ? m_SwapChain->Height() : 1u);
+        triangleFrame->Screen[0] = screenWidth;
+        triangleFrame->Screen[1] = screenHeight;
+        triangleFrame->Screen[2] = 1.0f / screenWidth;
+        triangleFrame->Screen[3] = 1.0f / screenHeight;
+
         // ---- the depth buffer and the pyramid ---------------------------------
         ID3D12Resource* const depth = m_SwapChain->DepthBuffer();
         if (depth == nullptr) return WriteDiagnostic("the swap chain has no depth buffer", nullptr);
@@ -1199,10 +1568,46 @@ namespace VZ
 
         TransitionTo(commandList, m_VisiblePhase1.Resource(), m_Visible1State,
                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
-                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
-        RecordDraw(commandList, m_ArgumentsPhase1.Resource(), m_VisibleSlot, constants.Gpu);
+        // ---- the triangle pass of phase 1 -------------------------------------
+        //
+        // Runs only when this frame *recorded* the instance culling: while frozen the
+        // whole geometry pass is frozen with it, so the stream and its draw arguments
+        // are still the ones the freeze frame wrote. That is the point of pressing F -
+        // the picture moves and the set of triangles that survived compute does not.
+        const bool triangleActive = m_TriangleCullingEnabled && !frozen;
+        m_TriangleCullingActive = triangleActive;
+
+        if (triangleActive)
+        {
+            if (!RecordTriangleCull(commandList, m_VisiblePhase1.Resource(),
+                                    m_ClusterList1.Resource(), m_Cluster1State,
+                                    m_TriangleStream1.Resource(), m_Stream1State,
+                                    m_TriangleArguments1.Resource(), m_TriangleArguments1State,
+                                    triangleFrameAllocation.Gpu, objects.Gpu, 1u,
+                                    static_cast<u32>(CullCounter::Phase1Count)))
+            {
+                return false;
+            }
+        }
+
+        if (m_TriangleCullingEnabled)
+        {
+            // The vertex shader pulls the stream; the draw command reads the arguments.
+            TransitionTo(commandList, m_TriangleStream1.Resource(), m_Stream1State,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionTo(commandList, m_TriangleArguments1.Resource(), m_TriangleArguments1State,
+                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+
+            RecordTriangleDraw(commandList, m_TriangleArguments1.Resource(), m_TriangleStreamSlot1,
+                               constants.Gpu);
+        }
+        else
+        {
+            TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
+                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            RecordDraw(commandList, m_ArgumentsPhase1.Resource(), m_VisibleSlot, constants.Gpu);
+        }
 
         // The list is written again by the next frame's phase 1; keeping it a UAV
         // between the draws means the phase-2 binding sees the same states as the
@@ -1306,6 +1711,37 @@ namespace VZ
             m_CullPipeline.BuildArgumentsPhase2(commandList);
         }
 
+        // ---- the triangle pass of phase 2 -------------------------------------
+        // Same three dispatches over the second list, with the second pair of append
+        // cursors: phase 2's survivors are a second stream, not an extension of the
+        // first one.
+        if (m_TriangleCullingEnabled)
+        {
+            // The phase-1 stream and arguments are read by the draw that just ran;
+            // hand them back to the cull pass so the pass that owns them can use them
+            // again on the next frame without a state the debug layer would flag.
+            TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            if (!frozen)
+            {
+                if (!RecordTriangleCull(commandList, m_VisiblePhase2.Resource(),
+                                        m_ClusterList2.Resource(), m_Cluster2State,
+                                        m_TriangleStream2.Resource(), m_Stream2State,
+                                        m_TriangleArguments2.Resource(), m_TriangleArguments2State,
+                                        triangleFrameAllocation.Gpu, objects.Gpu, 2u,
+                                        static_cast<u32>(CullCounter::AppendPhase2)))
+                {
+                    return false;
+                }
+            }
+
+            TransitionTo(commandList, m_TriangleStream2.Resource(), m_Stream2State,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionTo(commandList, m_TriangleArguments2.Resource(), m_TriangleArguments2State,
+                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        }
+
         // ---- telemetry readback (smoke runs only) ----------------------------
         if (m_StatsRequested && (m_StatsBuffer != nullptr))
         {
@@ -1337,12 +1773,20 @@ namespace VZ
             commandList->ResourceBarrier(1, &uav);
         }
 
-        TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
-                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        TransitionTo(commandList, m_ArgumentsPhase2.Resource(), m_Arguments2State,
-                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if (m_TriangleCullingEnabled)
+        {
+            RecordTriangleDraw(commandList, m_TriangleArguments2.Resource(), m_TriangleStreamSlot2,
+                               constants.Gpu);
+        }
+        else
+        {
+            TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionTo(commandList, m_ArgumentsPhase2.Resource(), m_Arguments2State,
+                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
-        RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, constants.Gpu);
+            RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, constants.Gpu);
+        }
 
         // The matrix the pyramid was just built with becomes "previous" for the next
         // frame's phase 1. It is deliberately not updated when the pyramid was not
@@ -1461,6 +1905,19 @@ namespace VZ
         m_HiZBehind = counters[static_cast<u32>(CullCounter::HiZBehind)];
         m_HiZNearestSum = counters[static_cast<u32>(CullCounter::HiZNearestSum)];
         m_HiZFarthestSum = counters[static_cast<u32>(CullCounter::HiZFarthestSum)];
+
+        // The triangle funnel, from the same readback as the instance numbers: one
+        // copy, so a frame's instance counts and its triangle counts always describe
+        // the same frame.
+        m_ClustersTested = counters[static_cast<u32>(CullCounter::ClustersTested)];
+        m_ClustersConeCulled = counters[static_cast<u32>(CullCounter::ClustersConeCulled)];
+        m_TrianglesConeCulled = counters[static_cast<u32>(CullCounter::TrianglesConeCulled)];
+        m_TrianglesTested = counters[static_cast<u32>(CullCounter::TrianglesTested)];
+        m_TrianglesBackface = counters[static_cast<u32>(CullCounter::TrianglesBackface)];
+        m_TrianglesFrustum = counters[static_cast<u32>(CullCounter::TrianglesFrustum)];
+        m_TrianglesSubpixel = counters[static_cast<u32>(CullCounter::TrianglesSubpixel)];
+        m_TrianglesEmitted = counters[static_cast<u32>(CullCounter::TrianglesEmitted)];
+        m_TrianglesDrawn = counters[static_cast<u32>(CullCounter::TrianglesDrawn)];
 
         const auto* probe = reinterpret_cast<const u32*>(
             static_cast<const u8*>(mapped) + kCounterBytes);

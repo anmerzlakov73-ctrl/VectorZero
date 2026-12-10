@@ -98,7 +98,30 @@ namespace VZ
         HiZBehind,          // diagnostic: objects deeper than their rect, slack excluded
         HiZNearestSum,      // diagnostic: sum of nearest depths, millionths
         HiZFarthestSum,     // diagnostic: sum of footprint maxima, millionths
-        Count = 16          // buffer size; the rest is reserved
+
+        // ---- the triangle funnel (see TriangleCull.hlsl) ---------------------
+        // Level 1, per phase: clusters tested and clusters rejected as a unit.
+        ClustersTested,
+        ClustersConeCulled,
+        // Triangles owned by those clusters - the ones level 1 saved outright.
+        TrianglesConeCulled,
+        // Level 2: triangles tested, and the three ways to reject one. Together
+        // with TrianglesEmitted they must add up to TrianglesTested exactly; the
+        // CI gate checks that identity.
+        TrianglesTested,
+        TrianglesBackface,
+        TrianglesFrustum,
+        TrianglesSubpixel,
+        TrianglesEmitted,
+        TrianglesDrawn,
+        // Append cursors, one pair per phase: the two phases build separate lists
+        // and a shared cursor would let phase 2 append into phase 1's stream.
+        ClusterAppend1,
+        StreamAppend1,
+        ClusterAppend2,
+        StreamAppend2,
+
+        Count = 32          // buffer size; the rest is reserved
     };
 
     class CullPipeline
