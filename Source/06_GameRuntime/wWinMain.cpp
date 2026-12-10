@@ -1026,12 +1026,12 @@ int WINAPI wWinMain(
         {
             // Refusing here is the honest failure: the alternative is a device removal
             // a few seconds later, blamed on the driver.
-            ReportFatal(L"culling requires wave operations (D3D12_OPTIONS1.WaveOps)", 43, interactive);
+            ReportFatal(L"culling requires wave operations (D3D12_OPTIONS1.WaveOps)", 64, interactive);
             rhiDevice.Shutdown();
             window.AttachInput(nullptr);
             input.Shutdown();
             window.Destroy();
-            return 43;
+            return 64;
         }
     }
 

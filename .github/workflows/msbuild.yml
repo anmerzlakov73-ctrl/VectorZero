@@ -526,6 +526,7 @@ jobs:
             58 { 'scene generation' }
             59 { 'culling root signature / compute pipeline state' }
             60 { 'visible list, counter, indirect draw arguments' }
+            64 { 'the device reports no wave operations (D3D12_OPTIONS1.WaveOps) - the culling pass cannot run on it' }
             default { 'unknown stage' }
           }
           Write-Host "::error::--smoke exited with code $code ($hint). trace: $trace"
