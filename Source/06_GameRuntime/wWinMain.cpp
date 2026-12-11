@@ -65,6 +65,13 @@ namespace
         // streamed world. Every culling and geometry gate in CI passes this flag, so
         // those gates keep reading the path they were written for.
         bool WithCubes = false;
+        // --terrain-corner-sw / --terrain-corner-ne: stand in one corner of the ground and
+        // look across it. The two are each other's opposite (250+ m apart), which is what
+        // the CI check needs: the level table of one must not describe the other, and the
+        // high-detail zone must be under the camera in both. The default view is the south
+        // edge; these exist to move the eye to a known, nameable point.
+        bool TerrainCornerSW = false;
+        bool TerrainCornerNE = false;
         // --terrain-lod N: start at level N (0..3). '1'..'4' do the same interactively;
         // this exists so a headless run can measure all four grids.
         VZ::u32 TerrainLod = kNoTerrainLod;
@@ -213,6 +220,10 @@ namespace
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
         options.TerrainWire = HasArgument(commandLine, L"--terrain-wire");
         options.WithCubes = HasArgument(commandLine, L"--with-cubes");
+        // Two viewpoints 250+ m apart, for the check that the LOD pattern follows the
+        // camera instead of some fixed point of the ground.
+        options.TerrainCornerSW = HasArgument(commandLine, L"--terrain-corner-sw");
+        options.TerrainCornerNE = HasArgument(commandLine, L"--terrain-corner-ne");
         // --terrain-only is what the default does now; it is still accepted so an older
         // command line (and the README of the previous run) keeps meaning what it said.
         options.TerrainLod = ParseNumberAfter(commandLine, L"--terrain-lod", kNoTerrainLod);
@@ -343,8 +354,14 @@ namespace
     }
 
     // "terrain: 8x8 auto (0:2 1:11 2:21 3:30) 3344 tris | 28 stitched edge(s), max LOD
-    // step 1 | nearest 20.5 m to a 1.5 m centre" - the launch view, where the near
-    // patches are at 2 m cells, the middle of the field at 8 m and the far edge at 16 m.
+    // step 1 | nearest 20.50 m to a 1.5 m centre | camera (0.0, 6.0, -124.0)", followed by
+    // the 8 x 8 level table itself - the launch view, where the near patches are at 2 m
+    // cells, the middle of the field at 8 m and the far edge at 16 m.
+    //
+    // The camera in the line is the one the levels were computed from, read back out of the
+    // pass: it is RenderCamera::WorldPosition() of the frame just recorded, so "the LOD
+    // pattern follows the player" is a thing the trace states and not a thing the code is
+    // assumed to do. The table below it says the same thing per patch.
     //
     // The distribution and the stitch count are what auto-LOD *did*: the line is built by
     // the renderer (TerrainSummary) so the trace and the window title cannot describe two
@@ -371,8 +388,28 @@ namespace
         AppendFixed2(line, 256, length, renderer.TerrainNearestPatchDistance());
         AppendText(line, 256, length, L" m to a ");
         AppendFixed1Signed(line, 256, length, renderer.TerrainNearestPatchCentreHeight());
-        AppendText(line, 256, length, L" m centre");
+        AppendText(line, 256, length, L" m centre | camera (");
+        AppendFixed1Signed(line, 256, length, renderer.TerrainLodCameraX());
+        AppendText(line, 256, length, L", ");
+        AppendFixed1Signed(line, 256, length, renderer.TerrainLodCameraY());
+        AppendText(line, 256, length, L", ");
+        AppendFixed1Signed(line, 256, length, renderer.TerrainLodCameraZ());
+        AppendText(line, 256, length, L")");
         VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+
+        // The table itself, one line below the summary: which level each of the 64 patches
+        // is drawn at, row by row from the southern edge. This is what makes "the zone
+        // moved with the camera" checkable - by a person reading two lines, and by CI
+        // comparing two runs from opposite corners.
+        wchar_t grid[128] = {};
+        (void)renderer.TerrainLevelGrid(grid, 128);
+        wchar_t gridLine[160] = {};
+        VZ::u32 gridLength = 0;
+        AppendText(gridLine, 160, gridLength, L"terrain: levels ");
+        AppendText(gridLine, 160, gridLength, grid);
+        AppendText(gridLine, 160, gridLength, L" (south row first, -x to +x)");
+        VZ::StartupTrace::Write(gridLine);
         VZ::StartupTrace::Write(L"\n");
     }
 
@@ -965,6 +1002,26 @@ int WINAPI wWinMain(
         cameraDesc.WorldPosition = VZ::Vec3d(0.0, 110.0, -900.0);
         cameraDesc.Pitch = -0.35f;              // looking down over the wall rows
         VZ::StartupTrace::Write(L"camera: world view - 900 m south of the origin, 110 m up\n");
+    }
+    else if (options.TerrainCornerSW)
+    {
+        // Corner to corner: this one looks north-east, --terrain-corner-ne looks back
+        // south-west from the opposite end. The two cameras are 271 m apart, i.e. the
+        // largest separation the 256 m ground offers, and the CI compares their level
+        // tables to prove the decision is the camera's and not the ground's.
+        cameraDesc.WorldPosition = VZ::Vec3d(-120.0, 6.0, -120.0);
+        cameraDesc.Yaw = 0.7853982f;            // pi/4: forward is (+x, +z)
+        cameraDesc.Pitch = -0.12f;
+        VZ::StartupTrace::Write(L"camera: terrain corner view - south-west corner, 6 m up, "
+                                L"looking north-east across the ground\n");
+    }
+    else if (options.TerrainCornerNE)
+    {
+        cameraDesc.WorldPosition = VZ::Vec3d(120.0, 6.0, 120.0);
+        cameraDesc.Yaw = 3.9269908f;            // pi + pi/4: forward is (-x, -z)
+        cameraDesc.Pitch = -0.12f;
+        VZ::StartupTrace::Write(L"camera: terrain corner view - north-east corner, 6 m up, "
+                                L"looking south-west across the ground\n");
     }
     else
     {

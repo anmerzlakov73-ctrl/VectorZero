@@ -492,6 +492,19 @@ namespace VZ
         f32 TerrainNearestPatchDistance() const noexcept { return m_Terrain.NearestPatchDistance(); }
         f32 TerrainNearestPatchCentreHeight() const noexcept { return m_Terrain.NearestPatchCentreHeight(); }
 
+        // The camera the last frame's levels were computed from (RenderCamera::WorldPosition
+        // at the moment RecordFrame ran). Printed next to the level table so a picture that
+        // does not follow the player can be diagnosed from the trace alone.
+        f32 TerrainLodCameraX() const noexcept { return m_Terrain.LodCameraX(); }
+        f32 TerrainLodCameraY() const noexcept { return m_Terrain.LodCameraY(); }
+        f32 TerrainLodCameraZ() const noexcept { return m_Terrain.LodCameraZ(); }
+
+        // The 64 levels as eight rows of eight digits, south row first ("21100112 ..."):
+        // the frame's whole decision in 71 characters, and the only form in which "the
+        // high-detail zone moved with the camera" is a string comparison rather than an
+        // opinion about a screenshot.
+        u32 TerrainLevelGrid(wchar_t* buffer, u32 capacity) const noexcept;
+
         // The far end of a level's band, in metres (45/90/150). Static: it is a property
         // of the rule, not of this frame, and the trace quotes it as such.
         static constexpr f32 TerrainLodBandMetres(u32 lod) noexcept { return TerrainPass::LodDistanceMetres(lod); }

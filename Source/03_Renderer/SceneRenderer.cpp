@@ -2196,6 +2196,27 @@ namespace VZ
         m_UploadRing.EndFrame(fenceValueForCurrentFrame);
     }
 
+    u32 SceneRenderer::TerrainLevelGrid(wchar_t* buffer, u32 capacity) const noexcept
+    {
+        if ((buffer == nullptr) || (capacity == 0u)) return 0u;
+
+        // Row 0 is the southern row of patches (z = -112 m and up), row 7 the northern
+        // one; inside a row, x runs from -112 m to +112 m. A space between rows, so the
+        // table stays readable when a person reads it and unambiguous when CI splits it.
+        wchar_t* out = buffer;
+        const wchar_t* end = buffer + capacity - 1;
+        for (u32 index = 0; index < TerrainPass::kPatchCount; ++index)
+        {
+            if (out >= end) break;
+            if ((index != 0u) && ((index % TerrainPass::kPatchesPerSide) == 0u)) *out++ = L' ';
+            if (out >= end) break;
+            const u32 lod = m_Terrain.PatchLod(index);
+            *out++ = static_cast<wchar_t>(L'0' + static_cast<wchar_t>((lod < 10u) ? lod : 9u));
+        }
+        *out = L'\0';
+        return static_cast<u32>(out - buffer);
+    }
+
     u32 SceneRenderer::TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept
     {
         if ((buffer == nullptr) || (capacity == 0u)) return 0u;
