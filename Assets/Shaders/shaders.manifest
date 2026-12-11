@@ -38,6 +38,14 @@ TriangleCull.hlsl  ConeCull               cs_6_0  ConeCull.cs.dxil
 TriangleCull.hlsl  TriangleCull           cs_6_0  TriangleCull.cs.dxil
 TriangleCull.hlsl  BuildTriangleArguments cs_6_0  TriangleArgs.cs.dxil
 
+# The terrain patch: a 256 m grid of 2 m quads generated from SV_VertexID alone, so
+# there is no vertex buffer and no bindless slot to get wrong - which is exactly why
+# it is the smallest possible smoke test of the draw path. vs_6_0, not vs_6_6: the
+# shader pulls nothing out of a heap, so the same blob serves both binding modes
+# (direct heap indexing and the portable descriptor table), like MeshTable.hlsl.
+Terrain.vs.hlsl  VSMain         vs_6_0  Terrain.vs.dxil
+Terrain.ps.hlsl  PSMain         ps_6_0  Terrain.ps.dxil
+
 # The hierarchical depth pyramid: mip 0 copies the depth buffer, every further mip
 # is the max of a 2x2 block of the one below.
 BuildHiZ.hlsl   CopyDepth          cs_6_0  BuildHiZ.cs.dxil

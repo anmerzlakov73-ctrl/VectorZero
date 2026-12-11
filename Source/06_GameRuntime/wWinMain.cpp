@@ -47,6 +47,16 @@ namespace
         // drawing it - so 'the compute pass removed exactly what the rasterizer
         // would have removed' becomes a pixel count instead of an opinion.
         bool NoTriangleCull = false;
+        // --terrain-wire: start with the terrain in wireframe. The 'G' key toggles it
+        // interactively; this exists so a headless run can prove the *wireframe* PSO
+        // draws too (the solid one is what every other step exercises).
+        bool TerrainWire = false;
+        // --terrain-only: skip the two cube draws and keep everything else, so the
+        // patch is drawn against the clear colour instead of against the streamed
+        // world. Over the world a 256 m patch 900 m from the demo camera lands in the
+        // densest band of the frame, where a coverage count cannot tell "drawn and
+        // hidden" from "not drawn at all"; this flag makes that answerable.
+        bool TerrainOnly = false;
         // --no-vsync: present with SyncInterval 0 in a *visible* window. The default
         // is the playable one (vsync on); this is the acceptance mode for the device
         // removal, because the bug only appears when the CPU runs ahead of the GPU -
@@ -160,6 +170,8 @@ namespace
         // phase 2 has to rescue almost everything it rejected.
         options.Freeze = HasArgument(commandLine, L"--freeze");
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
+        options.TerrainWire = HasArgument(commandLine, L"--terrain-wire");
+        options.TerrainOnly = HasArgument(commandLine, L"--terrain-only");
         options.NoVsync = HasArgument(commandLine, L"--no-vsync");
 
         // --frames N: present N frames instead of one and exit. This exists because
@@ -1176,6 +1188,20 @@ int WINAPI wWinMain(
         return static_cast<int>(failureCode);
     }
 
+    // The terrain starts in whichever fill the command line asked for, before the
+    // first frame is recorded - so a headless run exercises the same PSO a picture of
+    // it would have come from.
+    if (options.TerrainWire)
+    {
+        renderer->SetTerrainWireframe(true);
+        VZ::StartupTrace::Write(L"terrain: wireframe (--terrain-wire)\n");
+    }
+    if (options.TerrainOnly)
+    {
+        renderer->SetTerrainOnly(true);
+        VZ::StartupTrace::Write(L"terrain: only the patch is drawn (--terrain-only)\n");
+    }
+
     // The A/B switch of the geometry pass, before the first frame is recorded.
     if (options.NoTriangleCull)
     {
@@ -1400,6 +1426,15 @@ int WINAPI wWinMain(
             swapChain.SetVsyncEnabled(vsyncEnabled);
             VZ::StartupTrace::Write(vsyncEnabled ? L"vsync: on (the title shows the refresh rate)\n"
                                                  : L"vsync: off (the title shows the frame time)\n");
+        }
+
+        // 'G' switches the terrain between solid fill and wireframe. Both pipeline
+        // states were built at startup, so this only changes which one the next frame
+        // binds - there is nothing here that can fail, stall or rebuild.
+        if (input.WasPressed(VZ::Key::G))
+        {
+            const bool wireframe = renderer->ToggleTerrainWireframe();
+            VZ::StartupTrace::Write(wireframe ? L"terrain: wireframe\n" : L"terrain: solid fill\n");
         }
 
         if (input.WasPressed(VZ::Key::F))
@@ -1823,7 +1858,7 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"image: the frozen view is nearly empty - expected, the decision is fixed\n");
                 }
 
-                if ((shades < 3u) && !renderer->CullFrozen())
+                if ((shades < 3u) && !renderer->CullFrozen() && !renderer->TerrainOnly())
                 {
                     // One or two shades over the whole viewport: something is drawn,
                     // but not a shaded scene - the draw arguments pointed at a single
@@ -1831,6 +1866,16 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"image: the frame is flat - a shaded scene is not\n");
                     presented = false;
                     break;
+                }
+
+                if ((shades < 3u) && renderer->TerrainOnly())
+                {
+                    // Two shades is the whole point of --terrain-only: one flat colour
+                    // on the clear colour. The cube palette is what "flat frame" is
+                    // about, and this run deliberately drew no cubes. The gate that
+                    // stays armed here is drawn == 0 above, which is the question this
+                    // mode exists to answer.
+                    VZ::StartupTrace::Write(L"image: terrain only - one flat colour over the clear colour\n");
                 }
             }
         }

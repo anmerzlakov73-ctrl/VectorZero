@@ -115,6 +115,16 @@ namespace VZ
         // mouse, the keys) keeps flying, so the culled geometry can be inspected from
         // any angle.
         bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
+
+        // ---- terrain MVP ------------------------------------------------------
+        // 'G' flips the patch between solid fill and wireframe. Both PSOs are built
+        // during initialization, so this never creates anything and cannot fail.
+        bool ToggleTerrainWireframe() noexcept { return m_Scene.ToggleTerrainWireframe(); }
+        void SetTerrainWireframe(bool wireframe) noexcept { m_Scene.SetTerrainWireframe(wireframe); }
+        bool TerrainWireframe() const noexcept { return m_Scene.TerrainWireframe(); }
+        u32 TerrainVertexCount() const noexcept { return m_Scene.TerrainVertexCount(); }
+        void SetTerrainOnly(bool only) noexcept { m_Scene.SetTerrainOnly(only); }
+        bool TerrainOnly() const noexcept { return m_Scene.TerrainOnly(); }
         bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
         void SetCullFrozen(bool frozen) noexcept { m_Scene.SetCullFrozen(frozen); }
         void FreezeCullingHere(const Vec3d& worldPosition) noexcept

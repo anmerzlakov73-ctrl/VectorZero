@@ -32,6 +32,7 @@
     <ClInclude Include="ShaderCache.h" />
     <ClInclude Include="CullPipeline.h" />
     <ClInclude Include="TriangleCullPipeline.h" />
+    <ClInclude Include="TerrainPass.h" />
     <ClInclude Include="MeshletAsset.h" />
     <ClInclude Include="HiZPyramid.h" />
     <ClInclude Include="SceneRenderer.h" />
@@ -51,6 +52,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="TriangleCullPipeline.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="TerrainPass.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="MeshletAsset.cpp">

@@ -150,6 +150,8 @@ namespace VZ
         case Id::ConeCullCS:             return L"ConeCull.cs.dxil";
         case Id::TriangleCullCS:         return L"TriangleCull.cs.dxil";
         case Id::TriangleArgumentsCS:    return L"TriangleArgs.cs.dxil";
+        case Id::TerrainVS:              return L"Terrain.vs.dxil";
+        case Id::TerrainPS:              return L"Terrain.ps.dxil";
         default:                  return L"";
         }
     }

@@ -221,14 +221,15 @@ jobs:
                                 'MeshTriangles.vs.dxil','MeshTableTriangles.vs.dxil',
                                 'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
                                 'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil',
-                                'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil')) {
+                                'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil',
+                                'Terrain.vs.dxil','Terrain.ps.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::the shader cooker did not produce '$expected'"
             exit 1
           }
         }
-        if ($cooked.Count -ne 15) {
-          Write-Host "::error::expected 15 DXIL blobs, found $($cooked.Count): $($cooked -join ', ')"
+        if ($cooked.Count -ne 17) {
+          Write-Host "::error::expected 17 DXIL blobs, found $($cooked.Count): $($cooked -join ', ')"
           exit 1
         }
         Write-Host "::notice::cooked $($cooked.Count) DXIL blobs: $($cooked -join ', ')"
@@ -1191,6 +1192,164 @@ jobs:
         }
         Write-Host "descriptor-table path OK: one frame presented, exit 0"
 
+    # The terrain MVP, in its second rasterizer state.
+    #
+    # The patch is procedural: Terrain.vs.hlsl enumerates a 128 x 128 grid of 2 m quads
+    # from SV_VertexID alone, so it needs no vertex buffer, no index buffer and no
+    # bindless slot - which makes it the smallest possible proof that a draw reaches the
+    # screen at all. It has two PSOs that differ only in RASTERIZER_DESC: solid fill with
+    # back-face culling, and wireframe with culling off. The ordinary smoke run
+    # exercises the first; this one starts in the second, because a PSO that only exists
+    # after a human presses 'G' is a PSO no automated run ever draws through.
+    - name: Run smoke test (--smoke --terrain-wire, the wireframe PSO)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke','--terrain-wire' -PassThru `
+          -RedirectStandardOutput "terrain-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "terrain-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(180000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke --terrain-wire did not finish within 180 s. trace: $partial"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($process.ExitCode -ne 0) {
+          Write-Host "::error::--smoke --terrain-wire exited with code $($process.ExitCode) (53 = a graphics PSO failed to create). trace: $trace"
+          exit 1
+        }
+        # The pass reports the grid it built: 128 quads of 2 m is 256 m of ground, and
+        # 6 vertices per quad is 98 304 vertices. A number here that disagrees with
+        # TerrainPass.h means the shader and the CPU are drawing different patches.
+        if ($trace -notmatch 'terrain: 128 x 128 quads of 2 m [(]98304 vertices[)]') {
+          Write-Host "::error::the terrain pass did not report its grid (expected 'terrain: 128 x 128 quads of 2 m (98304 vertices)'). trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'terrain: wireframe [(]--terrain-wire[)]') {
+          Write-Host "::error::--terrain-wire never reached the renderer: the trace does not say the wireframe PSO is the one being bound. trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'pixels drawn [(][0-9]+%[)]') {
+          Write-Host "::error::the wireframe frame drew nothing (no 'pixels drawn' line). trace: $trace"
+          exit 1
+        }
+        if ($trace -match 'd3d12: ([0-9]+) debug layer error[(]s[)],' -and ([int]$Matches[1] -ne 0)) {
+          Write-Host "::error::the D3D12 debug layer reported $($Matches[1]) error(s) while drawing the wireframe terrain. trace: $trace"
+          exit 1
+        }
+        Write-Host "terrain OK: the wireframe PSO drew a frame, exit 0"
+
+    # The terrain MVP on its own, in both of its forms.
+    #
+    # The patch is 256 m across and the demo camera starts 900 m south of it, 110 m up:
+    # in a full frame the patch is a two-degree band inside the densest part of the
+    # streamed world, so a coverage count over the whole picture cannot tell "the patch
+    # drew and the world covers it" from "the patch drew nothing at all" - both read as
+    # the same number. --terrain-only skips the two cube draws (the culling dispatches
+    # still run) and draws the patch against the clear colour, which turns that count
+    # into an answer.
+    #
+    # Both pipeline states run, and the two counts must differ: identical numbers would
+    # mean the fill mode never reached the rasterizer and the 'G' key is a no-op.
+    - name: Run smoke test (--smoke --terrain-only, the patch against the clear colour)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $tag = "${{ matrix.configuration }}"
+
+        function Stop-WithTrace([string]$message, [string]$trace) {
+          $tail = $trace
+          if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
+          Write-Host "::error::$message. trace tail: $tail"
+          exit 1
+        }
+
+        function Invoke-TerrainOnly([string]$name, [string]$extra) {
+          $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-only-$name-$tag-trace.log"
+          if (Test-Path $traceFile) { Remove-Item $traceFile -Force }
+          $env:VZ_TRACE_FILE = $traceFile
+
+          $arguments = @('--smoke','--terrain-only')
+          if ($extra -ne '') { $arguments += $extra }
+
+          $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru `
+            -RedirectStandardOutput (Join-Path $env:GITHUB_WORKSPACE "terrain-only-$name-$tag-stdout.txt") `
+            -RedirectStandardError (Join-Path $env:GITHUB_WORKSPACE "terrain-only-$name-$tag-stderr.txt")
+
+          if (-not $process.WaitForExit(180000)) {
+            $process.Kill()
+            $process.WaitForExit()
+          }
+
+          $trace = ''
+          if (Test-Path $traceFile) {
+            $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          return [pscustomobject]@{ ExitCode = $process.ExitCode; Trace = $trace }
+        }
+
+        $results = @{}
+        foreach ($mode in @(@{ Name = 'solid'; Extra = '' },
+                            @{ Name = 'wire'; Extra = '--terrain-wire' })) {
+          $run = Invoke-TerrainOnly $mode.Name $mode.Extra
+
+          if ($run.ExitCode -ne 0) {
+            Stop-WithTrace "--smoke --terrain-only $($mode.Extra) exited with code $($run.ExitCode)" $run.Trace
+          }
+          if ($run.Trace -notmatch 'terrain: only the patch is drawn [(]--terrain-only[)]') {
+            Stop-WithTrace "--terrain-only did not reach the renderer ($($mode.Name))" $run.Trace
+          }
+          if ($run.Trace -notmatch 'terrain: 128 x 128 quads of 2 m [(]98304 vertices[)]') {
+            Stop-WithTrace "the terrain pass did not report its grid ($($mode.Name))" $run.Trace
+          }
+          if ($mode.Extra -ne '' -and $run.Trace -notmatch 'terrain: wireframe [(]--terrain-wire[)]') {
+            Stop-WithTrace "--terrain-wire did not select the wireframe state" $run.Trace
+          }
+
+          $image = [regex]::Match($run.Trace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
+          if (-not $image.Success) {
+            Stop-WithTrace "the terrain-only run did not report what it drew ($($mode.Name))" $run.Trace
+          }
+          $drawn = [int]$image.Groups[1].Value
+          $total = [int]$image.Groups[2].Value
+          $percent = [int]$image.Groups[3].Value
+          # A frame with no cube draws and a patch in the frustum must be covered by the
+          # patch. Zero means the vertex shader produced nothing visible - degenerate
+          # geometry, a constant block that never arrived - and "nothing was drawn" is a
+          # hard failure of the run anyway; this names the patch as the reason.
+          if ($drawn -le 0) {
+            Stop-WithTrace "the terrain patch drew nothing ($($mode.Name)): 0 of $total pixels" $run.Trace
+          }
+          $results[$mode.Name] = [pscustomobject]@{ Drawn = $drawn; Total = $total; Percent = $percent }
+        }
+
+        if ($results['wire'].Drawn -eq $results['solid'].Drawn) {
+          Stop-WithTrace ("fill and wireframe produced the same coverage ({0} pixels) - the fill mode never reached the rasterizer" -f $results['solid'].Drawn) ''
+        }
+
+        Write-Host ("::notice::terrain-only: the patch covers {0:N0} of {1:N0} pixels ({2:F2}%) filled and {3:N0} ({4:F2}%) as wireframe, with no cube draws in the frame" -f `
+          $results['solid'].Drawn, $results['solid'].Total, (100.0 * $results['solid'].Drawn / $results['solid'].Total), `
+          $results['wire'].Drawn, (100.0 * $results['wire'].Drawn / $results['wire'].Total))
+
+        Write-Host "terrain-only OK: both states reached the screen on their own, exit 0"
+
     # DRED in a build that does not arm it by default.
     #
     # Device Removed Extended Data is what turns "the device was removed" into "the
@@ -1410,7 +1569,8 @@ jobs:
                                 'MeshTriangles.vs.dxil','MeshTableTriangles.vs.dxil',
                                 'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
                                 'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil',
-                                'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil')) {
+                                'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil',
+                                'Terrain.vs.dxil','Terrain.ps.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::cooked shader blob '$expected' is missing (05_AssetCooker): $($cookLines -join ' || ')"
           }
