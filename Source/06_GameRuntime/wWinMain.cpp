@@ -1516,6 +1516,16 @@ int WINAPI wWinMain(
         }
 
         VZ::StartupTrace::Write(L"input: keyboard W moved the camera forward\n");
+
+        // Put the camera back where the run was configured to stand. The self-check walks
+        // it one frame of movement (~1 m along the view direction), and leaving that in
+        // would mean every automated run is drawn from a viewpoint nobody asked for: the
+        // first frame's LOD table, its coverage and the camera the trace reports would all
+        // describe a point 1 m off the one the command line named. The world's streaming
+        // centre was seeded from the configured position too, so restoring keeps the two
+        // in agreement.
+        camera.SetWorldPosition(before);
+        VZ::StartupTrace::Write(L"input: camera returned to its configured position\n");
     }
 
     VZ::Timer frameTimer;
