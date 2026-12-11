@@ -150,10 +150,23 @@ namespace VZ
             u64 LastSignalledFenceValue() const noexcept;
             u64 CompletedFenceValue() const noexcept;
 
+            // Blocks until `fenceValue` is complete. True when it is (immediately,
+            // when the GPU is already past it), false when the wait timed out or the
+            // device is gone - a caller that is about to overwrite memory the GPU may
+            // still be reading must treat false as "do not touch it". This is the
+            // upload ring's only way to prove a window is free, so it is public.
+            bool WaitForFenceValue(u64 fenceValue) noexcept;
+
+            // How many waits actually blocked (the fence was not retired when asked).
+            // The one number that says the CPU was ahead of the GPU: zero for a whole
+            // run means the CPU never caught up and nothing contended.
+            u32 FenceBlockCount() const noexcept { return m_FenceBlocks; }
+
         private:
             // Blocks until the GPU finished the frame that used back buffer
-            // `frameIndex` (no-op when that buffer has no work pending).
-            void WaitForFrame(u32 frameIndex) noexcept;
+            // `frameIndex` (no-op when that buffer has no work pending). False when the
+            // wait timed out: the slot cannot be reset and the frame must be refused.
+            bool WaitForFrame(u32 frameIndex) noexcept;
 
             // Depth buffer + DSV heap for the current client area.
             bool CreateDepthBuffer(ID3D12Device* device, u32 width, u32 height) noexcept;
@@ -193,6 +206,7 @@ namespace VZ
             bool       m_PresentFellBack = false;
 
             // Present parameters currently in use; changed when a mode is refused.
+            u32        m_FenceBlocks = 0;
             UINT       m_PresentSyncInterval = 1;
             UINT       m_PresentFlags = 0;
         };

@@ -12,11 +12,19 @@
 //
 // Lifetime model (kFramesInFlight windows, matching the swap chain's triple
 // buffering):
-//   * the ring is split into kFramesInFlight equal windows, one per back buffer;
-//   * BeginFrame(completedFenceValue) rotates to the next window, resets its bump
-//     pointer and records whether the previous user of that window has been
-//     consumed by the GPU (it is the same window the same back buffer's frame
-//     used, so the swap chain's own fence already covers it);
+//   * the ring is split into kFramesInFlight equal windows, one per frame context.
+//     The window index *is* the frame context index the caller is recording into -
+//     RhiSwapChain::CurrentFrameIndex(), the same index that selects the command
+//     allocator, the back buffer and the fence value the GPU signals for that frame.
+//     It is not a counter of the ring's own: a ring that rotates on its own can drift
+//     from the swap chain (one refused present is enough) and then hands out a window
+//     whose frame is still in flight, and every frame after that writes over memory a
+//     live command list is reading. That drift is invisible at 60 Hz with vsync and
+//     immediate at 500 fps without it;
+//   * BeginFrame(frameSlot, completedFenceValue, waiter) selects that window, and if
+//     its own fence has not been retired yet it *blocks* on the waiter until it is -
+//     or refuses the frame when the wait fails. A flag that says "this was in flight"
+//     is a log line, not a guarantee;
 //   * Allocate() bumps inside the current window only, returning a CPU pointer and
 //     the matching GPU virtual address;
 //   * EndFrame(fenceValue) tags the window with the value this frame signalled.
@@ -85,7 +93,22 @@ namespace VZ
             // Bytes the current frame has bumped inside its window.
             u64  UsedBytes() const noexcept { return m_SlotUsed; }
 
-            void BeginFrame(u64 completedFenceValue) noexcept;
+            // Blocks until `fenceValue` is complete. Returns false when it cannot be
+            // proven complete (timeout, dead device, no fence at all).
+            using FenceWaiter = bool (*)(void* context, u64 fenceValue);
+
+            // Points the ring at the window belonging to `frameSlot` and guarantees it
+            // is free before returning true. `completedFenceValue` is a fast path
+            // (already retired -> no waiter call); the waiter is what makes the
+            // guarantee, and it is called at most once.
+            //
+            // False means "do not write this frame": either the wait failed or the
+            // window is in flight and no waiter was supplied. The caller must then bail
+            // out with a diagnostic instead of recording traffic into it.
+            bool BeginFrame(u32 frameSlot,
+                            u64 completedFenceValue,
+                            FenceWaiter waiter = nullptr,
+                            void* waiterContext = nullptr) noexcept;
             Allocation Allocate(u64 sizeBytes, u64 alignment = kDefaultAlignment) noexcept;
             void EndFrame(u64 fenceValueForCurrentFrame) noexcept;
 
@@ -97,16 +120,32 @@ namespace VZ
             u64 FrameUsedBytes() const noexcept { return m_SlotUsed; }
             bool FrameOverflowed() const noexcept { return m_FrameOverflowed; }
 
-            // True when BeginFrame reused a window whose frame the GPU had not
-            // finished yet: the caller's fencing is wrong and the CPU is about to
-            // overwrite memory still in flight.
-            bool ReusedWindowInFlight() const noexcept { return m_ReusedInFlight; }
+            // Windows that had to be waited for before they could be written: the CPU
+            // reached this window while the GPU was still reading it, and BeginFrame
+            // blocked instead of writing over it. Expected and healthy in a run without
+            // vsync - it is the number that says the guarantee engaged rather than that
+            // the frames happened to be spread out - and zero in a vsync-locked one.
+            u32 WindowWaits() const noexcept { return m_WindowWaits; }
+
+            // Frames BeginFrame() refused because the window could not be proven free.
+            // Never anything but zero in a healthy run: it is the difference between
+            // "we waited" and "we wrote anyway", and the second one is the bug.
+            u32 WindowRejects() const noexcept { return m_WindowRejects; }
+            u32 ActiveWindow() const noexcept { return m_ActiveWindow; }
+            // Fence the active window's previous frame signalled (0 = never used).
+            u64 ActiveWindowFenceValue() const noexcept
+            {
+                return m_Windows[m_ActiveWindow % kFramesInFlight].FenceValue;
+            }
 
         private:
             struct Window
             {
-                u64  FenceValue = 0;    // fence value of the frame that used it last
-                bool Live = false;
+                // Fence value the frame that last used this window signalled through
+                // EndFrame(). 0 means "nothing was ever submitted from here", which is
+                // the one case in which there is nothing to wait for - a window that has
+                // no work queued cannot have the CPU and the GPU racing over it.
+                u64 FenceValue = 0;
             };
 
             ID3D12Resource* m_Resource = nullptr;
@@ -116,7 +155,8 @@ namespace VZ
             u64             m_SlotBase = 0;         // m_ActiveWindow * m_WindowBytes
             u64             m_SlotUsed = 0;         // bytes bumped inside the window
             bool            m_FrameOverflowed = false;
-            bool            m_ReusedInFlight = false;
+            u32             m_WindowWaits = 0;
+            u32             m_WindowRejects = 0;
 
             Window m_Windows[kFramesInFlight] = {};
             u32    m_ActiveWindow = 0;

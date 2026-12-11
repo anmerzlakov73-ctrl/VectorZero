@@ -106,6 +106,21 @@ namespace VZ
             // Blocks until every submission on the direct queue has completed.
             void WaitForIdle() noexcept;
 
+            // ---- Device Removed Extended Data (DRED) ---------------------------
+            //
+            // Called once the device is gone. Walks the auto-breadcrumbs and the
+            // page-fault allocation list and writes them into the trace: which command
+            // list, which command (dispatch/draw/copy) was executing, and - when the
+            // removal was a fault - the virtual address plus the name of the allocation
+            // whose page was not mapped. That is the difference between "the driver
+            // reset" and "the triangle stream was read 200 MB past its end".
+            //
+            // Returns false when DRED is not available (OS older than Windows 10 1903,
+            // or a release build with no debug interface): the caller then reports the
+            // removal as before.
+            bool ReportDeviceRemoval(const wchar_t* stage) noexcept;
+            bool DeviceRemovedExtendedDataEnabled() const noexcept { return m_DredEnabled; }
+
         private:
             IDXGIFactory6*      m_Factory = nullptr;
             ID3D12Device*       m_Device = nullptr;
@@ -113,6 +128,7 @@ namespace VZ
             bool                m_IsWarp = false;
             bool                m_DebugLayer = false;
             bool                m_GpuValidation = false;
+            bool                m_DredEnabled = false;
             wchar_t             m_AdapterName[kAdapterNameLength] = {};
             DeviceCapabilities  m_Capabilities;
 

@@ -232,6 +232,48 @@ jobs:
     # this step exists to prevent. It compiles the same sources the renderer uses
     # (01_Core/Math and 03_Renderer/RenderCamera.cpp), so it cannot drift from
     # them, and it fails the build on any sign regression.
+    # The upload ring is the one piece of frame pacing that cannot be tested by
+    # running the engine: its failure mode needs the CPU to be *ahead* of the GPU,
+    # which WARP (where the "GPU" is the CPU) never does. Tools/UploadRingTest drives
+    # the same window arithmetic through 20 000 frames of a triple-buffered loop with a
+    # deliberately lagging consumer, and case 5 asserts the property the 500 fps
+    # device removal was about: a window whose fence has not retired is never writable.
+    # It is header-only and needs no GPU, no D3D12 and no device.
+    - name: Verify upload ring windowing (UploadRingTest, /W4 /WX)
+      if: success()
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = $env:GITHUB_WORKSPACE
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $install) { throw "Visual Studio with the C++ x64 toolset was not found" }
+
+        $vcvars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found under $install" }
+
+        $out = Join-Path $root 'Build\UploadRingTest'
+        New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+        $flags = "/nologo /std:c++20 /W4 /WX /O2 /fp:fast /GS- /EHsc /wd4324 " +
+                 "/DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_HAS_EXCEPTIONS=0 " +
+                 "/I `"$root\Source`""
+        $command = "call `"$vcvars`" >nul 2>&1 && cd /d `"$out`" && " +
+                   "cl $flags `"$root\Tools\UploadRingTest\UploadRingTest.cpp`" /Fe:UploadRingTest.exe 2>&1"
+        $output = cmd /c $command
+        if ($LASTEXITCODE -ne 0) {
+          $output | ForEach-Object { Write-Host $_ }
+          Write-Host "::error::UploadRingTest did not compile (/W4 /WX)"
+          exit 1
+        }
+
+        & (Join-Path $out 'UploadRingTest.exe')
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "::error::UploadRingTest reported failures: an upload window was handed out while its frame was still in flight"
+          exit 1
+        }
+        Write-Host "upload ring windowing OK: no window was written while its fence was unretired"
+
     - name: Verify view/projection conventions (ViewMathTest, /W4 /WX)
       if: success()
       shell: pwsh
@@ -835,6 +877,25 @@ jobs:
           Write-Host "::error::the upload ring could not hold a frame. trace: $trace"
           exit 1
         }
+
+        # The upload ring's own verdict, printed when the render loop ends. The one
+        # number that must be zero is the refusals: a refused frame means the ring could
+        # not prove a window was free - its frame's fence never retired, or the ring and
+        # the swap chain disagree about slots. Either way the frame was dropped instead of
+        # written over a live window, which is the 0x887A0006 this pass exists to prevent.
+        # The wait counts are reported, not gated: whether the CPU gets ahead of the GPU on
+        # a given runner (WARP, Debug, a busy VM) is a property of the runner, and a zero
+        # there is not a failure - it only means this run never contended.
+        if ($trace -notmatch 'upload ring: ([0-9]+) slot wait[(]s[)] that blocked, ([0-9]+) ring wait[(]s[)], ([0-9]+) refused frame[(]s[)], window ([0-9]+) bytes per frame, last frame used ([0-9]+)') {
+          Write-Host "::error::the run did not report the upload ring verdict (the 'upload ring: <blocked> slot wait(s) that blocked, <ring> ring wait(s), <refused> refused frame(s), ...' line is missing). trace: $trace"
+          exit 1
+        }
+        $ringRefused = [int]$Matches[3]
+        if ($ringRefused -ne 0) {
+          Write-Host "::error::the upload ring refused $ringRefused frame(s): a frame could not be proven safe to write (a fence that never retired, or ring/swap-chain slot mismatch). trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::upload ring: $($Matches[1]) slot wait(s) blocked, $($Matches[2]) ring wait(s), 0 refused, window $($Matches[4]) bytes per frame, last frame used $($Matches[5])"
         Write-Host "--frames 240 OK: scene present on the last frame, exit 0"
 
     # A frozen culling decision has to stay *in the world* while the camera leaves it.

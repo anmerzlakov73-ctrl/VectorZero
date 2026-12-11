@@ -1,5 +1,6 @@
 #include "02_RHI/RhiSwapChain.h"
 #include "02_RHI/RhiDevice.h"
+#include "01_Core/Diagnostics/StartupTrace.h"   // refusing a frame is a trace line
 
 #if defined(_MSC_VER)
 // All Win32 / DXGI / D3D12 declarations stay in this translation unit.
@@ -172,6 +173,15 @@ namespace VZ
                 }
                 // Created open by D3D12; close it so the first Reset() is legal.
                 if (FAILED(commandLists[i]->Close())) return false;
+
+                // Named so a DRED breadcrumb can say *whose* list stopped: the node
+                // carries the command list's debug name and nothing else that identifies
+                // the frame it belongs to.
+                {
+                    wchar_t listName[] = L"VectorZero frame 0";
+                    listName[17] = static_cast<wchar_t>(L'0' + static_cast<wchar_t>(i));
+                    (void)commandLists[i]->SetName(listName);
+                }
             }
 
             // ---- fence + manual-reset-free event for frame pacing ----
@@ -327,7 +337,17 @@ namespace VZ
             if (m_FrameRecording) return nullptr;      // the previous frame was not finished
 
             const u32 frame = m_FrameIndex;
-            WaitForFrame(frame);
+
+            // The slot's own fence first: resetting the allocator or the command list of
+            // a frame the GPU has not finished is the same corruption the upload ring
+            // guards against, one level lower. A timeout here means the device is gone,
+            // and resetting anyway would turn "the GPU hung" into "the GPU read a command
+            // list we were rewriting".
+            if (!WaitForFrame(frame))
+            {
+                VZ::StartupTrace::Write(L"  swap chain: the frame's own fence did not retire - refusing to reset its allocator\n");
+                return nullptr;
+            }
 
             ID3D12CommandAllocator* allocator = m_CommandAllocators[frame];
             ID3D12GraphicsCommandList* commandList = m_CommandLists[frame];
@@ -520,16 +540,36 @@ namespace VZ
             return (m_Fence != nullptr) ? m_Fence->GetCompletedValue() : 0;
         }
 
-        void RhiSwapChain::WaitForFrame(u32 frameIndex) noexcept
+        bool RhiSwapChain::WaitForFenceValue(u64 fenceValue) noexcept
         {
-            if ((m_Fence == nullptr) || (m_FenceEvent == nullptr)) return;
+            if (fenceValue == 0ull) return true;                        // nothing was submitted
+            if (m_Fence == nullptr) return false;
+            if (m_Fence->GetCompletedValue() >= fenceValue) return true; // already retired
 
-            const u64 pendingValue = m_FenceValues[frameIndex];
-            if (pendingValue == 0) return;                              // nothing submitted yet
-            if (m_Fence->GetCompletedValue() >= pendingValue) return;   // GPU already done
+            // Reaching this line *is* the measurement: the CPU asked for a fence the GPU
+            // had not signalled yet, i.e. it was at least one frame ahead. Without vsync
+            // this happens on most frames - at 500 fps a frame is 2 ms of CPU work and
+            // whatever the GPU is still chewing on - and with vsync on it happens when a
+            // frame misses the refresh deadline. Zero for a whole run means the CPU never
+            // caught up and the wait path was never exercised.
+            ++m_FenceBlocks;
 
-            if (FAILED(m_Fence->SetEventOnCompletion(pendingValue, m_FenceEvent))) return;
+            if (m_FenceEvent == nullptr) return false;
+            if (FAILED(m_Fence->SetEventOnCompletion(fenceValue, m_FenceEvent))) return false;
+
             (void)WaitForSingleObject(static_cast<HANDLE>(m_FenceEvent), kGpuWaitTimeoutMs);
+
+            // The timeout is the OS TDR budget: if the fence did not move inside it the
+            // device is gone (or the GPU is wedged), and proceeding would overwrite
+            // memory a live command list is reading. Report it instead.
+            return m_Fence->GetCompletedValue() >= fenceValue;
+        }
+
+        bool RhiSwapChain::WaitForFrame(u32 frameIndex) noexcept
+        {
+            const u64 pendingValue = m_FenceValues[frameIndex];
+            if (pendingValue == 0) return true;                         // nothing submitted yet
+            return WaitForFenceValue(pendingValue);
         }
 
         void RhiSwapChain::WaitForGpu() noexcept

@@ -42,6 +42,12 @@ namespace
         // drawing it - so 'the compute pass removed exactly what the rasterizer
         // would have removed' becomes a pixel count instead of an opinion.
         bool NoTriangleCull = false;
+        // --no-vsync: present with SyncInterval 0 in a *visible* window. The default
+        // is the playable one (vsync on); this is the acceptance mode for the device
+        // removal, because the bug only appears when the CPU runs ahead of the GPU -
+        // ~500 fps, ~2 ms a frame - and vsync caps that at the refresh rate before the
+        // upload ring ever has to wait for a window.
+        bool NoVsync = false;
         VZ::u32 SmokeFrameCount = 1;
     };
 
@@ -144,6 +150,7 @@ namespace
         // phase 2 has to rescue almost everything it rejected.
         options.Freeze = HasArgument(commandLine, L"--freeze");
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
+        options.NoVsync = HasArgument(commandLine, L"--no-vsync");
 
         // --frames N: present N frames instead of one and exit. This exists because
         // a one-frame smoke test cannot see a lifetime bug: the upload ring used to
@@ -1019,6 +1026,12 @@ int WINAPI wWinMain(
         AppendUnsigned(line, 192, length, caps.ShaderModelMinor);
         AppendText(line, 192, length, rhiDevice.GpuValidationEnabled() ? L" | GPU validation on"
                                                                        : L" | GPU validation off");
+        // DRED is what turns "the device was removed" into "the GPU stopped on this
+        // dispatch, in this command list, faulting this allocation" - so whether it is
+        // armed is part of the run's own record.
+        AppendText(line, 192, length, rhiDevice.DeviceRemovedExtendedDataEnabled()
+                                          ? L" | DRED armed"
+                                          : L" | DRED off");
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
 
@@ -1054,8 +1067,8 @@ int WINAPI wWinMain(
     // like 16.67 ms no matter how cheap the frame is - so a frame-time comparison
     // needs it off. That is the only way the number in the title can be read as a
     // measurement rather than as a refresh-rate echo.
-    bool vsyncEnabled = interactive;
-    if (!interactive) swapChain.SetVsyncEnabled(false);
+    bool vsyncEnabled = interactive && !options.NoVsync;
+    if (!vsyncEnabled) swapChain.SetVsyncEnabled(false);
 
     VZ::StartupTrace::Write(L"VectorZero: building the GPU-driven scene pipeline\n");
 
@@ -1949,6 +1962,40 @@ int WINAPI wWinMain(
         AppendUnsigned(line, 160, length, renderer->DebugLayerMessageCount());
         AppendText(line, 160, length, L" message(s), layer ");
         AppendText(line, 160, length, rhiDevice.DebugLayerEnabled() ? L"active" : L"off");
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
+    }
+
+    // ---- the run's verdict on its own frame pacing ---------------------------
+    //
+    // The upload ring is where "the CPU was ahead of the GPU" becomes visible, and it
+    // is the only place in a GPU-driven renderer where the CPU writes memory a recorded
+    // frame is still reading. Three numbers decide whether that stayed safe:
+    //   * blocked: a slot's fence had not retired when this frame asked for it, so the
+    //     CPU waited for the GPU. Without vsync at a few hundred fps this must NOT be
+    //     zero - if it is, the CPU never caught up, the run never contended, and the
+    //     acceptance claim would rest on frames that proved nothing;
+    //   * ring waits: the ring blocked on a window's own fence. Normally zero, and that
+    //     is not a hole - the ring's window *is* the frame slot, and the swap chain has
+    //     already waited for the same fence value before it handed out the allocator, so
+    //     by the time the ring looks the value is retired. It is a second proof, not the
+    //     first one;
+    //   * refusals: a frame could not be proven safe and was dropped. Never legitimate;
+    //     non-zero means a fence was never signalled (or the two disagree about slots),
+    //     which is a bug to see here rather than as a device removal two frames later.
+    {
+        wchar_t line[256] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 256, length, L"upload ring: ");
+        AppendUnsigned(line, 256, length, renderer->SwapChainFenceBlocks());
+        AppendText(line, 256, length, L" slot wait(s) that blocked, ");
+        AppendUnsigned(line, 256, length, renderer->UploadRingWindowWaits());
+        AppendText(line, 256, length, L" ring wait(s), ");
+        AppendUnsigned(line, 256, length, renderer->UploadRingWindowRejects());
+        AppendText(line, 256, length, L" refused frame(s), window ");
+        AppendUnsigned(line, 256, length, static_cast<VZ::u32>(renderer->UploadRingFrameWindowBytes()));
+        AppendText(line, 256, length, L" bytes per frame, last frame used ");
+        AppendUnsigned(line, 256, length, static_cast<VZ::u32>(renderer->UploadRingFrameUsedBytes()));
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
     }

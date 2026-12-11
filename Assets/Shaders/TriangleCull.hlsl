@@ -319,7 +319,14 @@ void ConeCull(uint3 threadId : SV_DispatchThreadID)
     }
 
     const uint survivorOffset = WavePrefixCountBits(survived);
-    if (survived && (survivorOffset < reserved))
+    // Two clauses, and both are wanted: the first says the wave's lane has a slot inside
+    // what it reserved, the second says that slot is inside the buffer. The reservation
+    // above makes the second redundant today - which is exactly why it is spelled out:
+    // it is the invariant, not the arithmetic, and a future change to the reservation
+    // must not be able to turn this write into an out-of-range one.
+    if (survived &&
+        (survivorOffset < reserved) &&
+        ((clusterBase + survivorOffset) < g_Cull.ClusterCapacity))
     {
         g_ClusterList[clusterBase + survivorOffset] = packedCluster;
     }
@@ -473,7 +480,9 @@ void TriangleCull(uint3 threadId : SV_DispatchThreadID)
     const uint limit = g_Cull.StreamCapacity - (g_Cull.StreamCapacity % 3u);
     const uint reserved = (streamBase < limit) ? min(emittedCount * 3u, limit - streamBase) : 0u;
 
-    if (keep && ((keepOffset * 3u) < reserved))
+    if (keep &&
+        ((keepOffset * 3u) < reserved) &&
+        (((streamBase + (keepOffset * 3u)) + 3u) <= limit))
     {
         const uint offset = streamBase + (keepOffset * 3u);
         g_Stream[offset + 0u] = (objectIndex << g_Cull.VertexShift) | corners.x;
@@ -501,9 +510,12 @@ void BuildTriangleArguments(uint3 threadId : SV_DispatchThreadID)
 {
     if ((threadId.x != 0u) || (threadId.y != 0u) || (threadId.z != 0u)) return;
 
-    // Whole triangles only. The append counter is a multiple of three by
-    // construction (every reservation reserves three entries) and the capacity is a
-    // multiple of three too, so this clamp cannot split a triangle.
+    // min(streamCount, MaxCapacity), and whole triangles only: the append counter is a
+    // multiple of three by construction (every reservation reserves three entries) and
+    // the capacity is a multiple of three too, so this clamp can never split a triangle
+    // and can never describe two thirds of one. Whatever the pass counted, the draw is
+    // built from a number the buffer actually holds - the reservation above and this
+    // clamp are the same number, arrived at twice.
     const uint limit = g_Cull.StreamCapacity - (g_Cull.StreamCapacity % 3u);
     const uint appended = min(g_Counters[g_Cull.StreamAppendIndex], limit);
 

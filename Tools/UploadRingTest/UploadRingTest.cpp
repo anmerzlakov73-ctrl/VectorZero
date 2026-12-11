@@ -196,6 +196,68 @@ int main()
         if (!ok) ++failures;
     }
 
+    // ---- 5. the window is only free when its own fence says so -----------------
+    //
+    // The 500 fps / no-vsync crash this exists for: the CPU records frames faster than
+    // the GPU retires them, the ring hands out a window whose fence has not moved, and
+    // the GPU executes the previous frame against constants a later frame is already
+    // overwriting. The policy is one line in UploadRingWindow (NeedsWait); this case is
+    // what pins it down without a GPU, by running the same loop twice - once honouring
+    // the fence, once the way the ring used to (assume it is done).
+    {
+        constexpr VZ::u64 kLag = 5ull;      // the GPU retires a frame five frames late
+
+        // (a) with the fence: wait before writing.
+        VZ::u64 fence[kFramesInFlight] = {};
+        VZ::u64 completed = 0;
+        VZ::u64 signalled = 0;
+        VZ::u32 waits = 0;
+        bool wroteLiveWindow = false;
+
+        for (VZ::u32 frame = 0; frame < 100u; ++frame)
+        {
+            const VZ::u32 slot = frame % kFramesInFlight;
+
+            if (VZ::Rhi::UploadRingWindow::NeedsWait(fence[slot], completed))
+            {
+                ++waits;
+                completed = fence[slot];       // the wait blocks until that fence retires
+            }
+            if (VZ::Rhi::UploadRingWindow::NeedsWait(fence[slot], completed)) wroteLiveWindow = true;
+
+            fence[slot] = ++signalled;
+            completed = (signalled > kLag) ? (signalled - kLag) : 0ull;
+        }
+
+        // (b) without: write anyway, which is what the ring did before it waited - and
+        // what a regression would do again. This half has to detect the corruption, or
+        // the test is not testing anything.
+        VZ::u64 naiveFence[kFramesInFlight] = {};
+        VZ::u64 naiveCompleted = 0;
+        VZ::u64 naiveSignalled = 0;
+        bool naiveWroteLiveWindow = false;
+
+        for (VZ::u32 frame = 0; frame < 100u; ++frame)
+        {
+            const VZ::u32 slot = frame % kFramesInFlight;
+
+            if (VZ::Rhi::UploadRingWindow::NeedsWait(naiveFence[slot], naiveCompleted))
+            {
+                naiveWroteLiveWindow = true;
+            }
+
+            naiveFence[slot] = ++naiveSignalled;
+            naiveCompleted = (naiveSignalled > kLag) ? (naiveSignalled - kLag) : 0ull;
+        }
+
+        const bool ok = !wroteLiveWindow && naiveWroteLiveWindow && (waits > 0u);
+        std::printf("window fence gates the write: %s (%llu wait(s), the unfenced loop wrote a live window: %s)\n",
+                    ok ? "OK" : "FAIL",
+                    static_cast<unsigned long long>(waits),
+                    naiveWroteLiveWindow ? "yes" : "no");
+        if (!ok) ++failures;
+    }
+
     std::printf("\n%s (%d failure(s))\n", (failures == 0) ? "ALL PASS" : "FAILURES", failures);
     return failures;
 }

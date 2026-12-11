@@ -869,6 +869,28 @@ namespace VZ
         const u64 clusterBytes = static_cast<u64>(kMaxFrameObjects) * m_MeshletCount * 4ull;
         const u64 streamBytes = static_cast<u64>(m_StreamCapacity) * 4ull;
 
+        // The shaders clamp every append to these numbers, so they are the last word on
+        // what the GPU may write. Two properties have to hold for the clamp to be the
+        // seat belt rather than the plan:
+        //   * the stream is whole triangles (3 u32 per triangle), or a clamp could split
+        //     one and the draw would read a triangle nobody wrote;
+        //   * the lists are at least as large as the dispatch ceiling, so a frame that
+        //     fills them is a bug to see, not a frame that silently draws less.
+        if ((m_StreamCapacity % 3u) != 0u)
+        {
+            return WriteDiagnostic("triangle stream capacity is not a whole number of triangles",
+                                   nullptr);
+        }
+        if (Rhi::UploadRingBuffer::kFramesInFlight != Rhi::RhiSwapChain::kBufferCount)
+        {
+            // The upload window, the command allocator and the per-slot fence are
+            // addressed by one index. If these two ever disagree, the ring writes into a
+            // window the swap chain has not retired - the one failure mode that is
+            // invisible at 60 Hz with vsync and immediate at 500 fps without it.
+            return WriteDiagnostic("upload ring windows and swap chain back buffers disagree",
+                                   nullptr);
+        }
+
         if (!m_ClusterList1.Initialize(d3dDevice, clusterBytes, D3D12_RESOURCE_STATE_COMMON,
                                        L"VectorZero Cluster List (phase 1)", true) ||
             !m_ClusterList2.Initialize(d3dDevice, clusterBytes, D3D12_RESOURCE_STATE_COMMON,
@@ -907,7 +929,11 @@ namespace VZ
         WriteDecimal(m_StreamCapacity / 3u);
         VZ::StartupTrace::Write(L" triangles per phase, ");
         WriteDecimal(clusterBytes / 1024ull);
-        VZ::StartupTrace::Write(L" KiB of cluster list\n");
+        VZ::StartupTrace::Write(L" KiB of cluster list, ");
+        WriteDecimal(clusterBytes / 4ull);
+        VZ::StartupTrace::Write(L" cluster slots for a ceiling of ");
+        WriteDecimal(static_cast<u32>(kMaxFrameObjects) * m_MeshletCount);
+        VZ::StartupTrace::Write(L"\n");
 
         return true;
     }
@@ -1297,6 +1323,14 @@ namespace VZ
                                      0);                             // count offset
     }
 
+    // The ring's wait, in the one form it can have from inside the renderer: ask the
+    // swap chain (which owns the fence) to block until that value is retired.
+    bool SceneRenderer::WaitForUploadWindow(void* context, u64 fenceValue) noexcept
+    {
+        auto* swapChain = static_cast<Rhi::RhiSwapChain*>(context);
+        return (swapChain != nullptr) && swapChain->WaitForFenceValue(fenceValue);
+    }
+
     bool SceneRenderer::RecordFrame(ID3D12GraphicsCommandList* commandList,
                                     const RenderCamera& camera,
                                     f32 aspect,
@@ -1311,8 +1345,32 @@ namespace VZ
         // front of it, because that is where the ordering must be preserved.
         m_Barriers.Reset(commandList);
 
-        // Recycle the oldest ring segment (its frame is done) before writing.
-        m_UploadRing.BeginFrame(completedFenceValue);
+        // ---- the upload window, proven free before a byte goes into it ---------
+        //
+        // The window index is the frame context the swap chain is recording into
+        // (CurrentFrameIndex()), i.e. the same index that selects the command
+        // allocator, the back buffer and the fence value the GPU will signal for this
+        // frame - not a counter of the ring's own, which can drift from the swap chain
+        // and then hand out a window whose frame is still queued.
+        //
+        // Then it waits on that window's own fence. Without vsync at ~500 fps the CPU
+        // arrives here two or three frames ahead of the GPU, and this wait is the only
+        // thing between the GPU and numbers written by a later frame. If the fence does
+        // not retire - wedged GPU, removed device - the frame is refused instead of
+        // recorded, because recording it is what turns a slow frame into 0x887A0006.
+        const u32 frameSlot = m_SwapChain->CurrentFrameIndex();
+        if (!m_UploadRing.BeginFrame(frameSlot, completedFenceValue,
+                                     &SceneRenderer::WaitForUploadWindow, m_SwapChain))
+        {
+            char text[192] = {};
+            char* end = text + sizeof(text) - 1;
+            char* out = AppendText(text, end, "upload ring: window ");
+            out = AppendNumber(out, end, frameSlot);
+            out = AppendText(out, end, " is still in flight (fence ");
+            out = AppendNumber(out, end, m_UploadRing.ActiveWindowFenceValue());
+            out = AppendText(out, end, " has not retired)");
+            return WriteDiagnostic(text, nullptr);
+        }
 
         // ---- per-frame constants ---------------------------------------------
         const Rhi::UploadRingBuffer::Allocation constants =
@@ -1408,13 +1466,6 @@ namespace VZ
             out = AppendText(out, end, " more than the ");
             out = AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
             return WriteDiagnostic(out, nullptr);
-        }
-
-        // The window this frame writes into was still in flight: the caller's fence
-        // bookkeeping is wrong, and continuing would hand the GPU half-written data.
-        if (m_UploadRing.ReusedWindowInFlight())
-        {
-            VZ::StartupTrace::Write(L"  upload ring: window reused while still in flight\n");
         }
 
         std::memcpy(objects.Cpu, objectSource, static_cast<usize>(frameObjectBytes));
