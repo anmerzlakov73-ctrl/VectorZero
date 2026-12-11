@@ -1255,74 +1255,100 @@ jobs:
         }
         Write-Host "terrain OK: the wireframe PSO drew a frame, exit 0"
 
-    # The terrain MVP on its own.
+    # The terrain MVP on its own, in both of its forms.
     #
     # The patch is 256 m across and the demo camera starts 900 m south of it, 110 m up:
     # in a full frame the patch is a two-degree band inside the densest part of the
     # streamed world, so a coverage count over the whole picture cannot tell "the patch
     # drew and the world covers it" from "the patch drew nothing at all" - both read as
     # the same number. --terrain-only skips the two cube draws (the culling dispatches
-    # still run) and draws the patch against the clear colour, which makes the count an
-    # answer to exactly that question.
+    # still run) and draws the patch against the clear colour, which turns that count
+    # into an answer.
+    #
+    # Both pipeline states run, and the two counts must differ: identical numbers would
+    # mean the fill mode never reached the rasterizer and the 'G' key is a no-op.
     - name: Run smoke test (--smoke --terrain-only, the patch against the clear colour)
       if: success()
       shell: pwsh
       run: |
         $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
-        $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-only-${{ matrix.configuration }}-trace.log"
-        $env:VZ_TRACE_FILE = $traceFile
+        $tag = "${{ matrix.configuration }}"
 
-        $process = Start-Process -FilePath $exe -ArgumentList '--smoke','--terrain-only' -PassThru `
-          -RedirectStandardOutput "terrain-only-${{ matrix.configuration }}-stdout.txt" `
-          -RedirectStandardError "terrain-only-${{ matrix.configuration }}-stderr.txt"
+        function Stop-WithTrace([string]$message, [string]$trace) {
+          $tail = $trace
+          if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
+          Write-Host "::error::$message. trace tail: $tail"
+          exit 1
+        }
 
-        if (-not $process.WaitForExit(180000)) {
-          $process.Kill()
-          $process.WaitForExit()
-          $partial = ''
-          if (Test-Path $traceFile) {
-            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+        function Invoke-TerrainOnly([string]$name, [string]$extra) {
+          $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-only-$name-$tag-trace.log"
+          if (Test-Path $traceFile) { Remove-Item $traceFile -Force }
+          $env:VZ_TRACE_FILE = $traceFile
+
+          $arguments = @('--smoke','--terrain-only')
+          if ($extra -ne '') { $arguments += $extra }
+
+          $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru `
+            -RedirectStandardOutput (Join-Path $env:GITHUB_WORKSPACE "terrain-only-$name-$tag-stdout.txt") `
+            -RedirectStandardError (Join-Path $env:GITHUB_WORKSPACE "terrain-only-$name-$tag-stderr.txt")
+
+          if (-not $process.WaitForExit(180000)) {
+            $process.Kill()
+            $process.WaitForExit()
           }
-          Write-Host "::error::--smoke --terrain-only did not finish within 180 s. trace: $partial"
-          exit 1
+
+          $trace = ''
+          if (Test-Path $traceFile) {
+            $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          return [pscustomobject]@{ ExitCode = $process.ExitCode; Trace = $trace }
         }
 
-        $trace = ''
-        if (Test-Path $traceFile) {
-          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
-          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        $results = @{}
+        foreach ($mode in @(@{ Name = 'solid'; Extra = '' },
+                            @{ Name = 'wire'; Extra = '--terrain-wire' })) {
+          $run = Invoke-TerrainOnly $mode.Name $mode.Extra
+
+          if ($run.ExitCode -ne 0) {
+            Stop-WithTrace "--smoke --terrain-only $($mode.Extra) exited with code $($run.ExitCode)" $run.Trace
+          }
+          if ($run.Trace -notmatch 'terrain: only the patch is drawn [(]--terrain-only[)]') {
+            Stop-WithTrace "--terrain-only did not reach the renderer ($($mode.Name))" $run.Trace
+          }
+          if ($run.Trace -notmatch 'terrain: 128 x 128 quads of 2 m [(]98304 vertices[)]') {
+            Stop-WithTrace "the terrain pass did not report its grid ($($mode.Name))" $run.Trace
+          }
+          if ($mode.Extra -ne '' -and $run.Trace -notmatch 'terrain: wireframe [(]--terrain-wire[)]') {
+            Stop-WithTrace "--terrain-wire did not select the wireframe state" $run.Trace
+          }
+
+          $image = [regex]::Match($run.Trace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
+          if (-not $image.Success) {
+            Stop-WithTrace "the terrain-only run did not report what it drew ($($mode.Name))" $run.Trace
+          }
+          $drawn = [int]$image.Groups[1].Value
+          $total = [int]$image.Groups[2].Value
+          $percent = [int]$image.Groups[3].Value
+          # A frame with no cube draws and a patch in the frustum must be covered by the
+          # patch. Zero means the vertex shader produced nothing visible - degenerate
+          # geometry, a constant block that never arrived - and "nothing was drawn" is a
+          # hard failure of the run anyway; this names the patch as the reason.
+          if ($drawn -le 0) {
+            Stop-WithTrace "the terrain patch drew nothing ($($mode.Name)): 0 of $total pixels" $run.Trace
+          }
+          $results[$mode.Name] = [pscustomobject]@{ Drawn = $drawn; Total = $total; Percent = $percent }
         }
 
-        if ($process.ExitCode -ne 0) {
-          Write-Host "::error::--smoke --terrain-only exited with code $($process.ExitCode). trace: $trace"
-          exit 1
+        if ($results['wire'].Drawn -eq $results['solid'].Drawn) {
+          Stop-WithTrace ("fill and wireframe produced the same coverage ({0} pixels) - the fill mode never reached the rasterizer" -f $results['solid'].Drawn) ''
         }
-        if ($trace -notmatch 'terrain: only the patch is drawn [(]--terrain-only[)]') {
-          Write-Host "::error::--terrain-only did not reach the renderer. trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch 'terrain: 128 x 128 quads of 2 m [(]98304 vertices[)]') {
-          Write-Host "::error::the terrain pass did not report its grid. trace: $trace"
-          exit 1
-        }
-        # A frame with no cube draws and a patch in the frustum must be covered by the
-        # patch. Zero here means the vertex shader produced nothing visible - degenerate
-        # geometry, a constant block that never arrived - and the run would have exited
-        # 49 anyway ("nothing was drawn"), which is why this is a hard gate.
-        if ($trace -notmatch 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]') {
-          Write-Host "::error::the terrain-only run did not report what it drew. trace: $trace"
-          exit 1
-        }
-        $drawnPixels = [int]$Matches[1]
-        $totalPixels = [int]$Matches[2]
-        $percent = [int]$Matches[3]
-        if ($drawnPixels -le 0) {
-          Write-Host "::error::the terrain patch drew nothing: 0 of $totalPixels pixels. trace: $trace"
-          exit 1
-        }
-        Write-Host "::notice::terrain-only: the patch covers $drawnPixels of $totalPixels pixels ($percent%) with no cube draws in the frame"
 
-        Write-Host "terrain-only OK: the patch reached the screen on its own, exit 0"
+        Write-Host ("::notice::terrain-only: the patch covers {0} of {1} pixels ({2}%) filled and {3} ({4}%) as wireframe, with no cube draws in the frame" -f `
+          $results['solid'].Drawn, $results['solid'].Total, $results['solid'].Percent, `
+          $results['wire'].Drawn, $results['wire'].Percent)
+
+        Write-Host "terrain-only OK: both states reached the screen on their own, exit 0"
 
     # DRED in a build that does not arm it by default.
     #

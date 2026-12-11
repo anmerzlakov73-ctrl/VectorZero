@@ -1858,7 +1858,7 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"image: the frozen view is nearly empty - expected, the decision is fixed\n");
                 }
 
-                if ((shades < 3u) && !renderer->CullFrozen())
+                if ((shades < 3u) && !renderer->CullFrozen() && !renderer->TerrainOnly())
                 {
                     // One or two shades over the whole viewport: something is drawn,
                     // but not a shaded scene - the draw arguments pointed at a single
@@ -1866,6 +1866,16 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"image: the frame is flat - a shaded scene is not\n");
                     presented = false;
                     break;
+                }
+
+                if ((shades < 3u) && renderer->TerrainOnly())
+                {
+                    // Two shades is the whole point of --terrain-only: one flat colour
+                    // on the clear colour. The cube palette is what "flat frame" is
+                    // about, and this run deliberately drew no cubes. The gate that
+                    // stays armed here is drawn == 0 above, which is the question this
+                    // mode exists to answer.
+                    VZ::StartupTrace::Write(L"image: terrain only - one flat colour over the clear colour\n");
                 }
             }
         }
