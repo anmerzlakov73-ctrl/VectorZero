@@ -328,20 +328,26 @@ namespace
         AppendUnsigned(buffer, capacity, length, fraction);
     }
 
-    // "terrain: LOD 1 (64 x 64 quads of 4 m, 24576 vertices, 8192 triangles)".
-    //
-    // One line per level, printed when the level is applied and on every key press, and
-    // built by the renderer through TerrainLodSummary - the same formatter the init line
-    // uses - so the trace cannot report two different grids for one state.
+    // "terrain: 8x8 auto (0:14 1:50 2:0 3:0) 13568 tris | 10 stitched edge(s), max LOD
+    // step 1" - the launch view, where the near row of patches is at 2 m and the rest at
+    // 4 m. The distribution and the stitch count are what auto-LOD *did*: the line is
+    // built by the renderer (TerrainSummary) so the trace and the window title cannot
+    // describe two different decisions for the same frame, and the trailing pair is what
+    // proves the seam rule's precondition - a 2:1 step is the most that one midpoint per
+    // odd vertex can close, so anything above 1 here would be a T-junction left open.
     void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
     {
         wchar_t summary[160] = {};
-        (void)renderer.TerrainLodSummary(summary, 160);
+        (void)renderer.TerrainSummary(summary, 160);
 
-        wchar_t line[192] = {};
+        wchar_t line[224] = {};
         VZ::u32 length = 0;
-        AppendText(line, 192, length, L"terrain: ");
-        AppendText(line, 192, length, summary);
+        AppendText(line, 224, length, L"terrain: ");
+        AppendText(line, 224, length, summary);
+        AppendText(line, 224, length, L" | ");
+        AppendUnsigned(line, 224, length, renderer.TerrainStitchedEdgeCount());
+        AppendText(line, 224, length, L" stitched edge(s), max LOD step ");
+        AppendUnsigned(line, 224, length, renderer.TerrainMaxNeighbourGradient());
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
     }
@@ -1289,23 +1295,25 @@ int WINAPI wWinMain(
                                 ? L"cubes: drawn (--with-cubes)\n"
                                 : L"cubes: hidden (the default; --with-cubes draws them)\n");
 
-    // The level of detail, then the line that says which one is in force. Both the
-    // command line and a key press go through SetTerrainLod(), and a level that does
-    // not exist is named rather than silently clamped.
+    // The LOD mode. Auto is the default - the level of every patch is decided from the
+    // camera each frame - and --terrain-lod N pins one level over the whole ground, which
+    // is what the CI sweep uses to measure each level on its own. A level that does not
+    // exist is named rather than silently clamped.
+    //
+    // The distribution is printed on the first frame, not here: before a frame has been
+    // recorded the camera has not been applied to the patch table yet, and a line that
+    // said "all LOD 0" would be describing state nobody chose.
     if (options.TerrainLod != kNoTerrainLod)
     {
         if (renderer->SetTerrainLod(options.TerrainLod))
         {
-            VZ::StartupTrace::Write(L"terrain: level from --terrain-lod\n");
+            VZ::StartupTrace::Write(L"terrain: level pinned by --terrain-lod\n");
+            WriteTerrainLodLine(*renderer);
         }
         else
         {
-            VZ::StartupTrace::Write(L"terrain: --terrain-lod wants 0..3, staying at LOD 0\n");
+            VZ::StartupTrace::Write(L"terrain: --terrain-lod wants 0..3, staying in auto-LOD\n");
         }
-        // Printed only when the command line asked for a level: without the flag the
-        // initialization line already stated which grid came up, and saying it twice
-        // would suggest two things happened.
-        WriteTerrainLodLine(*renderer);
     }
 
     // The A/B switch of the geometry pass, before the first frame is recorded.
@@ -1543,15 +1551,22 @@ int WINAPI wWinMain(
             VZ::StartupTrace::Write(wireframe ? L"terrain: wireframe\n" : L"terrain: solid fill\n");
         }
 
-        // '1'..'4' pick the level of detail. The patch keeps its 256 m and swaps its
-        // grid: two root constants and the draw's vertex count change, nothing is
-        // rebuilt, so this cannot stall and cannot fail.
+        // '1'..'4' pin one level over the whole ground; 'L' hands the decision back to
+        // the distance rule. Neither rebuilds a PSO or touches a resource - the patch
+        // table is CPU state and each patch's draw reads it - so neither can stall.
         for (VZ::u32 lod = 0u; lod < 4u; ++lod)
         {
             if (input.WasPressed(kTerrainLodKeys[lod]) && renderer->SetTerrainLod(lod))
             {
                 WriteTerrainLodLine(*renderer);
             }
+        }
+        if (input.WasPressed(VZ::Key::L))
+        {
+            renderer->SetTerrainAutoLod(true);
+            // The distribution for auto mode is whatever the next frame decides, so the
+            // line here can only name the mode; the title carries the numbers.
+            VZ::StartupTrace::Write(L"terrain: auto-LOD (L)\n");
         }
 
         if (input.WasPressed(VZ::Key::F))
@@ -2048,20 +2063,17 @@ int WINAPI wWinMain(
                 VZ::u32 titleLength = 0;
                 while ((title[titleLength] != L'\0') && (titleLength < 511u)) ++titleLength;
 
-                // The terrain first: it is the default picture now, so its level, the
-                // grid that level implies, the triangles it costs and which fill is
-                // bound are the numbers a person looking at the window wants. The grid
-                // and the triangle count come from the pass, not from a table here, so
-                // the title cannot claim a grid the draw does not use.
-                AppendText(title, 512, titleLength, L" | Terrain LOD ");
-                AppendUnsigned(title, 512, titleLength, renderer->TerrainLod());
-                AppendText(title, 512, titleLength, L" (");
-                AppendUnsigned(title, 512, titleLength, renderer->TerrainGridResolution());
-                AppendText(title, 512, titleLength, L"x");
-                AppendUnsigned(title, 512, titleLength, renderer->TerrainGridResolution());
-                AppendText(title, 512, titleLength, L", ");
-                AppendUnsigned(title, 512, titleLength, renderer->TerrainTriangleCount());
-                AppendText(title, 512, titleLength, L" tris) | Wireframe: ");
+                // The terrain first: it is the default picture now, so which mode it is
+                // in, how the levels are distributed across the 64 patches, what that
+                // costs in triangles and which fill is bound are the numbers a person
+                // looking at the window wants. All of them come from the pass (through
+                // TerrainSummary), not from a table here, so the title cannot describe a
+                // decision the draw did not make.
+                wchar_t terrain[160] = {};
+                (void)renderer->TerrainSummary(terrain, 160);
+                AppendText(title, 512, titleLength, L" | Terrain ");
+                AppendText(title, 512, titleLength, terrain);
+                AppendText(title, 512, titleLength, L" | Wireframe: ");
                 AppendText(title, 512, titleLength, renderer->TerrainWireframe() ? L"ON" : L"OFF");
 
                 if (!renderer->WorldDrawn()) AppendText(title, 512, titleLength, L" | cubes hidden");
@@ -2083,6 +2095,15 @@ int WINAPI wWinMain(
                 VZ::StartupTrace::Write(title);
                 VZ::StartupTrace::Write(L"\n");
             }
+        }
+
+        // The first frame is the first frame whose patch table was decided by a real
+        // camera, so it is where the LOD distribution is worth printing: a --smoke run
+        // has one frame, and this is the line that says the distance rule did something
+        // other than say "LOD 0 everywhere".
+        if (framesPresented == 1u)
+        {
+            WriteTerrainLodLine(*renderer);
         }
 
         // The final frame of a --frames run reports what the GPU decided then, not

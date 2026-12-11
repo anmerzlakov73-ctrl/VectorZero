@@ -52,6 +52,7 @@ namespace VZ
             case Key::O: return 'O';
             case Key::T: return 'T';
             case Key::G: return 'G';
+            case Key::L: return 'L';
             case Key::V: return 'V';
             case Key::Space: return kVkSpace;
             case Key::LeftShift: return kVkLeftShift;

@@ -1194,10 +1194,10 @@ jobs:
 
     # The terrain MVP, in its second rasterizer state.
     #
-    # The patch is procedural: Terrain.vs.hlsl enumerates a 128 x 128 grid of 2 m quads
-    # from SV_VertexID alone, so it needs no vertex buffer, no index buffer and no
-    # bindless slot - which makes it the smallest possible proof that a draw reaches the
-    # screen at all. It has two PSOs that differ only in RASTERIZER_DESC: solid fill with
+    # The ground is procedural: Terrain.vs.hlsl enumerates one patch's grid from
+    # SV_VertexID alone, so it needs no vertex buffer, no index buffer and no bindless
+    # slot - which makes it the smallest possible proof that a draw reaches the screen at
+    # all. It has two PSOs that differ only in RASTERIZER_DESC: solid fill with
     # back-face culling, and wireframe with culling off. The ordinary smoke run
     # exercises the first; this one starts in the second, because a PSO that only exists
     # after a human presses 'G' is a PSO no automated run ever draws through.
@@ -1234,11 +1234,11 @@ jobs:
           Write-Host "::error::--smoke --terrain-wire exited with code $($process.ExitCode) (53 = a graphics PSO failed to create). trace: $trace"
           exit 1
         }
-        # The pass reports the grid it built: 128 quads of 2 m is 256 m of ground, and
-        # 6 vertices per quad is 98 304 vertices. A number here that disagrees with
+        # The pass reports the structure it built: 8 x 8 patches of 32 m over 256 m of
+        # ground, auto-LOD, stitched seams. A number here that disagrees with
         # TerrainPass.h means the shader and the CPU are drawing different patches.
-        if ($trace -notmatch 'terrain: LOD 0 [(]128 x 128 quads of 2 m, 98304 vertices, 32768 triangles[)]') {
-          Write-Host "::error::the terrain pass did not report its grid (expected 'terrain: LOD 0 (128 x 128 quads of 2 m, 98304 vertices, 32768 triangles)'). trace: $trace"
+        if ($trace -notmatch 'terrain: 8 x 8 patches of 32 m [(]256 m of ground[)], auto-LOD, stitched seams') {
+          Write-Host "::error::the terrain pass did not report its patch structure (expected 'terrain: 8 x 8 patches of 32 m (256 m of ground), auto-LOD, stitched seams'). trace: $trace"
           exit 1
         }
         if ($trace -notmatch 'cubes: hidden') {
@@ -1259,20 +1259,29 @@ jobs:
         }
         Write-Host "terrain OK: the wireframe PSO drew a frame, exit 0"
 
-    # The terrain, on its own, at every level of detail.
+    # The terrain: 8 x 8 patches of 32 m, each at its own level of detail, seams stitched.
     #
-    # The cube draws are off by default now, so a plain --smoke run *is* the patch: no
-    # --with-cubes, no occlusion, nothing in front of it. Four runs, one per level, each
-    # of which must report its own grid - 128/64/32/16 quads of 2/4/8/16 m and the
-    # vertex and triangle counts those imply. Those numbers are the point: the patch is
-    # always 256 m across, so a level that changed the world size, the vertex count or
-    # the triangle count instead of the sampling would fail here rather than look subtly
-    # wrong on a screen nobody in CI is watching.
+    # The cube draws are off by default now, so a plain --smoke run *is* the ground: no
+    # --with-cubes, no occlusion, nothing in front of it. The ground is 256 m across and
+    # always 64 patches of 32 m; a level changes the sampling inside a patch and never the
+    # patch, so the four pinned runs below read the triangle count back from the pass -
+    # 512 triangles per patch at LOD 0 (16 quads of 2 m) down to 8 at LOD 3 (2 quads of
+    # 16 m), i.e. 32768 / 8192 / 2048 / 512 over the whole ground. A build that had
+    # changed the world size, the patch count or the arithmetic would fail here rather
+    # than look subtly wrong on a screen nobody in CI is watching. A pinned run must also
+    # report zero stitched edges: a uniform grid has no seam to stitch.
     #
-    # A fifth run draws level 0 as a wireframe, and its coverage must differ from the
-    # filled one - identical numbers would mean the fill mode never reached the
-    # rasterizer and 'G' is a no-op.
-    - name: Run smoke test (terrain LOD 0..3, the patch at every level)
+    # A fifth run draws pinned LOD 0 as a wireframe, and its coverage must differ from the
+    # filled one - identical numbers would mean the fill mode never reached the rasterizer
+    # and 'G' is a no-op.
+    #
+    # The sixth run is the default one - auto-LOD, nothing pinned. It has to report a
+    # mixed distribution (the distance rule decided something), stitching that is not zero
+    # (the mixed levels actually meet), a largest neighbour step of exactly 1 (no seam is
+    # deeper than the one midpoint per odd vertex the vertex shader can close), and a
+    # triangle total that its own distribution adds up to. Those four are the seam
+    # invariant stated as numbers; the picture is the user's check.
+    - name: 'Run smoke test (terrain: four pinned levels, auto-LOD seams, wireframe)'
       if: success()
       shell: pwsh
       run: |
@@ -1309,13 +1318,20 @@ jobs:
           return [pscustomobject]@{ ExitCode = $process.ExitCode; Trace = $trace }
         }
 
-        # level -> quads per side, metres per quad, vertices, triangles. The same table
-        # TerrainPass.h static_asserts; a mismatch is one of the two disagreeing.
+        function Get-Coverage([string]$trace) {
+          $image = [regex]::Match($trace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
+          if (-not $image.Success) { return -1 }
+          return [int]$image.Groups[1].Value
+        }
+
+        # level -> quads per patch, metres per quad, triangles over the whole ground
+        # (64 patches of 512/128/32/8). The same table TerrainPass.h static_asserts; a
+        # mismatch is one of the two disagreeing.
         $levels = @(
-          @{ Lod = 0; Quads = 128; Cell = 2;  Vertices = 98304; Triangles = 32768 },
-          @{ Lod = 1; Quads = 64;  Cell = 4;  Vertices = 24576; Triangles = 8192 },
-          @{ Lod = 2; Quads = 32;  Cell = 8;  Vertices = 6144;  Triangles = 2048 },
-          @{ Lod = 3; Quads = 16;  Cell = 16; Vertices = 1536;  Triangles = 512 }
+          @{ Lod = 0; Quads = 16; Cell = 2;  Triangles = 32768 },
+          @{ Lod = 1; Quads = 8;  Cell = 4;  Triangles = 8192 },
+          @{ Lod = 2; Quads = 4;  Cell = 8;  Triangles = 2048 },
+          @{ Lod = 3; Quads = 2;  Cell = 16; Triangles = 512 }
         )
 
         $coverage = @{}
@@ -1328,31 +1344,34 @@ jobs:
             Stop-WithTrace "the default run is not terrain-only: the trace does not say the cube draws are off" $run.Trace
           }
 
-          # "terrain: LOD 2 (32 x 32 quads of 8 m, 6144 vertices, 2048 triangles)"
-          $expected = "terrain: LOD $($level.Lod) [(]$($level.Quads) x $($level.Quads) quads of $($level.Cell) m, $($level.Vertices) vertices, $($level.Triangles) triangles[)]"
-          if ($run.Trace -notmatch $expected) {
-            Stop-WithTrace "level $($level.Lod) did not report its grid (expected $expected)" $run.Trace
+          # The structure, once, at startup: 8 x 8 patches of 32 m over 256 m.
+          if ($run.Trace -notmatch 'terrain: 8 x 8 patches of 32 m [(]256 m of ground[)]') {
+            Stop-WithTrace 'the terrain did not report its patch structure (expected ''terrain: 8 x 8 patches of 32 m (256 m of ground)'')' $run.Trace
           }
 
-          # The window title carries the same state: level, grid and triangle count.
-          $title = "Terrain LOD $($level.Lod) [(]$($level.Quads)x$($level.Quads), $($level.Triangles) tris[)]"
+          # "terrain: 8x8 LOD 2 fixed 2048 tris | 0 stitched edge(s), max LOD step 0"
+          $expected = "terrain: 8x8 LOD $($level.Lod) fixed $($level.Triangles) tris [|] 0 stitched edge[(]s[)], max LOD step 0"
+          if ($run.Trace -notmatch $expected) {
+            Stop-WithTrace "level $($level.Lod) did not report itself (expected $expected)" $run.Trace
+          }
+
+          # The window title carries the same state, through the same formatter.
+          $title = "Terrain 8x8 LOD $($level.Lod) fixed $($level.Triangles) tris"
           if ($run.Trace -notmatch $title) {
             Stop-WithTrace "the telemetry title does not name level $($level.Lod) (expected $title)" $run.Trace
           }
 
-          $image = [regex]::Match($run.Trace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
-          if (-not $image.Success) {
+          $drawn = Get-Coverage $run.Trace
+          if ($drawn -lt 0) {
             Stop-WithTrace "level $($level.Lod) did not report what it drew" $run.Trace
           }
-          $drawn = [int]$image.Groups[1].Value
-          $total = [int]$image.Groups[2].Value
           if ($drawn -le 0) {
-            Stop-WithTrace "level $($level.Lod) drew nothing: 0 of $total pixels" $run.Trace
+            Stop-WithTrace "level $($level.Lod) drew nothing: 0 pixels" $run.Trace
           }
           $coverage[$level.Lod] = $drawn
         }
 
-        # The wireframe at level 0: same patch, second PSO, different picture.
+        # The wireframe at level 0: same ground, second PSO, different picture.
         $wire = Invoke-Terrain 'lod0-wire' @('--terrain-lod', '0', '--terrain-wire')
         if ($wire.ExitCode -ne 0) {
           Stop-WithTrace "--smoke --terrain-lod 0 --terrain-wire exited with code $($wire.ExitCode)" $wire.Trace
@@ -1360,11 +1379,10 @@ jobs:
         if ($wire.Trace -notmatch 'terrain: wireframe [(]--terrain-wire[)]') {
           Stop-WithTrace "--terrain-wire did not select the wireframe state" $wire.Trace
         }
-        $wireImage = [regex]::Match($wire.Trace, 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]')
-        if (-not $wireImage.Success) {
+        $wireDrawn = Get-Coverage $wire.Trace
+        if ($wireDrawn -lt 0) {
           Stop-WithTrace "the wireframe run did not report what it drew" $wire.Trace
         }
-        $wireDrawn = [int]$wireImage.Groups[1].Value
         if ($wireDrawn -le 0) {
           Stop-WithTrace "the wireframe PSO drew nothing at level 0" $wire.Trace
         }
@@ -1372,10 +1390,51 @@ jobs:
           Stop-WithTrace ("fill and wireframe produced the same coverage ({0} pixels) - the fill mode never reached the rasterizer" -f $coverage[0]) ''
         }
 
-        Write-Host ("::notice::terrain LOD: level 0 covers {0:N0} px ({1} vertices), level 1 {2:N0} px ({3}), level 2 {4:N0} px ({5}), level 3 {6:N0} px ({7}); wireframe at level 0 covers {8:N0} px" -f `
-          $coverage[0], 98304, $coverage[1], 24576, $coverage[2], 6144, $coverage[3], 1536, $wireDrawn)
+        # The default: nothing pinned, so the camera decides a level per patch.
+        $auto = Invoke-Terrain 'auto' @()
+        if ($auto.ExitCode -ne 0) {
+          Stop-WithTrace "--smoke with no --terrain-lod exited with code $($auto.ExitCode)" $auto.Trace
+        }
+        $summary = [regex]::Match($auto.Trace, 'terrain: 8x8 auto [(]0:([0-9]+) 1:([0-9]+) 2:([0-9]+) 3:([0-9]+)[)] ([0-9]+) tris [|] ([0-9]+) stitched edge[(]s[)], max LOD step ([0-9]+)')
+        if (-not $summary.Success) {
+          Stop-WithTrace 'the default run did not report an auto-LOD distribution (expected ''terrain: 8x8 auto (0:a 1:b 2:c 3:d) N tris | M stitched edge(s), max LOD step G'')' $auto.Trace
+        }
 
-        Write-Host "terrain LOD OK: four levels, each reporting its own grid, all drawing; wireframe distinct"
+        $counts = @([int]$summary.Groups[1].Value, [int]$summary.Groups[2].Value,
+                    [int]$summary.Groups[3].Value, [int]$summary.Groups[4].Value)
+        $autoTriangles = [int]$summary.Groups[5].Value
+        $stitched = [int]$summary.Groups[6].Value
+        $gradient = [int]$summary.Groups[7].Value
+
+        if (($counts[0] + $counts[1] + $counts[2] + $counts[3]) -ne 64) {
+          Stop-WithTrace ("auto-LOD distributed {0} patches, not the 64 the ground has" -f ($counts[0] + $counts[1] + $counts[2] + $counts[3])) $auto.Trace
+        }
+        $used = @($counts | Where-Object { $_ -gt 0 }).Count
+        if ($used -lt 2) {
+          Stop-WithTrace ("auto-LOD put all 64 patches at one level ({0}) - the distance rule decided nothing" -f ($counts -join ':')) $auto.Trace
+        }
+        if ($stitched -le 0) {
+          Stop-WithTrace ("auto-LOD reported mixed levels ({0}) but no stitched edge - the seam mask is not following the table" -f ($counts -join ':')) $auto.Trace
+        }
+        if ($gradient -ne 1) {
+          Stop-WithTrace ("the largest neighbour step is {0}, not 1: a 2:1 seam is the most one midpoint per odd vertex closes" -f $gradient) $auto.Trace
+        }
+        $implied = (512 * $counts[0]) + (128 * $counts[1]) + (32 * $counts[2]) + (8 * $counts[3])
+        if ($autoTriangles -ne $implied) {
+          Stop-WithTrace ("the triangle count ({0}) does not match the distribution {1} (implied {2})" -f $autoTriangles, ($counts -join ':'), $implied) $auto.Trace
+        }
+        if ($auto.Trace -notmatch 'Terrain 8x8 auto') {
+          Stop-WithTrace 'the telemetry title does not name the auto-LOD summary' $auto.Trace
+        }
+        $autoDrawn = Get-Coverage $auto.Trace
+        if ($autoDrawn -le 0) {
+          Stop-WithTrace "the auto-LOD run drew nothing" $auto.Trace
+        }
+
+        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}" -f `
+          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient)
+
+        Write-Host "terrain OK: four pinned levels, each reporting its own triangles, wireframe distinct, auto-LOD mixed and stitched with no seam deeper than one level"
 
     # DRED in a build that does not arm it by default.
     #

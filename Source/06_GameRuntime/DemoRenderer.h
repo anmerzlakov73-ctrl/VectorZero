@@ -125,14 +125,18 @@ namespace VZ
         u32 TerrainVertexCount() const noexcept { return m_Scene.TerrainVertexCount(); }
         void SetWorldDrawn(bool drawn) noexcept { m_Scene.SetWorldDrawn(drawn); }
         bool WorldDrawn() const noexcept { return m_Scene.WorldDrawn(); }
+        // '1'..'4' pin a level, 'L' returns to auto.
         bool SetTerrainLod(VZ::u32 lod) noexcept { return m_Scene.SetTerrainLod(lod); }
-        VZ::u32 TerrainLod() const noexcept { return m_Scene.TerrainLod(); }
-        VZ::u32 TerrainGridResolution() const noexcept { return m_Scene.TerrainGridResolution(); }
-        VZ::u32 TerrainCellSizeMetres() const noexcept { return m_Scene.TerrainCellSizeMetres(); }
+        void SetTerrainAutoLod(bool autoLod) noexcept { m_Scene.SetTerrainAutoLod(autoLod); }
+        bool TerrainAutoLod() const noexcept { return m_Scene.TerrainAutoLod(); }
+        VZ::u32 TerrainPinnedLod() const noexcept { return m_Scene.TerrainPinnedLod(); }
+        VZ::u32 TerrainPatchCountAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainPatchCountAtLod(lod); }
+        VZ::u32 TerrainStitchedEdgeCount() const noexcept { return m_Scene.TerrainStitchedEdgeCount(); }
+        VZ::u32 TerrainMaxNeighbourGradient() const noexcept { return m_Scene.TerrainMaxNeighbourGradient(); }
         VZ::u32 TerrainTriangleCount() const noexcept { return m_Scene.TerrainTriangleCount(); }
-        VZ::u32 TerrainLodSummary(wchar_t* buffer, VZ::u32 capacity) const noexcept
+        VZ::u32 TerrainSummary(wchar_t* buffer, VZ::u32 capacity) const noexcept
         {
-            return m_Scene.TerrainLodSummary(buffer, capacity);
+            return m_Scene.TerrainSummary(buffer, capacity);
         }
         bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
         void SetCullFrozen(bool frozen) noexcept { m_Scene.SetCullFrozen(frozen); }

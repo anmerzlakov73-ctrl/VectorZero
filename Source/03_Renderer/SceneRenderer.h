@@ -477,19 +477,24 @@ namespace VZ
 
         // ---- terrain levels of detail (see TerrainPass.h) -----------------------
         //
-        // '1'..'4' pick LOD 0..3. The patch keeps its 256 m and changes its grid, so
-        // this only changes two root constants and the draw's vertex count - no PSO is
-        // rebuilt, no resource is touched.
+        // Auto is the default: every frame the CPU picks a level per patch from the
+        // distance between the camera and the patch centre and stitches the seams.
+        // '1'..'4' pin one level over the whole ground, 'L' goes back to auto. Neither a
+        // level nor a mode rebuilds a PSO or touches a resource: the patch table is CPU
+        // state and the per-patch draw reads it.
         bool SetTerrainLod(u32 lod) noexcept { return m_Terrain.SetLod(lod); }
-        u32 TerrainLod() const noexcept { return m_Terrain.Lod(); }
-        u32 TerrainGridResolution() const noexcept { return m_Terrain.GridResolution(); }
-        u32 TerrainCellSizeMetres() const noexcept { return m_Terrain.CellSizeMetres(); }
+        void SetTerrainAutoLod(bool autoLod) noexcept { m_Terrain.SetAutoLod(autoLod); }
+        bool TerrainAutoLod() const noexcept { return m_Terrain.AutoLod(); }
+        u32 TerrainPinnedLod() const noexcept { return m_Terrain.PinnedLod(); }
+        u32 TerrainPatchCountAtLod(u32 lod) const noexcept { return m_Terrain.PatchCountAtLod(lod); }
+        u32 TerrainStitchedEdgeCount() const noexcept { return m_Terrain.StitchedEdgeCount(); }
+        u32 TerrainMaxNeighbourGradient() const noexcept { return m_Terrain.MaxNeighbourGradient(); }
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
 
-        // "LOD 0 (128 x 128 quads of 2 m, 98304 vertices, 32768 triangles)" - one
-        // formatter for the init line and for every level change, so the trace cannot
-        // describe two different grids for the same state. Returns the length written.
-        u32 TerrainLodSummary(wchar_t* buffer, u32 capacity) const noexcept;
+        // "8x8 auto (0:14 1:50 2:0 3:0) 13568 tris" or "8x8 LOD 2 fixed 2048 tris" - one
+        // formatter for the title and for the trace, so the two cannot describe different
+        // decisions for the same frame. Returns the length written.
+        u32 TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept;
 
         // Asks the next RecordFrame() to copy the counter into a readback buffer.
         void RequestStats() noexcept { m_StatsRequested = true; }

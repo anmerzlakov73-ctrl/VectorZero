@@ -437,21 +437,24 @@ namespace VZ
         }
 
         {
-            // The grid the pass just built, in the trace: 128 quads of 2 m is 256 m of
-            // ground and 98 304 vertices, and CI reads this line to prove the terrain
-            // path came up at all. Every number comes from TerrainPass through
-            // TerrainLodSummary - the same formatter a level change prints - so the
-            // trace cannot describe the grid one way here and another way on a '2'.
-            wchar_t summary[160] = {};
-            (void)TerrainLodSummary(summary, 160);
-
+            // The structure the pass just built, in the trace. The numbers here are the
+            // static ones (how the ground is split, what a patch is); which level each
+            // patch ended up at is decided per frame from the camera, and the first frame
+            // prints that from the runtime, where the camera exists.
             wchar_t line[224] = {};
             wchar_t* out = line;
             wchar_t* end = line + 223;
             out = AppendWideText(out, end, L"  terrain: ");
-            out = AppendWideText(out, end, summary);
+            out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
+            out = AppendWideText(out, end, L" x ");
+            out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
+            out = AppendWideText(out, end, L" patches of ");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kPatchMetres));
+            out = AppendWideText(out, end, L" m (");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kTerrainMetres));
+            out = AppendWideText(out, end, L" m of ground), auto-LOD, stitched seams");
             out = AppendWideText(out, end,
-                                 L", solid and wireframe PSOs ready (G toggles, 1..4 pick the level)\n");
+                                 L"; solid and wireframe PSOs ready (G toggles, 1..4 pin a level, L returns to auto)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -2061,6 +2064,10 @@ namespace VZ
             const Vec3d& eye = camera.WorldPosition();
             const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
                                             static_cast<f32>(eye.z) };
+            // The LOD decision happens here, once per frame, before the draw is
+            // recorded: distance, gradient limit, stitch masks. It reads only the camera,
+            // which is why it cannot disagree with the picture it is about to produce.
+            m_Terrain.UpdateLods(cameraPosition);
             TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
 
             if (!m_Terrain.Record(commandList, terrainConstants.Gpu))
@@ -2169,25 +2176,39 @@ namespace VZ
         m_UploadRing.EndFrame(fenceValueForCurrentFrame);
     }
 
-    u32 SceneRenderer::TerrainLodSummary(wchar_t* buffer, u32 capacity) const noexcept
+    u32 SceneRenderer::TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept
     {
         if ((buffer == nullptr) || (capacity == 0u)) return 0u;
 
         wchar_t* out = buffer;
         wchar_t* end = buffer + capacity - 1;
-        out = AppendWideText(out, end, L"LOD ");
-        out = AppendWideNumber(out, end, m_Terrain.Lod());
-        out = AppendWideText(out, end, L" (");
-        out = AppendWideNumber(out, end, m_Terrain.GridResolution());
-        out = AppendWideText(out, end, L" x ");
-        out = AppendWideNumber(out, end, m_Terrain.GridResolution());
-        out = AppendWideText(out, end, L" quads of ");
-        out = AppendWideNumber(out, end, m_Terrain.CellSizeMetres());
-        out = AppendWideText(out, end, L" m, ");
-        out = AppendWideNumber(out, end, m_Terrain.VertexCount());
-        out = AppendWideText(out, end, L" vertices, ");
+        out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
+        out = AppendWideText(out, end, L"x");
+        out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
+
+        if (m_Terrain.AutoLod())
+        {
+            // The distribution is the point of auto mode: if every patch were at the same
+            // level, the camera would not be deciding anything.
+            out = AppendWideText(out, end, L" auto (");
+            for (u32 lod = 0; lod < TerrainPass::kLodCount; ++lod)
+            {
+                if (lod != 0u) out = AppendWideText(out, end, L" ");
+                out = AppendWideNumber(out, end, lod);
+                out = AppendWideText(out, end, L":");
+                out = AppendWideNumber(out, end, m_Terrain.PatchCountAtLod(lod));
+            }
+            out = AppendWideText(out, end, L") ");
+        }
+        else
+        {
+            out = AppendWideText(out, end, L" LOD ");
+            out = AppendWideNumber(out, end, m_Terrain.PinnedLod());
+            out = AppendWideText(out, end, L" fixed ");
+        }
+
         out = AppendWideNumber(out, end, m_Terrain.TriangleCount());
-        out = AppendWideText(out, end, L" triangles)");
+        out = AppendWideText(out, end, L" tris");
         return static_cast<u32>(out - buffer);
     }
 
