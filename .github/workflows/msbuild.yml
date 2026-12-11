@@ -1259,6 +1259,66 @@ jobs:
         }
         Write-Host "terrain OK: the wireframe PSO drew a frame, exit 0"
 
+    # The LOD rule as a hard check: no device, no window, no frame.
+    #
+    # "The ground under the camera is coarse" is arithmetic, not a picture, so the binary
+    # answers it with an exit code. --terrain-lod-test builds a pass, hands it a camera 2 m
+    # above the surface at (100, 100) - low, far from the origin, near the north-east
+    # corner - and requires the patch under it and the ones around it to be LOD 0 while the
+    # patch at the opposite corner is LOD 3. The second viewpoint sits inside the field,
+    # where all nine patches of the 3 x 3 block exist, so the "the camera and its eight
+    # neighbours are LOD 0" promise is checked in full and not only in its corner form.
+    - name: Run terrain LOD regression (--terrain-lod-test, no device)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-lod-test-${{ matrix.configuration }}-trace.log"
+        if (Test-Path $traceFile) { Remove-Item $traceFile -Force }
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--terrain-lod-test' -PassThru `
+          -RedirectStandardOutput "terrain-lod-test-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "terrain-lod-test-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(60000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          Write-Host "::error::--terrain-lod-test did not finish within 60 s (it needs no device, so it cannot be waiting on one)"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($process.ExitCode -ne 0) {
+          Write-Host "::error::--terrain-lod-test exited with code $($process.ExitCode) (65 = a check failed). trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'terrain-lod-test: passed') {
+          Write-Host "::error::--terrain-lod-test did not reach its summary. trace: $trace"
+          exit 1
+        }
+        # Named expectations, not just the summary: a run that passes the summary but prints
+        # a different patch or level is a run whose test no longer tests this rule.
+        if ($trace -notmatch 'patch 63 under the camera is LOD 0') {
+          Write-Host "::error::the patch under the camera is not reported as LOD 0. trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'patch 0 at the far corner is LOD 3') {
+          Write-Host "::error::the patch at the opposite corner is not reported as LOD 3. trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch '9 patch[(]es[)] around it, worst is patch [0-9]+ at LOD 0') {
+          Write-Host "::error::the 3 x 3 block around the in-field camera is not all LOD 0. trace: $trace"
+          exit 1
+        }
+
+        Write-Host "terrain LOD regression OK: the patch under the camera and its block are LOD 0, the opposite corner is LOD 3"
+
     # The terrain: 8 x 8 patches of 32 m, each at its own level of detail, seams stitched.
     #
     # The cube draws are off by default now, so a plain --smoke run *is* the ground: no
@@ -1428,8 +1488,8 @@ jobs:
         }
 
         # The bands the decision uses, quoted from the pass at startup.
-        if ($auto.Trace -notmatch 'terrain: LOD bands 45/90/150 m [(]camera to patch centre height[)], LOD 3 beyond') {
-          Stop-WithTrace 'the terrain did not report its LOD bands (expected ''terrain: LOD bands 45/90/150 m (camera to patch centre height), LOD 3 beyond'')' $auto.Trace
+        if ($auto.Trace -notmatch 'terrain: LOD bands 70/140/210 m [(]camera to patch centre height[)], LOD 3 beyond') {
+          Stop-WithTrace 'the terrain did not report its LOD bands (expected ''terrain: LOD bands 70/140/210 m (camera to patch centre height), LOD 3 beyond'')' $auto.Trace
         }
 
         # The measurement behind the decision: the nearest patch centre is inside the first
@@ -1442,7 +1502,7 @@ jobs:
         }
         $nearDistance = [double]$near.Groups[1].Value
         $nearHeight = [double]$near.Groups[2].Value
-        if ($nearDistance -ge 45.0) {
+        if ($nearDistance -ge 70.0) {
           Stop-WithTrace ("the nearest patch centre is {0} m away - the camera is not standing on the ground, so this run cannot show LOD 0 next to the other levels" -f $nearDistance) $auto.Trace
         }
         if ([math]::Abs($nearHeight) -lt 0.05) {
