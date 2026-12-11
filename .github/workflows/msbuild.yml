@@ -1275,12 +1275,15 @@ jobs:
     # filled one - identical numbers would mean the fill mode never reached the rasterizer
     # and 'G' is a no-op.
     #
-    # The sixth run is the default one - auto-LOD, nothing pinned. It has to report a
-    # mixed distribution (the distance rule decided something), stitching that is not zero
-    # (the mixed levels actually meet), a largest neighbour step of exactly 1 (no seam is
-    # deeper than the one midpoint per odd vertex the vertex shader can close), and a
-    # triangle total that its own distribution adds up to. Those four are the seam
-    # invariant stated as numbers; the picture is the user's check.
+    # The sixth run is the default one - auto-LOD, nothing pinned, seen from a camera that
+    # stands on the ground at the south edge. The bands are 45/90/150 m and the ground is
+    # 256 m across, so that frame has to hold *all four* levels at once: LOD 0 under the
+    # camera, LOD 1 and 2 across the middle of the field, LOD 3 on the far edge. It also
+    # has to report stitching that is not zero (the mixed levels actually meet), a largest
+    # neighbour step of exactly 1 (no seam is deeper than the one midpoint per odd vertex
+    # the vertex shader can close), a triangle total that its own distribution adds up to,
+    # and the height of the nearest patch centre - non-zero, because the distance is
+    # measured to the ground the shader draws and not to a plane at y = 0.
     - name: 'Run smoke test (terrain: four pinned levels, auto-LOD seams, wireframe)'
       if: success()
       shell: pwsh
@@ -1409,9 +1412,44 @@ jobs:
         if (($counts[0] + $counts[1] + $counts[2] + $counts[3]) -ne 64) {
           Stop-WithTrace ("auto-LOD distributed {0} patches, not the 64 the ground has" -f ($counts[0] + $counts[1] + $counts[2] + $counts[3])) $auto.Trace
         }
+        # All four levels at once, from a camera standing on the ground at the south edge:
+        # the bands are 45/90/150 m, the ground is 256 m across, so the near patches must
+        # land in LOD 0, the middle of the field in LOD 1 and 2, and the far edge in LOD 3.
+        # Fewer than four non-empty levels means either the bands or the distance rule went
+        # back to "everything on one level", which is the state this change removed.
         $used = @($counts | Where-Object { $_ -gt 0 }).Count
-        if ($used -lt 2) {
-          Stop-WithTrace ("auto-LOD put all 64 patches at one level ({0}) - the distance rule decided nothing" -f ($counts -join ':')) $auto.Trace
+        if ($used -lt 4) {
+          Stop-WithTrace ("auto-LOD produced {0} non-empty level(s) ({1}) - the low camera on the edge of the ground must see all four" -f $used, ($counts -join ':')) $auto.Trace
+        }
+        foreach ($index in 0..3) {
+          if ($counts[$index] -le 0) {
+            Stop-WithTrace ("auto-LOD left LOD {0} empty ({1}) - the bands do not reach it from this camera" -f $index, ($counts -join ':')) $auto.Trace
+          }
+        }
+
+        # The bands the decision uses, quoted from the pass at startup.
+        if ($auto.Trace -notmatch 'terrain: LOD bands 45/90/150 m [(]camera to patch centre height[)], LOD 3 beyond') {
+          Stop-WithTrace 'the terrain did not report its LOD bands (expected ''terrain: LOD bands 45/90/150 m (camera to patch centre height), LOD 3 beyond'')' $auto.Trace
+        }
+
+        # The measurement behind the decision: the nearest patch centre is inside the first
+        # band, and that centre is a point on the ground and not on the y = 0 plane. A build
+        # that measured to a flat plane would report 0.0 here and would be measuring a
+        # distance the picture does not have - which is the bug this line exists to catch.
+        $near = [regex]::Match($auto.Trace, 'nearest ([0-9]+[.][0-9]+) m to a (-?[0-9]+[.][0-9]+) m centre')
+        if (-not $near.Success) {
+          Stop-WithTrace 'the terrain run did not report its nearest patch centre (expected ''| nearest N.N m to a H.H m centre'')' $auto.Trace
+        }
+        $nearDistance = [double]$near.Groups[1].Value
+        $nearHeight = [double]$near.Groups[2].Value
+        if ($nearDistance -ge 45.0) {
+          Stop-WithTrace ("the nearest patch centre is {0} m away - the camera is not standing on the ground, so this run cannot show LOD 0 next to the other levels" -f $nearDistance) $auto.Trace
+        }
+        if ([math]::Abs($nearHeight) -lt 0.05) {
+          Stop-WithTrace ("the nearest patch centre reports a height of {0} m: the LOD distance is not being measured to the terrain surface" -f $nearHeight) $auto.Trace
+        }
+        if ([math]::Abs($nearHeight) -gt 5.7) {
+          Stop-WithTrace ("the nearest patch centre reports a height of {0} m, outside the wave's +-5.6 m: the CPU height field does not match the shader's" -f $nearHeight) $auto.Trace
         }
         if ($stitched -le 0) {
           Stop-WithTrace ("auto-LOD reported mixed levels ({0}) but no stitched edge - the seam mask is not following the table" -f ($counts -join ':')) $auto.Trace
@@ -1431,10 +1469,10 @@ jobs:
           Stop-WithTrace "the auto-LOD run drew nothing" $auto.Trace
         }
 
-        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}" -f `
-          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient)
+        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}, nearest centre {9} m at {10} m" -f `
+          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient, $nearDistance, $nearHeight)
 
-        Write-Host "terrain OK: four pinned levels, each reporting its own triangles, wireframe distinct, auto-LOD mixed and stitched with no seam deeper than one level"
+        Write-Host "terrain OK: four pinned levels, each reporting its own triangles, wireframe distinct, auto-LOD reaching all four levels at once with stitched seams"
 
     # DRED in a build that does not arm it by default.
     #

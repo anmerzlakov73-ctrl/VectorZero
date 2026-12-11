@@ -459,6 +459,26 @@ namespace VZ
             VZ::StartupTrace::Write(line);
         }
 
+        {
+            // The bands the distance rule uses, quoted from the pass itself so the trace
+            // cannot disagree with the decision. The last band ends inside the ground, so
+            // a camera anywhere on it can reach LOD 3 without leaving the ground: that is
+            // what lets one frame hold all four levels.
+            wchar_t line[224] = {};
+            wchar_t* out = line;
+            wchar_t* end = line + 223;
+            out = AppendWideText(out, end, L"  terrain: LOD bands ");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodDistanceMetres(0u)));
+            out = AppendWideText(out, end, L"/");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodDistanceMetres(1u)));
+            out = AppendWideText(out, end, L"/");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodDistanceMetres(2u)));
+            out = AppendWideText(out, end,
+                                 L" m (camera to patch centre height), LOD 3 beyond, one level per patch\n");
+            (void)out;
+            VZ::StartupTrace::Write(line);
+        }
+
         // ---- bindless slots ---------------------------------------------------
         // The cube and the object array get their descriptors here. The visible
         // list cannot: the buffer does not exist until stage 60, so its descriptor

@@ -121,12 +121,21 @@ namespace VZ
         // How many patch edges one stitch mask can name.
         constexpr u32 kStitchDirections = 4u;
 
-        // How far one cell may be from the camera, measured in cells: a patch is drawn at
-        // level l while its centre is closer than `LodCellSize(l) * kLodErrorRatio`, i.e.
-        // within 256 m at LOD 0, 512 m at LOD 1 and 1 km at LOD 2, LOD 3 beyond. Because
-        // the cell size doubles per level, the threshold doubles with it and every rung of
-        // the ladder is reached at the same apparent size of one cell on screen.
-        constexpr f32 kLodErrorRatio = 128.0f;
+        // The distance bands, in metres from the camera to a patch's centre: LOD 0 inside
+        // 45 m, LOD 1 to 90 m, LOD 2 to 150 m, LOD 3 beyond. They are deliberately short
+        // next to the 256 m of ground - a band has to be narrower than the ground is wide
+        // for one frame to hold several levels at once, which is the only way the seam
+        // between two of them can be looked at in a still picture. The ladder does not
+        // double any more: the cell does, but the bands are the thing being tuned, and an
+        // explicit table says what the rule is instead of hiding it in a ratio.
+        constexpr f32 kLodDistanceMetres[kLodCount - 1u] = { 45.0f, 90.0f, 150.0f };
+
+        // The far end of `lod`'s band: the distance at which a patch stops being drawn at
+        // that level. Clamped rather than asserted, because the caller walks lod + 1.
+        constexpr f32 LodDistanceMetres(u32 lod) noexcept
+        {
+            return kLodDistanceMetres[(lod < (kLodCount - 1u)) ? lod : (kLodCount - 2u)];
+        }
 
         constexpr f32 LodCellSize(u32 lod) noexcept
         {
@@ -186,6 +195,10 @@ namespace VZ
         // the patch does not. If that ever stops holding, midpoint morphing stops being
         // enough and the seam needs a different rule - so it is checked here.
         static_assert((LodQuadsPerPatch(0u) % 2u) == 0u, "even edge: no corner is ever a T-junction");
+        static_assert(kLodDistanceMetres[0] < kLodDistanceMetres[1], "the bands must grow");
+        static_assert(kLodDistanceMetres[1] < kLodDistanceMetres[2], "the bands must grow");
+        static_assert(kLodDistanceMetres[2] < kTerrainMetres,
+                      "the last band must end inside the ground, or no camera in it could ever reach LOD 3");
         static_assert(LodQuadsPerPatch(1u) * 2u == LodQuadsPerPatch(0u),
                       "one level up skips every other vertex");
         static_assert(LodQuadsPerPatch(2u) * 2u == LodQuadsPerPatch(1u),
@@ -236,6 +249,13 @@ namespace VZ
         static_assert(sizeof(FrameConstants) == (64u + 16u + 16u + 16u),
                       "FrameConstants must match TerrainFrame in Terrain.vs.hlsl");
 
+        // The bands the distance rule uses, re-exported so the trace and the CI can quote
+        // the thresholds the decision actually uses instead of a copy of them.
+        static constexpr f32 LodDistanceMetres(u32 lod) noexcept
+        {
+            return TerrainDetail::LodDistanceMetres(lod);
+        }
+
         // The ground's colour: matte olive, dark enough that the cube palette still
         // reads against it and bright enough to be obvious against the clear colour.
         static constexpr f32 kBaseColor[3] = { 0.30f, 0.34f, 0.21f };
@@ -247,6 +267,14 @@ namespace VZ
         static constexpr f32 kFrequencyX = 0.055f;      // 2*pi/0.055 ~ 114 m
         static constexpr f32 kFrequencyZ = 0.043f;      // 2*pi/0.043 ~ 146 m
         static constexpr f32 kDiagonalAmplitude = 1.2f;
+
+        // The shader's TerrainHeight(), term for term (see Terrain.vs.hlsl). The LOD
+        // decision has to measure to the ground that is about to be drawn, not to a plane
+        // at y = 0: these hills are up to 5.6 m high, the camera in the ground view is
+        // 6 m up, and the shortest band is 45 m - so "flat" is a band's worth of error at
+        // the near end of the ladder. Two callers, one formula: if this and the shader
+        // ever disagree, the patch under the camera changes level without moving.
+        static f32 TerrainHeightAt(f32 x, f32 z) noexcept;
 
         TerrainPass() noexcept = default;
         ~TerrainPass() noexcept { Shutdown(); }
@@ -316,6 +344,13 @@ namespace VZ
         // number is reported (and asserted in CI) rather than assumed.
         u32 MaxNeighbourGradient() const noexcept { return m_MaxGradient; }
 
+        // The measurement behind the decision, in metres: how far the nearest patch's
+        // centre was from the camera in 3D, and how high above y = 0 that centre is. The
+        // pair is what makes the rule checkable from outside - a build that forgot the
+        // terrain height and measured to a flat plane cannot report a non-zero centre.
+        f32 NearestPatchDistance() const noexcept { return m_NearestDistance; }
+        f32 NearestPatchCentreHeight() const noexcept { return m_NearestHeight; }
+
         // Fills a caller-provided ring allocation with one frame's b1 block. Static
         // because the memory is the caller's: the ring belongs to SceneRenderer, and
         // a pass that owned a fence-free pointer into it would be a lifetime bug
@@ -366,6 +401,8 @@ namespace VZ
         u32 m_TrianglesDrawn = 0;
         u32 m_StitchedEdges = 0;
         u32 m_MaxGradient = 0;
+        f32 m_NearestDistance = 0.0f;
+        f32 m_NearestHeight = 0.0f;
 
         long m_LastResult = 0;
     };

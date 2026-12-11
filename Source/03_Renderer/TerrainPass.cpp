@@ -2,6 +2,7 @@
 
 #if defined(_MSC_VER)
 #include <windows.h>        // HRESULT/E_FAIL, and the same order PipelineState.cpp uses
+#include <cmath>            // sinf/cosf: the CPU copy of the shader's height field
 #endif
 
 #pragma comment(lib, "d3d12.lib")
@@ -116,6 +117,8 @@ namespace VZ
             m_PatchLod[index] = 0u;
             m_PatchStitch[index] = 0u;
         }
+        m_NearestDistance = 0.0f;
+        m_NearestHeight = 0.0f;
         RefreshCounters();
         m_LastResult = 0;
     }
@@ -124,10 +127,10 @@ namespace VZ
     //
     // Three passes, each of them cheap enough to run per frame:
     //
-    //   1. distance: level = how many times the LOD 0 reach has to double before it
-    //      covers the distance from the camera to the patch centre. The reach is
-    //      kLodErrorRatio cells of that level, so because the cell doubles per level the
-    //      transition happens at the same apparent error all the way down the ladder;
+    //   1. distance: level = the first band in kLodDistanceMetres (45/90/150 m) that
+    //      still covers the 3D distance from the camera to the patch centre - and the
+    //      centre is a point on the ground, at the height the shader's wave gives it,
+    //      not a point on the y = 0 plane;
     //   2. gradient: a neighbour may be at most one level away (see the stitch rule), so
     //      a patch is refined until `lod <= min(neighbour) + 1` holds everywhere. The
     //      update only ever *lowers* a level number - it refines, never coarsens - so it
@@ -171,6 +174,14 @@ namespace VZ
         }
     }
 
+    f32 TerrainPass::TerrainHeightAt(f32 x, f32 z) noexcept
+    {
+        // Mirrors TerrainHeight() in Terrain.vs.hlsl:
+        //   amplitude * sin(x * fx) * cos(z * fz) + diagonal * sin((x + z) * 2 * fx)
+        return (kAmplitude * std::sin(x * kFrequencyX) * std::cos(z * kFrequencyZ)) +
+               (kDiagonalAmplitude * std::sin((x + z) * (kFrequencyX * 2.0f)));
+    }
+
     void TerrainPass::UpdateLods(const f32 cameraPosition[3]) noexcept
     {
         if (!m_AutoLod)
@@ -185,32 +196,53 @@ namespace VZ
             // No camera, no distance: the finest level everywhere is the honest default -
             // it is what the ground looks like when nothing has been decided yet.
             for (u32 index = 0; index < kPatchCount; ++index) m_PatchLod[index] = 0u;
+            m_NearestDistance = 0.0f;
+            m_NearestHeight = 0.0f;
             ComputeStitchMasks();
             RefreshCounters();
             return;
         }
 
-        // 1. Distance to the patch centre, in 3D: the camera is usually above the ground,
-        //    and a level chosen from the horizontal distance alone would refine the patch
-        //    under a camera that is 400 m up.
+        // 1. Distance from the camera to the patch centre, in 3D and *to the ground*: the
+        //    centre's height comes from the same analytic wave the shader displaces the
+        //    patch with, so the rule measures to the surface that will be drawn. Hills of
+        //    +-5.6 m against a 6 m camera and a 45 m first band make that worth doing:
+        //    measuring to y = 0 would understate or overstate the distance by up to a
+        //    fifth of the shortest band.
+        f32 nearestDistance = 0.0f;
+        f32 nearestHeight = 0.0f;
         for (u32 index = 0; index < kPatchCount; ++index)
         {
-            const f32 dx = TerrainDetail::PatchCentreX(index) - cameraPosition[0];
-            const f32 dy = -cameraPosition[1];
-            const f32 dz = TerrainDetail::PatchCentreZ(index) - cameraPosition[2];
+            const f32 centreX = TerrainDetail::PatchCentreX(index);
+            const f32 centreZ = TerrainDetail::PatchCentreZ(index);
+            const f32 centreY = TerrainHeightAt(centreX, centreZ);
+
+            const f32 dx = centreX - cameraPosition[0];
+            const f32 dy = centreY - cameraPosition[1];
+            const f32 dz = centreZ - cameraPosition[2];
             const f32 distanceSquared = (dx * dx) + (dy * dy) + (dz * dz);
 
             // Compared squared: the decision is a threshold, so a square root per patch
-            // would buy nothing at all.
+            // would buy nothing at all. The bands are walked in order, so a coarse level
+            // can never be chosen ahead of the band that covers it.
             u32 lod = 0u;
-            f32 threshold = TerrainDetail::LodCellSize(0u) * TerrainDetail::kLodErrorRatio;
-            while (((lod + 1u) < kLodCount) && (distanceSquared >= (threshold * threshold)))
+            while ((lod + 1u) < kLodCount)
             {
+                const f32 band = TerrainDetail::LodDistanceMetres(lod);
+                if (distanceSquared < (band * band)) break;
                 ++lod;
-                threshold *= 2.0f;
             }
             m_PatchLod[index] = static_cast<u8>(lod);
+
+            const f32 distance = std::sqrt(distanceSquared);
+            if ((index == 0u) || (distance < nearestDistance))
+            {
+                nearestDistance = distance;
+                nearestHeight = centreY;
+            }
         }
+        m_NearestDistance = nearestDistance;
+        m_NearestHeight = nearestHeight;
 
         // 2. Gradient limit: at most one level between neighbours. kLodCount passes are
         //    enough because each pass can only lower a level by the difference the
