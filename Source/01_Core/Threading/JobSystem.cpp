@@ -9,7 +9,18 @@
 
 //
 // JobSystem.cpp - Win32 worker pool over a lock-free MPMC queue.
-// No STL containers: a raw handle array and a heap-allocated ring buffer.
+//
+// No STL containers and - the point of this file - no heap. The pool used to
+// come up with `new LockFreeQueue<Job>(4096)` and `new HANDLE[threadCount]`, two
+// allocations taken at startup, before the window and the device existed. They
+// were the only `operator new` calls in the whole runtime, which made them the
+// only thing in the tree that could throw std::bad_alloc; under /EHsc-_ (no
+// exception handling) an escaping bad_alloc is a terminate(), so an allocator
+// that refuses a 256 KiB block - an antivirus or EDR hook, a constrained commit
+// limit, a machine whose heap is already fragmented - showed up as "the program
+// crashes at startup" with no trace and no exit code. Both allocations are now
+// static storage: the pool either links or it does not, and it cannot fail to
+// start for want of memory.
 //
 
 namespace VZ
@@ -17,12 +28,18 @@ namespace VZ
     constexpr u32 kMaxThreads = 64;
     constexpr i32 kQueueCapacity = 4096;
 
-    // ---- Module state (no STL, raw globals, cache-line isolated) ----
-    static LockFreeQueue<Job>* s_Queue = nullptr;
-    static HANDLE*             s_Threads = nullptr;
-    static u32                 s_ThreadCount = 0;
-    VZ_CACHE_ALIGN static i32  s_Initialized = 0;
-    VZ_CACHE_ALIGN static i32  s_Shutdown = 0;
+    // ---- Module state (no STL, no heap, cache-line isolated) ----
+    using JobQueue = LockFreeQueue<Job>;
+
+    // 4096 cells of 64 bytes: 256 KiB of .bss, laid out by the linker instead of
+    // requested from the heap at startup.
+    alignas(64) JobQueue::Cell s_QueueCells[JobQueue::CapacityFor(kQueueCapacity)];
+    static JobQueue s_Queue(s_QueueCells, kQueueCapacity);
+
+    static HANDLE s_Threads[kMaxThreads] = {};
+    static u32    s_ThreadCount = 0;
+    VZ_CACHE_ALIGN static i32 s_Initialized = 0;
+    VZ_CACHE_ALIGN static i32 s_Shutdown = 0;
 
     // ---- JobCounter ----
     void JobCounter::Add(i32 n) noexcept        { AtomicFetchAdd(&Count, n); }
@@ -55,7 +72,7 @@ namespace VZ
         for (;;)
         {
             if (AtomicLoadAcquire(&s_Shutdown) != 0) break;
-            if (s_Queue && s_Queue->Dequeue(job))
+            if (s_Queue.Dequeue(job))
             {
                 if (job.Function) job.Function(job.Data);
                 if (job.Counter) job.Counter->Decrement();
@@ -93,35 +110,25 @@ namespace VZ
         if (threadCount > kMaxThreads) threadCount = kMaxThreads;
         if (threadCount == 0) threadCount = 1;
 
+        // The cells are static storage, so the only thing that can be wrong here is
+        // the block itself - checked rather than assumed, and it costs a comparison.
+        if (!s_Queue.IsValid()) return false;
+        s_Queue.Reset();
+
         AtomicStoreRelease(&s_Shutdown, 0);
 
-        s_Queue = new LockFreeQueue<Job>(kQueueCapacity);
-        if (!s_Queue) return false;
-
-        s_Threads = new HANDLE[threadCount];
-        if (!s_Threads)
-        {
-            delete s_Queue;
-            s_Queue = nullptr;
-            return false;
-        }
-
         u32 created = 0;
-        for (u32 i = 0; i < threadCount; ++i)
+        for (u32 i = 0; i < threadCount && created < kMaxThreads; ++i)
         {
             HANDLE h = CreateThread(nullptr, 0, &WorkerProc, nullptr, 0, nullptr);
             if (!h) break;
             s_Threads[created++] = h;
         }
 
-        if (created == 0)
-        {
-            delete[] s_Threads;
-            s_Threads = nullptr;
-            delete s_Queue;
-            s_Queue = nullptr;
-            return false;
-        }
+        // Nothing to undo on failure: no allocation was made, and every handle that
+        // was opened is in s_Threads. A pool with no workers is a failed start, not a
+        // half-initialised one.
+        if (created == 0) return false;
 
         s_ThreadCount = created;
         AtomicStoreRelease(&s_Initialized, 1);
@@ -134,25 +141,25 @@ namespace VZ
 
         AtomicStoreRelease(&s_Shutdown, 1);
 
-        if (s_Threads && s_ThreadCount > 0)
+        if (s_ThreadCount > 0)
         {
             WaitForMultipleObjects(static_cast<DWORD>(s_ThreadCount), s_Threads, TRUE, INFINITE);
-            for (u32 i = 0; i < s_ThreadCount; ++i) CloseHandle(s_Threads[i]);
-            delete[] s_Threads;
+            for (u32 i = 0; i < s_ThreadCount; ++i)
+            {
+                CloseHandle(s_Threads[i]);
+                s_Threads[i] = nullptr;
+            }
         }
-        s_Threads = nullptr;
         s_ThreadCount = 0;
 
-        delete s_Queue;
-        s_Queue = nullptr;
-
+        // The queue is static storage: nothing to free, only to leave re-armable.
         AtomicStoreRelease(&s_Initialized, 0);
     }
 
     bool JobSystem::Submit(const Job& job) noexcept
     {
-        if (AtomicLoadAcquire(&s_Initialized) == 0 || !s_Queue) return false;
-        return s_Queue->Enqueue(job);
+        if (AtomicLoadAcquire(&s_Initialized) == 0) return false;
+        return s_Queue.Enqueue(job);
     }
 
     bool JobSystem::IsInitialized() noexcept { return AtomicLoadAcquire(&s_Initialized) != 0; }

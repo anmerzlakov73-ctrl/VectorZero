@@ -115,6 +115,57 @@ jobs:
     # The same step runs automatically as a Pre-Build Event of 06_GameRuntime, so a
     # local build cooks too; here it is explicit so a shader error fails the job with
     # the compiler's own message before the C++ build starts.
+    # The runtime takes no heap. This is not a preference: `operator new` is the only
+    # thing in this tree that can throw std::bad_alloc, and a build without exception
+    # handling (/EHsc-_ plus _HAS_EXCEPTIONS=0) turns an escaping bad_alloc into a
+    # std::terminate() - a process that dies at startup with no trace and no exit code.
+    # The job system used to allocate its ring buffer and its handle array at startup
+    # (`new LockFreeQueue<Job>(4096)`, `new HANDLE[n]`), which made an allocator that
+    # refuses a block - an antivirus or EDR hook, a constrained commit limit - look like
+    # "06_GameRuntime.exe crashes on launch". Both are static storage now, and this step
+    # keeps it that way: the containers, the RHI, the renderer, the world and the entry
+    # point must not contain a single heap allocation or a dynamic container.
+    #
+    # Placement new is allowed (that is how the renderer and the world are built in arena
+    # memory) and so is the arena itself; 05_AssetCooker is a build-time tool and is not
+    # covered. Comment lines are skipped, because English prose says "a new chunk".
+    - name: Assert the runtime takes no heap (no new / malloc / STL containers)
+      if: success()
+      shell: pwsh
+      run: |
+        $root = $env:GITHUB_WORKSPACE
+        $dirs = @('Source/01_Core', 'Source/02_RHI', 'Source/03_Renderer', 'Source/04_World', 'Source/06_GameRuntime')
+
+        # new Type( / new Type[  -- placement new is `new (`, so it is not matched.
+        $heapNew = [regex]'(?<![A-Za-z0-9_])new\s+[A-Za-z_][A-Za-z0-9_:]*(<[^>]*>)?[\(\[]'
+        $heapC   = [regex]'(?<![A-Za-z0-9_])(malloc|calloc|realloc)\s*\('
+        $stl     = [regex]'#\s*include\s*<(vector|string|sstream|unordered_map|map|functional)>'
+        $comment = [regex]'^\s*(//|\*|/\*)'
+
+        $hits = New-Object System.Collections.Generic.List[string]
+        foreach ($dir in $dirs) {
+          $path = Join-Path $root $dir
+          if (-not (Test-Path $path)) { continue }
+          Get-ChildItem -Path $path -Recurse -Include *.cpp,*.h | ForEach-Object {
+            $file = $_
+            $line_no = 0
+            foreach ($line in [System.IO.File]::ReadAllLines($file.FullName)) {
+              $line_no++
+              if ($comment.IsMatch($line)) { continue }
+              if ($heapNew.IsMatch($line) -or $heapC.IsMatch($line) -or $stl.IsMatch($line)) {
+                $hits.Add("$($file.FullName.Substring($root.Length + 1))($line_no): $($line.Trim())")
+              }
+            }
+          }
+        }
+
+        if ($hits.Count -gt 0) {
+          foreach ($hit in $hits) { Write-Host "::error::heap allocation in the runtime: $hit" }
+          Write-Host "::error::the runtime must not allocate: use a static block, a stack buffer or the arena (placement new is fine)"
+          exit 1
+        }
+        Write-Host "runtime takes no heap: no new/malloc and no dynamic containers in 01_Core, 02_RHI, 03_Renderer, 04_World, 06_GameRuntime"
+
     - name: Cook shaders (05_AssetCooker, SM 6.0/6.6 -> DXIL)
       shell: pwsh
       run: |
