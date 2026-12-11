@@ -71,6 +71,67 @@ namespace VZ
     using f64 = double;
     using usize = std::size_t;
 
+    // ---- the levels of detail, as arithmetic ------------------------------------
+    //
+    // A namespace rather than members of TerrainPass: MSVC refuses to evaluate a
+    // constexpr member function of a class that is still incomplete (C2131), and the
+    // static_asserts below are exactly that - the class proving its own table. A free
+    // function in a complete namespace has no such problem, and the class re-exports
+    // the constants so callers still read them as TerrainPass::kQuadsPerSide.
+    //
+    //   LOD 0   128 x 128 quads of  2 m   98 304 vertices   32 768 triangles
+    //   LOD 1    64 x  64 quads of  4 m   24 576 vertices    8 192 triangles
+    //   LOD 2    32 x  32 quads of  8 m    6 144 vertices    2 048 triangles
+    //   LOD 3    16 x  16 quads of 16 m    1 536 vertices      512 triangles
+    //
+    // Every level is the same 256 m: LodQuads(lod) * LodCellSize(lod) == kPatchMetres,
+    // which is the invariant the whole idea rests on and what the asserts check.
+    namespace TerrainDetail
+    {
+        constexpr u32 kLodCount = 4u;
+        constexpr u32 kQuadsPerSide = 128u;         // LOD 0, quads along one axis
+        constexpr f32 kPatchMetres = 256.0f;        // the patch, at every level
+        constexpr f32 kHalfExtent = kPatchMetres * 0.5f;
+        constexpr u32 kVerticesPerQuad = 6u;        // two triangles, no index buffer
+
+        constexpr u32 LodQuads(u32 lod) noexcept
+        {
+            return (lod < kLodCount) ? (kQuadsPerSide >> lod) : kQuadsPerSide;
+        }
+        constexpr f32 LodCellSize(u32 lod) noexcept
+        {
+            return kPatchMetres / static_cast<f32>(LodQuads(lod));
+        }
+        constexpr u32 LodVertexCount(u32 lod) noexcept
+        {
+            return LodQuads(lod) * LodQuads(lod) * kVerticesPerQuad;
+        }
+        constexpr u32 LodTriangleCount(u32 lod) noexcept
+        {
+            return LodQuads(lod) * LodQuads(lod) * (kVerticesPerQuad / 2u);
+        }
+
+        static_assert(LodQuads(0u) == 128u, "LOD 0 is the reference grid");
+        static_assert(LodQuads(1u) == 64u, "each level halves the resolution");
+        static_assert(LodQuads(2u) == 32u, "each level halves the resolution");
+        static_assert(LodQuads(3u) == 16u, "LOD 3 is the coarsest grid");
+        static_assert(LodCellSize(0u) == 2.0f, "LOD 0 samples every 2 m");
+        static_assert(LodCellSize(1u) == 4.0f, "each level doubles the cell");
+        static_assert(LodCellSize(2u) == 8.0f, "each level doubles the cell");
+        static_assert(LodCellSize(3u) == 16.0f, "LOD 3 samples every 16 m");
+        static_assert(LodVertexCount(0u) == 98304u, "98 304 vertices at LOD 0");
+        static_assert(LodVertexCount(1u) == 24576u, "24 576 vertices at LOD 1");
+        static_assert(LodVertexCount(2u) == 6144u, "6 144 vertices at LOD 2");
+        static_assert(LodVertexCount(3u) == 1536u, "1 536 vertices at LOD 3");
+        static_assert(LodTriangleCount(0u) == 32768u, "32 768 triangles at LOD 0");
+        static_assert(LodTriangleCount(1u) == 8192u, "8 192 triangles at LOD 1");
+        static_assert(LodTriangleCount(2u) == 2048u, "2 048 triangles at LOD 2");
+        static_assert(LodTriangleCount(3u) == 512u, "512 triangles at LOD 3");
+        static_assert((static_cast<f32>(LodQuads(1u)) * LodCellSize(1u)) == kPatchMetres,
+                      "the patch keeps its 256 m when the level changes: the cell grows by "
+                      "exactly what the resolution loses");
+    }
+
     class TerrainPass
     {
     public:
@@ -90,43 +151,11 @@ namespace VZ
         // that. LOD 0 is the reference grid every earlier run measured; LOD 3 is the
         // same 256 m of ground at 16 m, which is where the shape of the wave falls
         // apart - and seeing that fall apart is the point of being able to switch.
-        static constexpr u32 kLodCount = 4u;
-        static constexpr u32 kQuadsPerSide = 128u;          // LOD 0, quads along one axis
-        static constexpr f32 kPatchMetres = 256.0f;         // the patch, at every level
-        static constexpr f32 kHalfExtent = kPatchMetres * 0.5f;
-        static constexpr u32 kVerticesPerQuad = 6u;         // two triangles, no index buffer
-
-        static constexpr u32 LodQuads(u32 lod) noexcept
-        {
-            return (lod < kLodCount) ? (kQuadsPerSide >> lod) : kQuadsPerSide;
-        }
-        static constexpr f32 LodCellSize(u32 lod) noexcept
-        {
-            return kPatchMetres / static_cast<f32>(LodQuads(lod));
-        }
-        static constexpr u32 LodVertexCount(u32 lod) noexcept
-        {
-            return LodQuads(lod) * LodQuads(lod) * kVerticesPerQuad;
-        }
-        static constexpr u32 LodTriangleCount(u32 lod) noexcept
-        {
-            return LodQuads(lod) * LodQuads(lod) * (kVerticesPerQuad / 2u);
-        }
-
-        static_assert(LodQuads(0u) == 128u, "LOD 0 is the reference grid");
-        static_assert(LodQuads(1u) == 64u, "each level halves the resolution");
-        static_assert(LodQuads(2u) == 32u, "each level halves the resolution");
-        static_assert(LodQuads(3u) == 16u, "LOD 3 is the coarsest grid");
-        static_assert(LodCellSize(0u) == 2.0f, "LOD 0 samples every 2 m");
-        static_assert(LodCellSize(1u) == 4.0f, "each level doubles the cell");
-        static_assert(LodCellSize(2u) == 8.0f, "each level doubles the cell");
-        static_assert(LodCellSize(3u) == 16.0f, "LOD 3 samples every 16 m");
-        static_assert(LodVertexCount(0u) == 98304u, "98 304 vertices at LOD 0");
-        static_assert(LodVertexCount(1u) == 24576u, "24 576 vertices at LOD 1");
-        static_assert(LodVertexCount(2u) == 6144u, "6 144 vertices at LOD 2");
-        static_assert(LodVertexCount(3u) == 1536u, "1 536 vertices at LOD 3");
-        static_assert(LodTriangleCount(0u) == 32768u, "32 768 triangles at LOD 0");
-        static_assert(LodTriangleCount(3u) == 512u, "512 triangles at LOD 3");
+        static constexpr u32 kLodCount = TerrainDetail::kLodCount;
+        static constexpr u32 kQuadsPerSide = TerrainDetail::kQuadsPerSide;
+        static constexpr f32 kPatchMetres = TerrainDetail::kPatchMetres;
+        static constexpr f32 kHalfExtent = TerrainDetail::kHalfExtent;
+        static constexpr u32 kVerticesPerQuad = TerrainDetail::kVerticesPerQuad;
 
         // b0: eight 32-bit values of grid description, mirrored by TerrainConstants in
         // Terrain.vs.hlsl. GridResolution is the quad count per side; it and CellSize
@@ -136,10 +165,10 @@ namespace VZ
 
         struct DrawConstants
         {
-            u32 GridResolution = kQuadsPerSide;     // 128 / 64 / 32 / 16 quads per side
-            u32 VertexCount = LodVertexCount(0u);   // 6 * GridResolution * GridResolution
-            u32 FillMode = 0u;                      // 0 solid, 1 wireframe
-            f32 CellSize = LodCellSize(0u);         // metres between neighbours
+            u32 GridResolution = kQuadsPerSide;                                 // 128/64/32/16
+            u32 VertexCount = TerrainDetail::LodVertexCount(0u);                // 6 * res * res
+            u32 FillMode = 0u;                                                  // 0 solid, 1 wireframe
+            f32 CellSize = TerrainDetail::LodCellSize(0u);                      // 2/4/8/16 m
             f32 HalfExtent = kHalfExtent;           // 128 m on both axes, at every level
             u32 Reserved0 = 0u;
             u32 Reserved1 = 0u;
@@ -217,11 +246,14 @@ namespace VZ
             return true;
         }
         u32 Lod() const noexcept { return m_Lod; }
-        u32 GridResolution() const noexcept { return LodQuads(m_Lod); }
-        f32 CellSize() const noexcept { return LodCellSize(m_Lod); }
-        u32 CellSizeMetres() const noexcept { return static_cast<u32>(LodCellSize(m_Lod) + 0.5f); }
-        u32 VertexCount() const noexcept { return LodVertexCount(m_Lod); }
-        u32 TriangleCount() const noexcept { return LodTriangleCount(m_Lod); }
+        u32 GridResolution() const noexcept { return TerrainDetail::LodQuads(m_Lod); }
+        f32 CellSize() const noexcept { return TerrainDetail::LodCellSize(m_Lod); }
+        u32 CellSizeMetres() const noexcept
+        {
+            return static_cast<u32>(TerrainDetail::LodCellSize(m_Lod) + 0.5f);
+        }
+        u32 VertexCount() const noexcept { return TerrainDetail::LodVertexCount(m_Lod); }
+        u32 TriangleCount() const noexcept { return TerrainDetail::LodTriangleCount(m_Lod); }
 
         // Fills a caller-provided ring allocation with one frame's b1 block. Static
         // because the memory is the caller's: the ring belongs to SceneRenderer, and
