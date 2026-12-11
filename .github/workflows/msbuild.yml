@@ -1268,6 +1268,13 @@ jobs:
     # patch at the opposite corner is LOD 3. The second viewpoint sits inside the field,
     # where all nine patches of the 3 x 3 block exist, so the "the camera and its eight
     # neighbours are LOD 0" promise is checked in full and not only in its corner form.
+    #
+    # Three of the checks are about the rule rather than about a viewpoint, because the
+    # report that produced them was about walking: the metric (standing on a patch measures
+    # 0 m from its edge), the index mapping (column -> X, row -> Z, and back), 497 steps of
+    # 0.5 m across the whole ground with the near field LOD 0 on every step, and a camera
+    # pacing +-1 m across a band, which the distance-only rule flips and the table with
+    # three metres of hysteresis does not.
     - name: Run terrain LOD regression (--terrain-lod-test, no device)
       if: success()
       shell: pwsh
@@ -1321,7 +1328,45 @@ jobs:
           exit 1
         }
 
-        Write-Host "terrain LOD regression OK: the patch under the camera and its block are LOD 0, the opposite corner is LOD 3"
+        # The metric itself: standing on a patch has to measure 0 m from its own edge. A
+        # rule that went back to a centre distance would report 16 m here and would fail,
+        # which is the difference between "the ground under me is fine today" and "the
+        # ground under me cannot be coarse".
+        if ($trace -notmatch 'the camera is 0[.]00 m from that patch.s own edge, in XZ') {
+          Write-Host "::error::the camera is not reported as 0 m from the patch it stands on - the distance is not measured to the patch rectangle. trace: $trace"
+          exit 1
+        }
+
+        # The index mapping, both ways: the LOD decision and the draw both read
+        # PatchOriginX/Z(index), and this is what proves that index -> (x, z) -> index
+        # round-trips instead of being mirrored about the diagonal.
+        if ($trace -notmatch 'terrain-lod-test: index map - 64 patches, column -> X and row -> Z, centre -> index, edge distance 0') {
+          Write-Host "::error::the index -> patch mapping does not round-trip. trace: $trace"
+          exit 1
+        }
+
+        # Walking the whole ground: the patch under the camera and its block are LOD 0 on
+        # every one of the 497 steps, and no patch ever jumps more than one level between
+        # two steps. This is the property the report was about, measured instead of watched.
+        if ($trace -notmatch 'walk - 497 steps of 0[.]5 m across the whole ground, camera 2 m up: 0 step[(]s[)] with the patch under the camera above LOD 0, 0 with its block above LOD 0, 0 jump[(]s[)] larger than one level, worst step 1') {
+          Write-Host "::error::walking the ground did not keep the near field at LOD 0, or something jumped a level. trace: $trace"
+          exit 1
+        }
+
+        # Hysteresis: a patch paced +-1 m across its band. The distance-only rule has to
+        # flip it on every step (or the scenario is not straddling the threshold and proves
+        # nothing), and the table the pass actually holds has to not move at all.
+        if ($trace -notmatch 'hysteresis - patch 32 paced [+][-]1 m across the 140 m band: distance alone would flip it ([0-9]+) time[(]s[)], the table changed 0 time[(]s[)] and stayed at LOD 1') {
+          Write-Host "::error::the hysteresis is not holding a patch steady across its band. trace: $trace"
+          exit 1
+        }
+        $distanceFlips = [int]$Matches[1]
+        if ($distanceFlips -lt 20) {
+          Write-Host "::error::the hysteresis scenario only straddled the band $distanceFlips time(s): it is not testing a threshold any more. trace: $trace"
+          exit 1
+        }
+
+        Write-Host "terrain LOD regression OK: the patch under the camera and its block are LOD 0 at 0 m from their own edges, the opposite corner is LOD 3, a walk over the whole ground never leaves the near field coarse or jumps a level, and a band cannot be paced into flicker"
 
     # The terrain: 8 x 8 patches of 32 m, each at its own level of detail, seams stitched.
     #
@@ -1340,14 +1385,16 @@ jobs:
     # and 'G' is a no-op.
     #
     # The sixth run is the default one - auto-LOD, nothing pinned, seen from a camera that
-    # stands on the ground at the south edge. The bands are 45/90/150 m and the ground is
-    # 256 m across, so that frame has to hold *all four* levels at once: LOD 0 under the
-    # camera, LOD 1 and 2 across the middle of the field, LOD 3 on the far edge. It also
-    # has to report stitching that is not zero (the mixed levels actually meet), a largest
-    # neighbour step of exactly 1 (no seam is deeper than the one midpoint per odd vertex
-    # the vertex shader can close), a triangle total that its own distribution adds up to,
-    # and the height of the nearest patch centre - non-zero, because the distance is
-    # measured to the ground the shader draws and not to a plane at y = 0.
+    # stands on the ground at the south edge. The bands are 70/140/210 m of horizontal
+    # distance to a patch's nearest edge, and the ground is 256 m across, so that frame has
+    # to hold *all four* levels at once: LOD 0 under the camera, LOD 1 and 2 across the
+    # middle of the field, LOD 3 on the far edge. It also has to report stitching that is
+    # not zero (the mixed levels actually meet), a largest neighbour step of exactly 1 (no
+    # seam is deeper than the one midpoint per odd vertex the vertex shader can close), a
+    # triangle total that its own distribution adds up to, a nearest *edge* distance of
+    # zero (the camera stands on the ground, so the patch under it is 0 m away - the zero
+    # that makes the near field LOD 0 by construction), and the height of the nearest patch
+    # centre, which is still the proof that the CPU height field is the shader's.
     - name: 'Run smoke test (terrain: four pinned levels, auto-LOD seams, wireframe)'
       if: success()
       shell: pwsh
@@ -1477,8 +1524,9 @@ jobs:
           Stop-WithTrace ("auto-LOD distributed {0} patches, not the 64 the ground has" -f ($counts[0] + $counts[1] + $counts[2] + $counts[3])) $auto.Trace
         }
         # All four levels at once, from a camera standing on the ground at the south edge:
-        # the bands are 45/90/150 m, the ground is 256 m across, so the near patches must
-        # land in LOD 0, the middle of the field in LOD 1 and 2, and the far edge in LOD 3.
+        # the bands are 70/140/210 m of edge distance, the ground is 256 m across, so the
+        # near patches must land in LOD 0, the middle of the field in LOD 1 and 2, and the
+        # far edge in LOD 3.
         # Fewer than four non-empty levels means either the bands or the distance rule went
         # back to "everything on one level", which is the state this change removed.
         $used = @($counts | Where-Object { $_ -gt 0 }).Count
@@ -1492,25 +1540,36 @@ jobs:
         }
 
         # The bands the decision uses, quoted from the pass at startup.
-        if ($auto.Trace -notmatch 'terrain: LOD bands 70/140/210 m [(]camera to patch centre height[)], LOD 3 beyond') {
-          Stop-WithTrace 'the terrain did not report its LOD bands (expected ''terrain: LOD bands 70/140/210 m (camera to patch centre height), LOD 3 beyond'')' $auto.Trace
+        if ($auto.Trace -notmatch 'terrain: LOD bands 70/140/210 m [(]XZ from the camera to the nearest patch edge[)], 3 m hysteresis, LOD 3 beyond') {
+          Stop-WithTrace 'the terrain did not report its LOD bands and metric (expected ''terrain: LOD bands 70/140/210 m (XZ from the camera to the nearest patch edge), 3 m hysteresis, LOD 3 beyond'')' $auto.Trace
         }
 
-        # The measurement behind the decision: the nearest patch centre is inside the first
-        # band, and that centre is a point on the ground and not on the y = 0 plane. A build
-        # that measured to a flat plane would report 0.0 here and would be measuring a
-        # distance the picture does not have - which is the bug this line exists to catch.
-        $near = [regex]::Match($auto.Trace, 'nearest ([0-9]+[.][0-9]+) m to a (-?[0-9]+[.][0-9]+) m centre')
+        # The measurements behind the decision, and the metric they are measured in.
+        #
+        # The distance that decides the levels is the horizontal one to the nearest patch
+        # *edge*, so a camera standing on the ground has to report 0.00 - that zero is the
+        # whole reason the ground under the player is LOD 0 and cannot be anything else.
+        # The distance to the nearest patch *centre* is reported next to it (20 m here,
+        # 45 m at the corner where four patches meet) to show what the rule used to use.
+        # The centre's height is no longer part of the decision, but it is still the proof
+        # that the CPU height field mirrors the shader's: a build that measured a flat plane
+        # would print 0.0 here, and one whose wave had drifted would print something outside
+        # the +-5.6 m the shader's amplitude allows.
+        $near = [regex]::Match($auto.Trace, 'nearest edge ([0-9]+[.][0-9]+) m, nearest centre ([0-9]+[.][0-9]+) m at (-?[0-9]+[.][0-9]+) m')
         if (-not $near.Success) {
-          Stop-WithTrace 'the terrain run did not report its nearest patch centre (expected ''| nearest N.N m to a H.H m centre'')' $auto.Trace
+          Stop-WithTrace 'the terrain run did not report its measurements (expected ''| nearest edge N.NN m, nearest centre N.NN m at H.H m'')' $auto.Trace
         }
-        $nearDistance = [double]$near.Groups[1].Value
-        $nearHeight = [double]$near.Groups[2].Value
-        if ($nearDistance -ge 70.0) {
-          Stop-WithTrace ("the nearest patch centre is {0} m away - the camera is not standing on the ground, so this run cannot show LOD 0 next to the other levels" -f $nearDistance) $auto.Trace
+        $nearEdge = [double]$near.Groups[1].Value
+        $nearCentre = [double]$near.Groups[2].Value
+        $nearHeight = [double]$near.Groups[3].Value
+        if ($nearEdge -gt 0.01) {
+          Stop-WithTrace ("the nearest patch edge is {0} m away, but the camera is standing on the ground: the distance is not being measured to the patch rectangle, so the ground under the player is not guaranteed to be LOD 0" -f $nearEdge) $auto.Trace
+        }
+        if (($nearCentre -le 1.0) -or ($nearCentre -ge 70.0)) {
+          Stop-WithTrace ("the nearest patch centre is {0} m away, which is not a plausible centre distance from a camera at (0, 6, -124) (expected about 20 m): the two measurements have been confused" -f $nearCentre) $auto.Trace
         }
         if ([math]::Abs($nearHeight) -lt 0.05) {
-          Stop-WithTrace ("the nearest patch centre reports a height of {0} m: the LOD distance is not being measured to the terrain surface" -f $nearHeight) $auto.Trace
+          Stop-WithTrace ("the nearest patch centre reports a height of {0} m: the CPU height field has stopped matching the terrain surface" -f $nearHeight) $auto.Trace
         }
         if ([math]::Abs($nearHeight) -gt 5.7) {
           Stop-WithTrace ("the nearest patch centre reports a height of {0} m, outside the wave's +-5.6 m: the CPU height field does not match the shader's" -f $nearHeight) $auto.Trace
@@ -1613,8 +1672,8 @@ jobs:
           Stop-WithTrace "the auto-LOD run drew nothing" $auto.Trace
         }
 
-        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}, nearest centre {9} m at {10} m" -f `
-          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient, $nearDistance, $nearHeight)
+        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}, nearest edge {9} m, nearest centre {10} m at {11} m" -f `
+          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient, $nearEdge, $nearCentre, $nearHeight)
         Write-Host ("::notice::terrain corners: south-west ({0}) -> {1}; north-east ({2}) -> {3}" -f `
           $swCamera, ($swLevels -join ' '), $neCamera, ($neLevels -join ' '))
 

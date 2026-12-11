@@ -15,10 +15,10 @@
 // What it is: 256 m x 256 m of ground centred on the world origin, split into 8 x 8
 // patches of 32 m, displaced by an analytic wave, drawn in a single flat colour - and
 // the same geometry drawn as a wireframe when the user presses 'G'. Each patch gets
-// its own level of detail, chosen from the distance between the camera and the patch
-// centre (2 m cells at LOD 0, doubling to 16 m at LOD 3), and neighbouring patches of
-// different levels are stitched so that no T-junction is left in the mesh. Nothing
-// else: no texture, no lighting, no collision, no streaming.
+// its own level of detail, chosen from the horizontal distance between the camera and
+// the *nearest edge* of the patch (2 m cells at LOD 0, doubling to 16 m at LOD 3), and
+// neighbouring patches of different levels are stitched so that no T-junction is left in
+// the mesh. Nothing else: no texture, no lighting, no collision, no streaming.
 //
 // Why it is worth having:
 //   * the LOD decision is a distance and the seam is a 4-bit mask, so the whole
@@ -121,25 +121,56 @@ namespace VZ
         // How many patch edges one stitch mask can name.
         constexpr u32 kStitchDirections = 4u;
 
-        // The distance bands, in metres from the camera to a patch's centre: LOD 0 inside
-        // 70 m, LOD 1 to 140 m, LOD 2 to 210 m, LOD 3 beyond. Short next to the 256 m of
-        // ground, because a band has to be narrower than the ground is wide for one frame
-        // to hold several levels at once - and long enough that the patch under the camera
-        // is never coarse (see the first-band note below).
+        // The distance bands, in metres of *horizontal* distance from the camera to the
+        // nearest edge of a patch: LOD 0 inside 70 m, LOD 1 to 140 m, LOD 2 to 210 m,
+        // LOD 3 beyond. Short next to the 256 m of ground, because a band has to be
+        // narrower than the ground is wide for one frame to hold several levels at once.
         //
-        // The ladder does not double any more: the cell does, but the bands are the thing
-        // being tuned, and an explicit table says what the rule is instead of hiding it in
-        // a ratio.
+        // The ladder does not double: the cell does, but the bands are the thing being
+        // tuned, and an explicit table says what the rule is instead of hiding it in a
+        // ratio.
         constexpr f32 kLodDistanceMetres[kLodCount - 1u] = { 70.0f, 140.0f, 210.0f };
 
-        // Why the first band is 70 and not a round 64: the guarantee is that the patch
-        // under the camera *and the eight around it* are always drawn at LOD 0, wherever
-        // the camera stands. The worst case is the camera in a corner of its own 32 m
-        // patch, where the diagonal neighbour's centre is sqrt(2) * 48 m = 67.9 m away
-        // horizontally, plus up to 11 m vertically (hills of +-5.6 m against a camera 2 m
-        // up) - 68.8 m. 64 m would leave that one neighbour at LOD 1 four metres from
-        // home, which is exactly the "coarse ground under the feet" a person notices.
-        constexpr f32 kNearFieldGuaranteeMetres = 68.8f;
+        // What "the distance to a patch" means, and why it is this:
+        //
+        //   * in the horizontal plane only - the camera's Y plays no part. The ground is
+        //     measured where the player stands on it, so walking up a 5 m hill cannot
+        //     change a level: a 3D distance does exactly that, and it is why the ground
+        //     used to re-tessellate while walking over flat-looking relief;
+        //   * to the nearest point of the patch's 32 m square, not to its centre. Centre
+        //     distance jumps by a whole patch - 32 m - the instant the player crosses a
+        //     patch border, for the patch just entered and the one just left alike, so
+        //     walking a straight line re-levels two patches at every border without
+        //     anything changing under the player's feet. Edge distance changes by 0 in that
+        //     instant, because the patch being entered measures 0 before and after: it is
+        //     0 inside the patch and 0 on its boundary, so the patch under the camera has
+        //     distance exactly 0 and is never anything but LOD 0, at any height, on any
+        //     slope.
+        constexpr f32 PatchDistanceSquaredXZ(f32 x, f32 z, f32 patchOriginX, f32 patchOriginZ) noexcept
+        {
+            const f32 maxX = patchOriginX + kPatchMetres;
+            const f32 maxZ = patchOriginZ + kPatchMetres;
+            const f32 closestX = (x < patchOriginX) ? patchOriginX : ((x > maxX) ? maxX : x);
+            const f32 closestZ = (z < patchOriginZ) ? patchOriginZ : ((z > maxZ) ? maxZ : z);
+            const f32 dx = x - closestX;
+            const f32 dz = z - closestZ;
+            return (dx * dx) + (dz * dz);
+        }
+
+        // Hysteresis, in metres, on every band: a patch gives up its level only once its
+        // distance is past the band *plus* this, and takes a finer level back the moment
+        // it is inside the band. Three metres is far more than a walking step (4 m/s at
+        // 60 Hz is 6.7 cm), so a player standing near a band cannot make a patch flicker
+        // between two levels no matter how the distance wobbles; it is small enough that
+        // the level a patch is drawn at is still the level its distance asks for.
+        constexpr f32 kLodHysteresisMetres = 3.0f;
+
+        // The near field, as arithmetic: with the edge metric the patch under the camera
+        // is 0 m away and the eight patches around it are at most the distance to the
+        // diagonal neighbour's nearest corner, sqrt(2) * 32 m = 45.25 m - no height term,
+        // no centre term, so this is a bound and not an estimate. The first band has to be
+        // wider than that, and the coarsening deadband must not reach back into it.
+        constexpr f32 kNearFieldGuaranteeMetres = 45.2548f;      // sqrt(2) * 32 m
 
         // The far end of `lod`'s band: the distance at which a patch stops being drawn at
         // that level. Clamped rather than asserted, because the caller walks lod + 1.
@@ -208,6 +239,23 @@ namespace VZ
         static_assert((LodQuadsPerPatch(0u) % 2u) == 0u, "even edge: no corner is ever a T-junction");
         static_assert(kLodDistanceMetres[0] >= kNearFieldGuaranteeMetres,
                       "the first band must cover the 3 x 3 block around the camera, or the ground under it can be coarse");
+        static_assert(kLodHysteresisMetres > 0.0f,
+                      "a zero deadband is the threshold chatter the hysteresis exists to remove");
+        static_assert((kLodDistanceMetres[0] - kLodHysteresisMetres) > kNearFieldGuaranteeMetres,
+                      "the coarsening deadband must not reach into the near field, or a patch could be held coarse around the camera");
+        // Which axis the index moves along, proven rather than commented: index + 1 steps
+        // in +X and index + 8 in +Z. UpdateLods decides a level per index and Record()
+        // draws patch `index` from PatchOriginX/Z(index), so a row/column swap would have
+        // to break these two lines first.
+        static_assert((PatchOriginX(1u) == (-kHalfExtent + kPatchMetres)) && (PatchOriginZ(1u) == -kHalfExtent),
+                      "index + 1 steps in +X: the column is X");
+        static_assert((PatchOriginX(kPatchesPerSide) == -kHalfExtent) &&
+                      (PatchOriginZ(kPatchesPerSide) == (-kHalfExtent + kPatchMetres)),
+                      "index + 8 steps in +Z: a row is eight patches wide");
+        static_assert(PatchDistanceSquaredXZ(0.0f, 0.0f, 0.0f, 0.0f) == 0.0f,
+                      "a point inside a patch is at zero distance from it");
+        static_assert(PatchDistanceSquaredXZ(64.0f, 0.0f, 0.0f, 0.0f) == 1024.0f,
+                      "a point 32 m past a patch's edge is 32 m away, not 64: the metric is to the edge");
         static_assert(kLodDistanceMetres[0] < kLodDistanceMetres[1], "the bands must grow");
         static_assert(kLodDistanceMetres[1] < kLodDistanceMetres[2], "the bands must grow");
         static_assert(kLodDistanceMetres[2] < kTerrainMetres,
@@ -268,6 +316,16 @@ namespace VZ
         {
             return TerrainDetail::LodDistanceMetres(lod);
         }
+        static constexpr f32 kLodHysteresisMetres = TerrainDetail::kLodHysteresisMetres;
+        static constexpr f32 kNearFieldGuaranteeMetres = TerrainDetail::kNearFieldGuaranteeMetres;
+
+        // Horizontal distance from a world point to patch `index`'s nearest edge - the
+        // number the level of that patch is decided from, exposed so a test can ask the
+        // same question the pass asks instead of re-deriving the rectangle. Uses
+        // TerrainDetail::PatchOriginX/Z, which is also what Record() hands the vertex
+        // shader for that index: one mapping, so a patch cannot be measured in one place
+        // and drawn in another.
+        static f32 PatchDistanceXZ(u32 index, f32 x, f32 z) noexcept;
 
         // The ground's colour: matte olive, dark enough that the cube palette still
         // reads against it and bright enough to be obvious against the clear colour.
@@ -282,11 +340,11 @@ namespace VZ
         static constexpr f32 kDiagonalAmplitude = 1.2f;
 
         // The shader's TerrainHeight(), term for term (see Terrain.vs.hlsl). The LOD
-        // decision has to measure to the ground that is about to be drawn, not to a plane
-        // at y = 0: these hills are up to 5.6 m high, the camera in the ground view is
-        // 6 m up, and the shortest band is 45 m - so "flat" is a band's worth of error at
-        // the near end of the ladder. Two callers, one formula: if this and the shader
-        // ever disagree, the patch under the camera changes level without moving.
+        // decision no longer uses it - the distance is measured in the XZ plane to a
+        // patch's edge, so a hill cannot change a level - but the trace still prints the
+        // height of the nearest patch centre, and two callers of one formula is what keeps
+        // that number meaningful: if this and the shader ever disagree, the reported height
+        // describes ground nobody is looking at.
         static f32 TerrainHeightAt(f32 x, f32 z) noexcept;
 
         TerrainPass() noexcept = default;
@@ -322,9 +380,10 @@ namespace VZ
 
         // ---- the two LOD modes -------------------------------------------------
         //
-        // Auto is the default: every frame the CPU measures the distance from the camera
-        // to each patch centre and picks a level, then stitches the seams. '1'..'4' pin
-        // one level over the whole ground and freeze the selection; 'L' returns to auto.
+        // Auto is the default: every frame the CPU measures the horizontal distance from
+        // the camera to each patch's nearest edge and picks a level, then stitches the
+        // seams. '1'..'4' pin one level over the whole ground and freeze the selection;
+        // 'L' returns to auto (and starts the hysteresis from scratch).
         //
         // Pinning is refused outside 0..3 rather than clamped: a silent clamp would turn a
         // typo in a CI argument into a run that measured a different grid than it named.
@@ -340,11 +399,21 @@ namespace VZ
         // worth a compute dispatch - it is worth being readable.
         //
         // `cameraWorldPosition` is RenderCamera::WorldPosition(), i.e. the eye of the
-        // frame that is being recorded: every patch is measured from that point to its own
-        // centre, so the level pattern is a function of where the player stands and moves
-        // with the camera. Nothing here reads a fixed reference point - and the position
-        // is kept (LodCameraX/Y/Z) so the trace can print the one that was actually used
-        // instead of the one someone believes was passed.
+        // frame that is being recorded. Only its X and Z are used: every patch is measured
+        // in the horizontal plane to its own nearest edge (see
+        // TerrainDetail::PatchDistanceSquaredXZ), so the level pattern is a function of
+        // where the player stands and moves with the camera - and cannot change because
+        // the player walked up a slope. Nothing here reads a fixed reference point, and
+        // the position is kept (LodCameraX/Y/Z) so the trace can print the one that was
+        // actually used instead of the one someone believes was passed.
+        //
+        // Hysteresis: a patch that was LOD 0 last frame keeps it until the distance is
+        // past band[0] + kLodHysteresisMetres, and takes back a finer level immediately.
+        // That asymmetry is the point - refining is never delayed (so the ground under the
+        // camera is LOD 0 on the frame the player arrives, not two frames later), while
+        // coarsening has to be earned, which is what stops a patch on a band from
+        // flickering while the player is walking along it. The first call after a reset
+        // has no history and computes the table without hysteresis.
         void UpdateLods(const f32 cameraWorldPosition[3]) noexcept;
 
         // ---- what the last UpdateLods() decided ---------------------------------
@@ -364,11 +433,15 @@ namespace VZ
         // number is reported (and asserted in CI) rather than assumed.
         u32 MaxNeighbourGradient() const noexcept { return m_MaxGradient; }
 
-        // The measurement behind the decision, in metres: how far the nearest patch's
-        // centre was from the camera in 3D, and how high above y = 0 that centre is. The
-        // pair is what makes the rule checkable from outside - a build that forgot the
-        // terrain height and measured to a flat plane cannot report a non-zero centre.
-        f32 NearestPatchDistance() const noexcept { return m_NearestDistance; }
+        // The measurements behind the decision, in metres: the horizontal distance to the
+        // nearest patch *edge* (the number the levels are chosen from - 0 whenever the
+        // camera stands over the ground, which is exactly the property that keeps the
+        // ground under the player at LOD 0), the horizontal distance to the nearest patch
+        // *centre* (what the rule used to be built on), and how high above y = 0 that
+        // centre is. The last one is not part of the decision any more; it is reported so
+        // the trace still proves the CPU height field matches the shader's.
+        f32 NearestPatchEdgeDistance() const noexcept { return m_NearestEdgeDistance; }
+        f32 NearestPatchCentreDistance() const noexcept { return m_NearestCentreDistance; }
         f32 NearestPatchCentreHeight() const noexcept { return m_NearestHeight; }
 
         // The camera the levels above were computed from - the frame's render eye, kept
@@ -429,9 +502,15 @@ namespace VZ
         u32 m_TrianglesDrawn = 0;
         u32 m_StitchedEdges = 0;
         u32 m_MaxGradient = 0;
-        f32 m_NearestDistance = 0.0f;
+        f32 m_NearestEdgeDistance = 0.0f;
+        f32 m_NearestCentreDistance = 0.0f;
         f32 m_NearestHeight = 0.0f;
         f32 m_LodCamera[3] = { 0.0f, 0.0f, 0.0f };
+
+        // False until the table has been decided by the distance rule at least once: the
+        // hysteresis has nothing to compare against before that, and a pinned table is not
+        // a history either, so pinning and shutdown clear it.
+        bool m_LodsValid = false;
 
         long m_LastResult = 0;
     };
