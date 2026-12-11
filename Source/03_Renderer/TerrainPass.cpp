@@ -108,6 +108,7 @@ namespace VZ
         m_Solid.Shutdown();
         m_RootSignature.Shutdown();
         m_WireframeEnabled = false;
+        m_Lod = 0u;
         m_Enabled = true;
         m_LastResult = 0;
     }
@@ -167,16 +168,20 @@ namespace VZ
         // state is a pass that breaks when the other one changes.
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+        // The level of detail is exactly this: the two numbers the shader enumerates
+        // the grid from. GridResolution and CellSize are derived from the same table on
+        // the CPU and in the shader's arithmetic, and their product is the patch's 256 m
+        // at every level, so switching levels changes the sampling and not the ground.
         DrawConstants draw{};
-        draw.QuadsPerSide = kQuadsPerSide;
-        draw.VertexCount = kVertexCount;
+        draw.GridResolution = GridResolution();
+        draw.VertexCount = VertexCount();
         draw.FillMode = m_WireframeEnabled ? 1u : 0u;
-        draw.StepMetres = kMetresPerQuad;
+        draw.CellSize = CellSize();
         draw.HalfExtent = kHalfExtent;
         commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
         commandList->SetGraphicsRootConstantBufferView(1, frameConstantsGpu);
 
-        commandList->DrawInstanced(kVertexCount, 1u, 0u, 0u);
+        commandList->DrawInstanced(VertexCount(), 1u, 0u, 0u);
         return true;
     }
 }

@@ -123,8 +123,17 @@ namespace VZ
         void SetTerrainWireframe(bool wireframe) noexcept { m_Scene.SetTerrainWireframe(wireframe); }
         bool TerrainWireframe() const noexcept { return m_Scene.TerrainWireframe(); }
         u32 TerrainVertexCount() const noexcept { return m_Scene.TerrainVertexCount(); }
-        void SetTerrainOnly(bool only) noexcept { m_Scene.SetTerrainOnly(only); }
-        bool TerrainOnly() const noexcept { return m_Scene.TerrainOnly(); }
+        void SetWorldDrawn(bool drawn) noexcept { m_Scene.SetWorldDrawn(drawn); }
+        bool WorldDrawn() const noexcept { return m_Scene.WorldDrawn(); }
+        bool SetTerrainLod(VZ::u32 lod) noexcept { return m_Scene.SetTerrainLod(lod); }
+        VZ::u32 TerrainLod() const noexcept { return m_Scene.TerrainLod(); }
+        VZ::u32 TerrainGridResolution() const noexcept { return m_Scene.TerrainGridResolution(); }
+        VZ::u32 TerrainCellSizeMetres() const noexcept { return m_Scene.TerrainCellSizeMetres(); }
+        VZ::u32 TerrainTriangleCount() const noexcept { return m_Scene.TerrainTriangleCount(); }
+        VZ::u32 TerrainLodSummary(wchar_t* buffer, VZ::u32 capacity) const noexcept
+        {
+            return m_Scene.TerrainLodSummary(buffer, capacity);
+        }
         bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
         void SetCullFrozen(bool frozen) noexcept { m_Scene.SetCullFrozen(frozen); }
         void FreezeCullingHere(const Vec3d& worldPosition) noexcept

@@ -62,7 +62,7 @@ namespace VZ
         LeftControl,
         LeftAlt,
         Escape,
-        Digit1, Digit2, Digit3,
+        Digit1, Digit2, Digit3, Digit4,      // 1..4: the terrain's levels of detail
         Count
     };
 

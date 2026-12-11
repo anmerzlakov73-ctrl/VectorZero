@@ -26,6 +26,14 @@ namespace
     // ---- Launch options ------------------------------------------------------
     // The default launch has to be a playable application: a visible window that
     // renders until the user closes it. Anything that exits earlier is opt-in.
+    // '1'..'4', in level order: index i selects LOD i.
+    constexpr VZ::Key kTerrainLodKeys[4] = { VZ::Key::Digit1, VZ::Key::Digit2,
+                                             VZ::Key::Digit3, VZ::Key::Digit4 };
+
+    // "--terrain-lod was not given": any value the parser can return is a real level
+    // or a typo, and this one is distinguishable from both.
+    constexpr VZ::u32 kNoTerrainLod = 0xFFFFFFFFu;
+
     struct LaunchOptions
     {
         bool SmokeTest = false;         // --smoke: present one frame, then exit 0
@@ -51,12 +59,15 @@ namespace
         // interactively; this exists so a headless run can prove the *wireframe* PSO
         // draws too (the solid one is what every other step exercises).
         bool TerrainWire = false;
-        // --terrain-only: skip the two cube draws and keep everything else, so the
-        // patch is drawn against the clear colour instead of against the streamed
-        // world. Over the world a 256 m patch 900 m from the demo camera lands in the
-        // densest band of the frame, where a coverage count cannot tell "drawn and
-        // hidden" from "not drawn at all"; this flag makes that answerable.
-        bool TerrainOnly = false;
+        // --with-cubes: draw the two cube passes. They are OFF by default - the frame
+        // is the terrain patch, which is what makes the grid, the level of detail and
+        // the wireframe the subject of the picture instead of a sliver behind the
+        // streamed world. Every culling and geometry gate in CI passes this flag, so
+        // those gates keep reading the path they were written for.
+        bool WithCubes = false;
+        // --terrain-lod N: start at level N (0..3). '1'..'4' do the same interactively;
+        // this exists so a headless run can measure all four grids.
+        VZ::u32 TerrainLod = kNoTerrainLod;
         // --no-vsync: present with SyncInterval 0 in a *visible* window. The default
         // is the playable one (vsync on); this is the acceptance mode for the device
         // removal, because the bug only appears when the CPU runs ahead of the GPU -
@@ -133,6 +144,36 @@ namespace
         return 0u;
     }
 
+    // Reads the digits after <name> (a space or '=' may precede them) and returns
+    // `fallback` when the argument is absent, so a caller can tell "not given" from
+    // "given as 0". Same shape as ParseFrameCount, which predates it.
+    VZ::u32 ParseNumberAfter(const wchar_t* commandLine, const wchar_t* name,
+                             VZ::u32 fallback) noexcept
+    {
+        if ((commandLine == nullptr) || (name == nullptr)) return fallback;
+
+        for (const wchar_t* cursor = commandLine; *cursor != L'\0'; ++cursor)
+        {
+            VZ::u32 match = 0;
+            while ((name[match] != L'\0') && (cursor[match] == name[match])) ++match;
+            if (name[match] != L'\0') continue;
+
+            const wchar_t* digits = cursor + match;
+            while ((*digits == L' ') || (*digits == L'=')) ++digits;
+            if ((*digits < L'0') || (*digits > L'9')) continue;
+
+            VZ::u32 value = 0;
+            while ((*digits >= L'0') && (*digits <= L'9'))
+            {
+                value = (value * 10u) + static_cast<VZ::u32>(*digits - L'0');
+                if (value > 100000u) return 100000u;
+                ++digits;
+            }
+            return value;
+        }
+        return fallback;
+    }
+
     LaunchOptions ParseLaunchOptions(const wchar_t* commandLine) noexcept
     {
         LaunchOptions options;
@@ -171,7 +212,10 @@ namespace
         options.Freeze = HasArgument(commandLine, L"--freeze");
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
         options.TerrainWire = HasArgument(commandLine, L"--terrain-wire");
-        options.TerrainOnly = HasArgument(commandLine, L"--terrain-only");
+        options.WithCubes = HasArgument(commandLine, L"--with-cubes");
+        // --terrain-only is what the default does now; it is still accepted so an older
+        // command line (and the README of the previous run) keeps meaning what it said.
+        options.TerrainLod = ParseNumberAfter(commandLine, L"--terrain-lod", kNoTerrainLod);
         options.NoVsync = HasArgument(commandLine, L"--no-vsync");
 
         // --frames N: present N frames instead of one and exit. This exists because
@@ -282,6 +326,24 @@ namespace
         const VZ::u32 fraction = scaled % 100u;
         if (fraction < 10u) AppendText(buffer, capacity, length, L"0");
         AppendUnsigned(buffer, capacity, length, fraction);
+    }
+
+    // "terrain: LOD 1 (64 x 64 quads of 4 m, 24576 vertices, 8192 triangles)".
+    //
+    // One line per level, printed when the level is applied and on every key press, and
+    // built by the renderer through TerrainLodSummary - the same formatter the init line
+    // uses - so the trace cannot report two different grids for one state.
+    void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
+    {
+        wchar_t summary[160] = {};
+        (void)renderer.TerrainLodSummary(summary, 160);
+
+        wchar_t line[192] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 192, length, L"terrain: ");
+        AppendText(line, 192, length, summary);
+        VZ::StartupTrace::Write(line);
+        VZ::StartupTrace::Write(L"\n");
     }
 
     // The window title is the telemetry channel: a /SUBSYSTEM:WINDOWS process has
@@ -851,9 +913,32 @@ int WINAPI wWinMain(
     // 60 m/s is a comfortable walk; Shift multiplies it by 15, which is 900 m/s -
     // fast enough to cross a chunk every 0.28 s, i.e. fast enough to see streaming
     // work instead of reading about it.
+    //
+    // Two views, because the two runs are about two different things.
+    //
+    // With cubes (--with-cubes) the camera is where it has always been: 110 m above the
+    // field and 900 m south of the origin, looking down over the wall rows at the angle
+    // the Hi-Z test is measured at. Every culling gate in CI compares against the
+    // numbers that view produces, so it must not move.
+    //
+    // Without cubes - the default - the camera frames the terrain patch: 300 m south of
+    // the origin and 90 m up, pitched so the patch's centre sits on the view axis
+    // (-atan(90/300) = -0.2915 rad). The whole 256 m square is inside the frustum with
+    // room around it, which is what makes the grid, the four levels of detail and the
+    // wireframe readable at launch instead of the thin band they were from 900 m.
     VZ::RenderCameraDesc cameraDesc;
-    cameraDesc.WorldPosition = VZ::Vec3d(0.0, 110.0, -900.0);
-    cameraDesc.Pitch = -0.35f;                  // looking down over the wall rows
+    if (options.WithCubes)
+    {
+        cameraDesc.WorldPosition = VZ::Vec3d(0.0, 110.0, -900.0);
+        cameraDesc.Pitch = -0.35f;              // looking down over the wall rows
+        VZ::StartupTrace::Write(L"camera: world view - 900 m south of the origin, 110 m up\n");
+    }
+    else
+    {
+        cameraDesc.WorldPosition = VZ::Vec3d(0.0, 90.0, -300.0);
+        cameraDesc.Pitch = -0.2915f;            // -atan(90/300): the patch centre on the axis
+        VZ::StartupTrace::Write(L"camera: terrain view - 300 m south of the origin, 90 m up\n");
+    }
     cameraDesc.MoveSpeed = 60.0f;               // metres per second
     cameraDesc.FastMultiplier = 15.0f;          // Shift: 900 m/s, a chunk every 0.28 s
     cameraDesc.FarZ = 12000.0f;
@@ -1196,10 +1281,31 @@ int WINAPI wWinMain(
         renderer->SetTerrainWireframe(true);
         VZ::StartupTrace::Write(L"terrain: wireframe (--terrain-wire)\n");
     }
-    if (options.TerrainOnly)
+    // The cube draws: off unless asked for. The culling dispatches, the pyramid and the
+    // statistics run either way, so a terrain-only run still reports the counters - it
+    // just does not put the cubes on the screen.
+    renderer->SetWorldDrawn(options.WithCubes);
+    VZ::StartupTrace::Write(options.WithCubes
+                                ? L"cubes: drawn (--with-cubes)\n"
+                                : L"cubes: hidden (the default; --with-cubes draws them)\n");
+
+    // The level of detail, then the line that says which one is in force. Both the
+    // command line and a key press go through SetTerrainLod(), and a level that does
+    // not exist is named rather than silently clamped.
+    if (options.TerrainLod != kNoTerrainLod)
     {
-        renderer->SetTerrainOnly(true);
-        VZ::StartupTrace::Write(L"terrain: only the patch is drawn (--terrain-only)\n");
+        if (renderer->SetTerrainLod(options.TerrainLod))
+        {
+            VZ::StartupTrace::Write(L"terrain: level from --terrain-lod\n");
+        }
+        else
+        {
+            VZ::StartupTrace::Write(L"terrain: --terrain-lod wants 0..3, staying at LOD 0\n");
+        }
+        // Printed only when the command line asked for a level: without the flag the
+        // initialization line already stated which grid came up, and saying it twice
+        // would suggest two things happened.
+        WriteTerrainLodLine(*renderer);
     }
 
     // The A/B switch of the geometry pass, before the first frame is recorded.
@@ -1435,6 +1541,17 @@ int WINAPI wWinMain(
         {
             const bool wireframe = renderer->ToggleTerrainWireframe();
             VZ::StartupTrace::Write(wireframe ? L"terrain: wireframe\n" : L"terrain: solid fill\n");
+        }
+
+        // '1'..'4' pick the level of detail. The patch keeps its 256 m and swaps its
+        // grid: two root constants and the draw's vertex count change, nothing is
+        // rebuilt, so this cannot stall and cannot fail.
+        for (VZ::u32 lod = 0u; lod < 4u; ++lod)
+        {
+            if (input.WasPressed(kTerrainLodKeys[lod]) && renderer->SetTerrainLod(lod))
+            {
+                WriteTerrainLodLine(*renderer);
+            }
         }
 
         if (input.WasPressed(VZ::Key::F))
@@ -1858,7 +1975,7 @@ int WINAPI wWinMain(
                     VZ::StartupTrace::Write(L"image: the frozen view is nearly empty - expected, the decision is fixed\n");
                 }
 
-                if ((shades < 3u) && !renderer->CullFrozen() && !renderer->TerrainOnly())
+                if ((shades < 3u) && !renderer->CullFrozen() && renderer->WorldDrawn())
                 {
                     // One or two shades over the whole viewport: something is drawn,
                     // but not a shaded scene - the draw arguments pointed at a single
@@ -1868,14 +1985,14 @@ int WINAPI wWinMain(
                     break;
                 }
 
-                if ((shades < 3u) && renderer->TerrainOnly())
+                if ((shades < 3u) && !renderer->WorldDrawn())
                 {
-                    // Two shades is the whole point of --terrain-only: one flat colour
-                    // on the clear colour. The cube palette is what "flat frame" is
-                    // about, and this run deliberately drew no cubes. The gate that
-                    // stays armed here is drawn == 0 above, which is the question this
-                    // mode exists to answer.
-                    VZ::StartupTrace::Write(L"image: terrain only - one flat colour over the clear colour\n");
+                    // Two shades is what a terrain-only frame *is*: one flat colour on
+                    // the clear colour. The cube palette is what the "flat frame" gate
+                    // is about, and this run deliberately drew no cubes. What stays
+                    // armed is drawn == 0 above - the patch not reaching the screen is
+                    // still a failure.
+                    VZ::StartupTrace::Write(L"image: cubes hidden - one flat colour over the clear colour\n");
                 }
             }
         }
@@ -1907,7 +2024,7 @@ int WINAPI wWinMain(
             // 384 characters: the title now carries the instance count *and* the
             // triangle funnel, and a title clipped by a 256-character buffer would
             // silently drop the number the geometry culling is judged on.
-            wchar_t title[384] = {};
+            wchar_t title[512] = {};
             const VZ::ChunkStreamer::ChunkCoord displayedChunk = streamer->CenterChunk();
             const bool refreshTitle = (telemetryWindow != nullptr) && ((framesPresented % 8u) == 0u);
             if (refreshTitle || (framesPresented == 1u))
@@ -1929,13 +2046,31 @@ int WINAPI wWinMain(
             if (refreshTitle || (framesPresented == 1u))
             {
                 VZ::u32 titleLength = 0;
-                while ((title[titleLength] != L'\0') && (titleLength < 383u)) ++titleLength;
-                if (!renderer->OcclusionEnabled()) AppendText(title, 384, titleLength, L" | occlusion off");
+                while ((title[titleLength] != L'\0') && (titleLength < 511u)) ++titleLength;
+
+                // The terrain first: it is the default picture now, so its level, the
+                // grid that level implies, the triangles it costs and which fill is
+                // bound are the numbers a person looking at the window wants. The grid
+                // and the triangle count come from the pass, not from a table here, so
+                // the title cannot claim a grid the draw does not use.
+                AppendText(title, 512, titleLength, L" | Terrain LOD ");
+                AppendUnsigned(title, 512, titleLength, renderer->TerrainLod());
+                AppendText(title, 512, titleLength, L" (");
+                AppendUnsigned(title, 512, titleLength, renderer->TerrainGridResolution());
+                AppendText(title, 512, titleLength, L"x");
+                AppendUnsigned(title, 512, titleLength, renderer->TerrainGridResolution());
+                AppendText(title, 512, titleLength, L", ");
+                AppendUnsigned(title, 512, titleLength, renderer->TerrainTriangleCount());
+                AppendText(title, 512, titleLength, L" tris) | Wireframe: ");
+                AppendText(title, 512, titleLength, renderer->TerrainWireframe() ? L"ON" : L"OFF");
+
+                if (!renderer->WorldDrawn()) AppendText(title, 512, titleLength, L" | cubes hidden");
+                if (!renderer->OcclusionEnabled()) AppendText(title, 512, titleLength, L" | occlusion off");
                 if (!renderer->TriangleCullingEnabled())
                 {
-                    AppendText(title, 384, titleLength, L" | triangle culling off");
+                    AppendText(title, 512, titleLength, L" | triangle culling off");
                 }
-                if (renderer->CullFrozen()) AppendText(title, 384, titleLength, L" | cull frozen");
+                if (renderer->CullFrozen()) AppendText(title, 512, titleLength, L" | cull frozen");
             }
 
             if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);

@@ -2,17 +2,23 @@
 // Terrain.vs.hlsl - the terrain patch, generated entirely from SV_VertexID.
 //
 // No vertex buffer, no index buffer, no input layout, no bindless slot: a regular
-// 256 m x 256 m grid of 2 m quads centred on the origin is described by two
-// numbers and enumerated by the vertex shader. That makes the terrain MVP the
-// cheapest possible proof of the pull-vertex pipeline - if this draws, the root
-// signature, the camera-relative convention and the winding order are all right,
-// with nothing else in the way.
+// 256 m x 256 m patch centred on the origin is described by two numbers -
+// GridResolution and CellSize - and enumerated by the vertex shader. That makes the
+// terrain MVP the cheapest possible proof of the pull-vertex pipeline - if this
+// draws, the root signature, the camera-relative convention and the winding order
+// are all right, with nothing else in the way.
+//
+// Levels of detail: the patch is always 256 m across, so GridResolution * CellSize is
+// 256 at every level. LOD 0 is 128 quads of 2 m, and each step halves the resolution
+// and doubles the cell (64 x 4 m, 32 x 8 m, 16 x 16 m). Nothing here branches on the
+// level: the same arithmetic places a coarser grid, which is why switching levels
+// re-uses this one compiled shader and one pipeline state.
 //
 //   vertexId -> quad = vertexId / 6, corner = vertexId % 6
 //   quad     -> (x, z) cell index;  corner -> one of the two triangles
 //
-// 6 vertices per quad (98 304 for the whole patch) is what "no index buffer"
-// costs: the four shared corners are submitted twice. A 98k-vertex draw is a
+// 6 vertices per quad (98 304 at LOD 0, 1 536 at LOD 3) is what "no index buffer"
+// costs: the four shared corners are submitted twice. Even the finest draw is a
 // rounding error next to the indirect draws of the streamed world, and it buys a
 // patch that cannot be corrupted by a stale buffer or a wrong stride.
 //
@@ -35,11 +41,11 @@
 // places the vertices with it, so the two can never disagree about the extent.
 struct TerrainConstants
 {
-    uint  QuadsPerSide;     // 128 quads along each axis
-    uint  VertexCount;      // 6 * 128 * 128 = 98 304, the draw's vertex count
+    uint  GridResolution;   // quads along each axis: 128, 64, 32 or 16
+    uint  VertexCount;      // 6 * GridResolution^2: 98 304 / 24 576 / 6 144 / 1 536
     uint  FillMode;         // 0 solid, 1 wireframe (the PSO decides; this is the tint)
-    float StepMetres;       // 2.0 m between neighbouring vertices
-    float HalfExtent;       // 128.0 m: the patch spans [-128, +128] on both axes
+    float CellSize;         // metres between neighbours: 2, 4, 8 or 16
+    float HalfExtent;       // 128.0 m at every level: the patch spans [-128, +128]
     uint  Reserved0;
     uint  Reserved1;
     uint  Reserved2;
@@ -98,7 +104,7 @@ struct VsOutput
 
 VsOutput VSMain(uint vertexId : SV_VertexID)
 {
-    const uint quadsPerSide = max(g_Terrain.QuadsPerSide, 1u);
+    const uint quadsPerSide = max(g_Terrain.GridResolution, 1u);
     const uint quadCount = quadsPerSide * quadsPerSide;
 
     // Clamped, not trusted: the draw's vertex count comes from the same constants,
@@ -114,8 +120,10 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     const uint cellX = min((quad % quadsPerSide) + dx, quadsPerSide);
     const uint cellZ = min((quad / quadsPerSide) + dz, quadsPerSide);
 
-    // Grid space -> metres. cell 0 sits at -HalfExtent, cell 128 at +HalfExtent.
-    const float2 xz = float2((float)cellX, (float)cellZ) * g_Terrain.StepMetres -
+    // Grid space -> metres. cell 0 sits at -HalfExtent and cell GridResolution at
+    // +HalfExtent, whatever the level: CellSize shrinks as GridResolution grows, so the
+    // patch keeps its 256 m and only the spacing inside it changes.
+    const float2 xz = float2((float)cellX, (float)cellZ) * g_Terrain.CellSize -
                       g_Terrain.HalfExtent;
 
     // The one line that makes this camera-relative: the patch is expressed in
