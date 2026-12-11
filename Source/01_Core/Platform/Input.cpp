@@ -61,6 +61,7 @@ namespace VZ
             case Key::Digit1: return '1';
             case Key::Digit2: return '2';
             case Key::Digit3: return '3';
+            case Key::Digit4: return '4';
             case Key::Unknown:
             case Key::Count:
             default: return 0;

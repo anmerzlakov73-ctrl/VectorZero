@@ -439,20 +439,19 @@ namespace VZ
         {
             // The grid the pass just built, in the trace: 128 quads of 2 m is 256 m of
             // ground and 98 304 vertices, and CI reads this line to prove the terrain
-            // path came up at all. Both numbers come from TerrainPass, so the trace
-            // cannot agree with a stale comment while disagreeing with the shader.
-            wchar_t line[192] = {};
+            // path came up at all. Every number comes from TerrainPass through
+            // TerrainLodSummary - the same formatter a level change prints - so the
+            // trace cannot describe the grid one way here and another way on a '2'.
+            wchar_t summary[160] = {};
+            (void)TerrainLodSummary(summary, 160);
+
+            wchar_t line[224] = {};
             wchar_t* out = line;
-            wchar_t* end = line + 191;
+            wchar_t* end = line + 223;
             out = AppendWideText(out, end, L"  terrain: ");
-            out = AppendWideNumber(out, end, TerrainPass::kQuadsPerSide);
-            out = AppendWideText(out, end, L" x ");
-            out = AppendWideNumber(out, end, TerrainPass::kQuadsPerSide);
-            out = AppendWideText(out, end, L" quads of ");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kMetresPerQuad));
-            out = AppendWideText(out, end, L" m (");
-            out = AppendWideNumber(out, end, TerrainPass::kVertexCount);
-            out = AppendWideText(out, end, L" vertices), solid and wireframe PSOs ready (G toggles)\n");
+            out = AppendWideText(out, end, summary);
+            out = AppendWideText(out, end,
+                                 L", solid and wireframe PSOs ready (G toggles, 1..4 pick the level)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -1814,11 +1813,11 @@ namespace VZ
             }
         }
 
-        // --terrain-only: the cube draws are skipped so the patch can be looked at on
-        // its own. It is a diagnostic, not a mode: the culling dispatches above still
-        // run, so the statistics and the whole compute chain are the same ones the
-        // normal frame produces.
-        if (m_TriangleCullingEnabled && !m_TerrainOnly)
+        // The cube draws, when this run asked for them (--with-cubes). The culling
+        // dispatches above run either way: the statistics and the whole compute chain
+        // are the same ones a world-rendering frame produces, which is what keeps the
+        // cull numbers in the CI gates meaningful in a terrain-only run.
+        if (m_TriangleCullingEnabled && m_WorldDrawn)
         {
             // The vertex shader pulls the stream; the draw command reads the arguments.
             TransitionTo(commandList, m_TriangleStream1.Resource(), m_Stream1State,
@@ -1830,7 +1829,7 @@ namespace VZ
             RecordTriangleDraw(commandList, m_TriangleArguments1.Resource(), m_TriangleStreamSlot1,
                                objectSlot, constants.Gpu);
         }
-        else if (!m_TerrainOnly)
+        else if (m_WorldDrawn)
         {
             TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -2008,13 +2007,13 @@ namespace VZ
         // draw needs transitioned travel as one call.
         m_Barriers.Uav(nullptr);
 
-        if (m_TriangleCullingEnabled && !m_TerrainOnly)
+        if (m_TriangleCullingEnabled && m_WorldDrawn)
         {
             FlushBarriers();
             RecordTriangleDraw(commandList, m_TriangleArguments2.Resource(), m_TriangleStreamSlot2,
                                objectSlot, constants.Gpu);
         }
-        else if (!m_TerrainOnly)
+        else if (m_WorldDrawn)
         {
             TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2168,6 +2167,28 @@ namespace VZ
     void SceneRenderer::EndFrame(u64 fenceValueForCurrentFrame) noexcept
     {
         m_UploadRing.EndFrame(fenceValueForCurrentFrame);
+    }
+
+    u32 SceneRenderer::TerrainLodSummary(wchar_t* buffer, u32 capacity) const noexcept
+    {
+        if ((buffer == nullptr) || (capacity == 0u)) return 0u;
+
+        wchar_t* out = buffer;
+        wchar_t* end = buffer + capacity - 1;
+        out = AppendWideText(out, end, L"LOD ");
+        out = AppendWideNumber(out, end, m_Terrain.Lod());
+        out = AppendWideText(out, end, L" (");
+        out = AppendWideNumber(out, end, m_Terrain.GridResolution());
+        out = AppendWideText(out, end, L" x ");
+        out = AppendWideNumber(out, end, m_Terrain.GridResolution());
+        out = AppendWideText(out, end, L" quads of ");
+        out = AppendWideNumber(out, end, m_Terrain.CellSizeMetres());
+        out = AppendWideText(out, end, L" m, ");
+        out = AppendWideNumber(out, end, m_Terrain.VertexCount());
+        out = AppendWideText(out, end, L" vertices, ");
+        out = AppendWideNumber(out, end, m_Terrain.TriangleCount());
+        out = AppendWideText(out, end, L" triangles)");
+        return static_cast<u32>(out - buffer);
     }
 
     bool SceneRenderer::ResolveStats() noexcept

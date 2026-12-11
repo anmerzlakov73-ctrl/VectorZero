@@ -459,15 +459,37 @@ namespace VZ
         void SetTerrainWireframe(bool wireframe) noexcept { m_Terrain.SetWireframe(wireframe); }
         bool TerrainWireframe() const noexcept { return m_Terrain.Wireframe(); }
         bool TerrainEnabled() const noexcept { return m_Terrain.Enabled(); }
-        // --terrain-only: skip the two cube draws, keep everything else (the culling
-        // dispatches still run). It exists so a run can prove the patch reaches the
-        // screen on its own: over the streamed world a 256 m patch 900 m away is a thin
-        // band that the cube field covers, which makes "did it draw anything" a
-        // question a pixel count over the full scene cannot answer.
-        void SetTerrainOnly(bool only) noexcept { m_TerrainOnly = only; }
-        bool TerrainOnly() const noexcept { return m_TerrainOnly; }
+        // ---- the streamed cubes ------------------------------------------------
+        //
+        // Off by default: the two cube draws are skipped and the frame is the terrain
+        // patch, so the grid, the level of detail and the wireframe are what the
+        // picture is about. --with-cubes turns them back on, and every culling and
+        // geometry gate in CI runs with that flag, so the numbers those gates read are
+        // still produced by the path they were written for.
+        //
+        // The culling dispatches, the Hi-Z pyramid and the statistics run either way:
+        // the decision is what the counters report, and a run that stopped computing it
+        // would be a different run, not a quieter one.
+        void SetWorldDrawn(bool drawn) noexcept { m_WorldDrawn = drawn; }
+        bool WorldDrawn() const noexcept { return m_WorldDrawn; }
         void SetTerrainEnabled(bool enabled) noexcept { m_Terrain.SetEnabled(enabled); }
         u32 TerrainVertexCount() const noexcept { return m_Terrain.VertexCount(); }
+
+        // ---- terrain levels of detail (see TerrainPass.h) -----------------------
+        //
+        // '1'..'4' pick LOD 0..3. The patch keeps its 256 m and changes its grid, so
+        // this only changes two root constants and the draw's vertex count - no PSO is
+        // rebuilt, no resource is touched.
+        bool SetTerrainLod(u32 lod) noexcept { return m_Terrain.SetLod(lod); }
+        u32 TerrainLod() const noexcept { return m_Terrain.Lod(); }
+        u32 TerrainGridResolution() const noexcept { return m_Terrain.GridResolution(); }
+        u32 TerrainCellSizeMetres() const noexcept { return m_Terrain.CellSizeMetres(); }
+        u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
+
+        // "LOD 0 (128 x 128 quads of 2 m, 98304 vertices, 32768 triangles)" - one
+        // formatter for the init line and for every level change, so the trace cannot
+        // describe two different grids for the same state. Returns the length written.
+        u32 TerrainLodSummary(wchar_t* buffer, u32 capacity) const noexcept;
 
         // Asks the next RecordFrame() to copy the counter into a readback buffer.
         void RequestStats() noexcept { m_StatsRequested = true; }
@@ -739,7 +761,7 @@ namespace VZ
         u32 m_TrianglesEmitted = 0;
         u32 m_TrianglesDrawn = 0;
         bool m_TriangleCullingEnabled = true;
-        bool m_TerrainOnly = false;
+        bool m_WorldDrawn = false;
         // True when the last recorded frame actually ran the triangle pass (it is
         // skipped while the culling is frozen, and when it is switched off).
         bool m_TriangleCullingActive = false;
