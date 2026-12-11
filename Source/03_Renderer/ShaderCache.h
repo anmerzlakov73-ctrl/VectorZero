@@ -69,6 +69,8 @@ namespace VZ
             ConeCullCS,         // ConeCull.cs.dxil      (level 1: the meshlet normal cone)
             TriangleCullCS,     // TriangleCull.cs.dxil  (level 2: back face / frustum / sub-pixel)
             TriangleArgumentsCS,// TriangleArgs.cs.dxil  (the stream's D3D12_DRAW_ARGUMENTS)
+            TerrainVS,          // Terrain.vs.dxil       (the patch, from SV_VertexID)
+            TerrainPS,          // Terrain.ps.dxil       (one flat colour, both fills)
             Count
         };
 

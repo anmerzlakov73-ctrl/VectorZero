@@ -158,6 +158,38 @@ namespace VZ
                 return out;
             }
 
+            // Wide-char helpers for trace lines: StartupTrace::Write takes wchar_t and
+            // every diagnostic above is narrow. Only the terrain's init line needs
+            // them, so they live here instead of in a shared header.
+            wchar_t* AppendWideText(wchar_t* out, wchar_t* end, const wchar_t* text) noexcept
+            {
+                if (text == nullptr) return out;
+                while ((*text != L'\0') && (out < end)) *out++ = *text++;
+                *out = L'\0';
+                return out;
+            }
+
+            wchar_t* AppendWideNumber(wchar_t* out, wchar_t* end, u64 value) noexcept
+            {
+                wchar_t digits[21] = {};
+                u32 count = 0;
+                do
+                {
+                    digits[count] = static_cast<wchar_t>(L'0' + (value % 10u));
+                    ++count;
+                    value /= 10u;
+                }
+                while ((value != 0u) && (count < 20u));
+
+                while ((count > 0u) && (out < end))
+                {
+                    --count;
+                    *out++ = digits[count];
+                }
+                *out = L'\0';
+                return out;
+            }
+
             char* AppendHex(char* out, char* end, unsigned long value) noexcept
             {
                 const char digits[16] = { '0', '1', '2', '3', '4', '5', '6', '7',
@@ -379,6 +411,51 @@ namespace VZ
         VZ::StartupTrace::Write(UsingDescriptorTable()
                                     ? L"  bindless: descriptor table (unbounded SRV array)\n"
                                     : L"  bindless: direct heap indexing (ResourceDescriptorHeap)\n");
+
+        // ---- the terrain MVP --------------------------------------------------
+        //
+        // Same stage number as the mesh PSO: a failure here is still "a graphics
+        // pipeline state could not be created", and the trace line names which one.
+        // Both fills are built now, not on the first 'G' - a PSO that only exists
+        // after a key press is a PSO no automated run ever validates.
+        failedStage = InitStage::PipelineState;
+        VZ::StartupTrace::Write(L"  stage 53: terrain pipeline state (solid + wireframe)\n");
+        if (!m_Terrain.Initialize(device.Device(), m_Shaders, Binding(),
+                                  swapChain.RenderTargetFormat(), swapChain.DepthStencilFormat(),
+                                  L"VectorZero Terrain"))
+        {
+            m_LastStage = failedStage;
+            VZ::StartupTrace::WriteHex(L"  terrain CreateGraphicsPipelineState hresult=",
+                                       static_cast<unsigned long>(m_Terrain.LastResult()));
+            char detail[kDiagnosticCapacity] = {};
+            char* out = detail;
+            char* end = detail + kDiagnosticCapacity - 1;
+            out = AppendText(out, end, "terrain pipeline (solid + wireframe): hresult=");
+            out = AppendNumber(out, end, static_cast<u32>(m_Terrain.LastResult()));
+            (void)out;
+            return WriteDiagnostic("", detail);
+        }
+
+        {
+            // The grid the pass just built, in the trace: 128 quads of 2 m is 256 m of
+            // ground and 98 304 vertices, and CI reads this line to prove the terrain
+            // path came up at all. Both numbers come from TerrainPass, so the trace
+            // cannot agree with a stale comment while disagreeing with the shader.
+            wchar_t line[192] = {};
+            wchar_t* out = line;
+            wchar_t* end = line + 191;
+            out = AppendWideText(out, end, L"  terrain: ");
+            out = AppendWideNumber(out, end, TerrainPass::kQuadsPerSide);
+            out = AppendWideText(out, end, L" x ");
+            out = AppendWideNumber(out, end, TerrainPass::kQuadsPerSide);
+            out = AppendWideText(out, end, L" quads of ");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kMetresPerQuad));
+            out = AppendWideText(out, end, L" m (");
+            out = AppendWideNumber(out, end, TerrainPass::kVertexCount);
+            out = AppendWideText(out, end, L" vertices), solid and wireframe PSOs ready (G toggles)\n");
+            (void)out;
+            VZ::StartupTrace::Write(line);
+        }
 
         // ---- bindless slots ---------------------------------------------------
         // The cube and the object array get their descriptors here. The visible
@@ -1943,6 +2020,50 @@ namespace VZ
             FlushBarriers();
             RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, objectSlot,
                        constants.Gpu);
+        }
+
+        // ---- the terrain MVP --------------------------------------------------
+        //
+        // Drawn last, after both cube draws, for a reason that is worth stating: the
+        // pyramid above is built from the depth buffer *before* this point, so the
+        // patch deliberately does not participate in occlusion culling yet. Drawing it
+        // first would make the ground an occluder (nice, but it changes what the
+        // culling statistics mean, and those are what the CI gates read); drawing it
+        // last keeps the pass additive. It is still depth-tested against the cubes,
+        // because it uses the same depth buffer with LESS_EQUAL.
+        //
+        // No barrier: the pass writes only the render target and the depth buffer,
+        // both already in their target states after the mesh draws.
+        if (m_Terrain.Enabled())
+        {
+            const Rhi::UploadRingBuffer::Allocation terrainConstants =
+                m_UploadRing.Allocate(sizeof(TerrainPass::FrameConstants),
+                                      Rhi::UploadRingBuffer::kDefaultAlignment);
+            if (!terrainConstants.IsValid())
+            {
+                char text[160] = {};
+                char* end = text + sizeof(text) - 1;
+                char* out = AppendText(text, end, "upload ring window is too small (terrain constants): ");
+                out = AppendNumber(out, end, sizeof(TerrainPass::FrameConstants));
+                out = AppendText(out, end, " bytes, window has ");
+                (void)AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
+                return WriteDiagnostic(text, nullptr);
+            }
+
+            // The camera position goes in as f32 metres - the shader subtracts it from
+            // the patch's absolute grid coordinates. Within the patch (a few hundred
+            // metres) that is exact to far better than a millimetre; the cubes keep
+            // their double-precision subtraction on the CPU because they are seen at
+            // ten kilometres, where it matters.
+            const Vec3d& eye = camera.WorldPosition();
+            const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
+                                            static_cast<f32>(eye.z) };
+            TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
+
+            if (!m_Terrain.Record(commandList, terrainConstants.Gpu))
+            {
+                return WriteDiagnostic("terrain: the draw could not be recorded", nullptr);
+            }
         }
 
         // The matrix the pyramid was just built with becomes "previous" for the next

@@ -47,6 +47,10 @@ namespace
         // drawing it - so 'the compute pass removed exactly what the rasterizer
         // would have removed' becomes a pixel count instead of an opinion.
         bool NoTriangleCull = false;
+        // --terrain-wire: start with the terrain in wireframe. The 'G' key toggles it
+        // interactively; this exists so a headless run can prove the *wireframe* PSO
+        // draws too (the solid one is what every other step exercises).
+        bool TerrainWire = false;
         // --no-vsync: present with SyncInterval 0 in a *visible* window. The default
         // is the playable one (vsync on); this is the acceptance mode for the device
         // removal, because the bug only appears when the CPU runs ahead of the GPU -
@@ -160,6 +164,7 @@ namespace
         // phase 2 has to rescue almost everything it rejected.
         options.Freeze = HasArgument(commandLine, L"--freeze");
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
+        options.TerrainWire = HasArgument(commandLine, L"--terrain-wire");
         options.NoVsync = HasArgument(commandLine, L"--no-vsync");
 
         // --frames N: present N frames instead of one and exit. This exists because
@@ -1176,6 +1181,15 @@ int WINAPI wWinMain(
         return static_cast<int>(failureCode);
     }
 
+    // The terrain starts in whichever fill the command line asked for, before the
+    // first frame is recorded - so a headless run exercises the same PSO a picture of
+    // it would have come from.
+    if (options.TerrainWire)
+    {
+        renderer->SetTerrainWireframe(true);
+        VZ::StartupTrace::Write(L"terrain: wireframe (--terrain-wire)\n");
+    }
+
     // The A/B switch of the geometry pass, before the first frame is recorded.
     if (options.NoTriangleCull)
     {
@@ -1400,6 +1414,15 @@ int WINAPI wWinMain(
             swapChain.SetVsyncEnabled(vsyncEnabled);
             VZ::StartupTrace::Write(vsyncEnabled ? L"vsync: on (the title shows the refresh rate)\n"
                                                  : L"vsync: off (the title shows the frame time)\n");
+        }
+
+        // 'G' switches the terrain between solid fill and wireframe. Both pipeline
+        // states were built at startup, so this only changes which one the next frame
+        // binds - there is nothing here that can fail, stall or rebuild.
+        if (input.WasPressed(VZ::Key::G))
+        {
+            const bool wireframe = renderer->ToggleTerrainWireframe();
+            VZ::StartupTrace::Write(wireframe ? L"terrain: wireframe\n" : L"terrain: solid fill\n");
         }
 
         if (input.WasPressed(VZ::Key::F))
