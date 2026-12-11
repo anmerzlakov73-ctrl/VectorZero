@@ -1344,9 +1344,9 @@ jobs:
           Stop-WithTrace ("fill and wireframe produced the same coverage ({0} pixels) - the fill mode never reached the rasterizer" -f $results['solid'].Drawn) ''
         }
 
-        Write-Host ("::notice::terrain-only: the patch covers {0} of {1} pixels ({2}%) filled and {3} ({4}%) as wireframe, with no cube draws in the frame" -f `
-          $results['solid'].Drawn, $results['solid'].Total, $results['solid'].Percent, `
-          $results['wire'].Drawn, $results['wire'].Percent)
+        Write-Host ("::notice::terrain-only: the patch covers {0:N0} of {1:N0} pixels ({2:F2}%) filled and {3:N0} ({4:F2}%) as wireframe, with no cube draws in the frame" -f `
+          $results['solid'].Drawn, $results['solid'].Total, (100.0 * $results['solid'].Drawn / $results['solid'].Total), `
+          $results['wire'].Drawn, (100.0 * $results['wire'].Drawn / $results['wire'].Total))
 
         Write-Host "terrain-only OK: both states reached the screen on their own, exit 0"
 
