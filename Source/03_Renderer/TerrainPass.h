@@ -122,13 +122,24 @@ namespace VZ
         constexpr u32 kStitchDirections = 4u;
 
         // The distance bands, in metres from the camera to a patch's centre: LOD 0 inside
-        // 45 m, LOD 1 to 90 m, LOD 2 to 150 m, LOD 3 beyond. They are deliberately short
-        // next to the 256 m of ground - a band has to be narrower than the ground is wide
-        // for one frame to hold several levels at once, which is the only way the seam
-        // between two of them can be looked at in a still picture. The ladder does not
-        // double any more: the cell does, but the bands are the thing being tuned, and an
-        // explicit table says what the rule is instead of hiding it in a ratio.
-        constexpr f32 kLodDistanceMetres[kLodCount - 1u] = { 45.0f, 90.0f, 150.0f };
+        // 70 m, LOD 1 to 140 m, LOD 2 to 210 m, LOD 3 beyond. Short next to the 256 m of
+        // ground, because a band has to be narrower than the ground is wide for one frame
+        // to hold several levels at once - and long enough that the patch under the camera
+        // is never coarse (see the first-band note below).
+        //
+        // The ladder does not double any more: the cell does, but the bands are the thing
+        // being tuned, and an explicit table says what the rule is instead of hiding it in
+        // a ratio.
+        constexpr f32 kLodDistanceMetres[kLodCount - 1u] = { 70.0f, 140.0f, 210.0f };
+
+        // Why the first band is 70 and not a round 64: the guarantee is that the patch
+        // under the camera *and the eight around it* are always drawn at LOD 0, wherever
+        // the camera stands. The worst case is the camera in a corner of its own 32 m
+        // patch, where the diagonal neighbour's centre is sqrt(2) * 48 m = 67.9 m away
+        // horizontally, plus up to 11 m vertically (hills of +-5.6 m against a camera 2 m
+        // up) - 68.8 m. 64 m would leave that one neighbour at LOD 1 four metres from
+        // home, which is exactly the "coarse ground under the feet" a person notices.
+        constexpr f32 kNearFieldGuaranteeMetres = 68.8f;
 
         // The far end of `lod`'s band: the distance at which a patch stops being drawn at
         // that level. Clamped rather than asserted, because the caller walks lod + 1.
@@ -195,6 +206,8 @@ namespace VZ
         // the patch does not. If that ever stops holding, midpoint morphing stops being
         // enough and the seam needs a different rule - so it is checked here.
         static_assert((LodQuadsPerPatch(0u) % 2u) == 0u, "even edge: no corner is ever a T-junction");
+        static_assert(kLodDistanceMetres[0] >= kNearFieldGuaranteeMetres,
+                      "the first band must cover the 3 x 3 block around the camera, or the ground under it can be coarse");
         static_assert(kLodDistanceMetres[0] < kLodDistanceMetres[1], "the bands must grow");
         static_assert(kLodDistanceMetres[1] < kLodDistanceMetres[2], "the bands must grow");
         static_assert(kLodDistanceMetres[2] < kTerrainMetres,

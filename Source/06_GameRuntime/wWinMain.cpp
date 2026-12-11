@@ -72,6 +72,10 @@ namespace
         // edge; these exist to move the eye to a known, nameable point.
         bool TerrainCornerSW = false;
         bool TerrainCornerNE = false;
+        // --terrain-lod-test: the LOD rule as a hard check, CPU only - no device, no window,
+        // no frame. It exists because "the ground under the camera is coarse" is not a
+        // thing a picture proves: the table is arithmetic, so the test reads the table.
+        bool TerrainLodTest = false;
         // --terrain-lod N: start at level N (0..3). '1'..'4' do the same interactively;
         // this exists so a headless run can measure all four grids.
         VZ::u32 TerrainLod = kNoTerrainLod;
@@ -224,6 +228,7 @@ namespace
         // camera instead of some fixed point of the ground.
         options.TerrainCornerSW = HasArgument(commandLine, L"--terrain-corner-sw");
         options.TerrainCornerNE = HasArgument(commandLine, L"--terrain-corner-ne");
+        options.TerrainLodTest = HasArgument(commandLine, L"--terrain-lod-test");
         // --terrain-only is what the default does now; it is still accepted so an older
         // command line (and the README of the previous run) keeps meaning what it said.
         options.TerrainLod = ParseNumberAfter(commandLine, L"--terrain-lod", kNoTerrainLod);
@@ -353,7 +358,7 @@ namespace
         AppendUnsigned(buffer, capacity, length, scaled % 10u);
     }
 
-    // "terrain: 8x8 auto (0:2 1:11 2:21 3:30) 3344 tris | 28 stitched edge(s), max LOD
+    // "terrain: 8x8 auto (0:8 1:22 2:22 3:12) 7712 tris | 28 stitched edge(s), max LOD
     // step 1 | nearest 20.50 m to a 1.5 m centre | camera (0.0, 6.0, -124.0)", followed by
     // the 8 x 8 level table itself - the launch view, where the near patches are at 2 m
     // cells, the middle of the field at 8 m and the far edge at 16 m.
@@ -411,6 +416,173 @@ namespace
         AppendText(gridLine, 160, gridLength, L" (south row first, -x to +x)");
         VZ::StartupTrace::Write(gridLine);
         VZ::StartupTrace::Write(L"\n");
+    }
+
+    // The patch a world point falls in: index = row * 8 + column, row 0 at z = -128 and
+    // column 0 at x = -128 - the same mapping TerrainDetail::PatchOriginX/Z builds the
+    // shader's constants from. A test that walks world coordinates and a shader that is
+    // handed patch indices therefore cannot disagree about which patch is which, and a
+    // sign or axis mistake in the mapping would fail the test rather than move a picture.
+    VZ::u32 PatchIndexAt(VZ::f32 x, VZ::f32 z) noexcept
+    {
+        const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
+        const VZ::f32 patch = VZ::TerrainPass::kPatchMetres;
+        const VZ::u32 perSide = VZ::TerrainPass::kPatchesPerSide;
+
+        VZ::f32 column = (x + extent) / patch;
+        VZ::f32 row = (z + extent) / patch;
+        if (column < 0.0f) column = 0.0f;
+        if (row < 0.0f) row = 0.0f;
+
+        VZ::u32 columnIndex = static_cast<VZ::u32>(column);
+        VZ::u32 rowIndex = static_cast<VZ::u32>(row);
+        if (columnIndex >= perSide) columnIndex = perSide - 1u;
+        if (rowIndex >= perSide) rowIndex = perSide - 1u;
+        return (rowIndex * perSide) + columnIndex;
+    }
+
+    // One viewpoint of the terrain LOD regression (--terrain-lod-test): build a pass, hand
+    // it a camera at ground level, read the table back and check the three properties the
+    // picture depends on. Returns the number of failed checks and prints one line per
+    // check, naming the patch and the level it got, so a failure is a sentence rather than
+    // a picture someone has to interpret.
+    struct LodViewpoint
+    {
+        const wchar_t* Name;
+        VZ::f32 X;
+        VZ::f32 Z;
+        bool RequiresFullNeighbourhood;   // the camera is far enough from the edge for all 3 x 3 patches to exist
+        VZ::f32 OppositeX;                // a point in the patch that must be coarse
+        VZ::f32 OppositeZ;
+        VZ::u32 OppositeLod;
+    };
+
+    VZ::u32 RunTerrainLodViewpoint(const LodViewpoint& viewpoint) noexcept
+    {
+        VZ::u32 failures = 0u;
+
+        // 2 m above the surface at the viewpoint: the low pass along the ground, which is
+        // where "coarse under the feet" would be most visible.
+        const VZ::f32 cameraY = VZ::TerrainPass::TerrainHeightAt(viewpoint.X, viewpoint.Z) + 2.0f;
+        const VZ::f32 camera[3] = { viewpoint.X, cameraY, viewpoint.Z };
+
+        {
+            wchar_t line[192] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 192, length, L"terrain-lod-test: ");
+            AppendText(line, 192, length, viewpoint.Name);
+            AppendText(line, 192, length, L", camera (");
+            AppendFixed1Signed(line, 192, length, viewpoint.X);
+            AppendText(line, 192, length, L", ");
+            AppendFixed1Signed(line, 192, length, cameraY);
+            AppendText(line, 192, length, L", ");
+            AppendFixed1Signed(line, 192, length, viewpoint.Z);
+            AppendText(line, 192, length, L"), 2 m above TerrainHeightAt\n");
+            VZ::StartupTrace::Write(line);
+        }
+
+        VZ::TerrainPass terrain;
+        terrain.UpdateLods(camera);
+
+        // (0) the table was computed from the position that was passed in - the check that
+        //     fails first if someone hands UpdateLods a camera-relative (0, 0, 0).
+        {
+            const VZ::f32 dx = terrain.LodCameraX() - camera[0];
+            const VZ::f32 dy = terrain.LodCameraY() - camera[1];
+            const VZ::f32 dz = terrain.LodCameraZ() - camera[2];
+            const bool same = ((dx * dx) + (dy * dy) + (dz * dz)) < 1.0e-6f;
+            VZ::StartupTrace::Write(same
+                ? L"terrain-lod-test:   the levels were computed from that camera\n"
+                : L"terrain-lod-test:   FAILED - the levels were not computed from that camera\n");
+            if (!same) ++failures;
+        }
+
+        const VZ::u32 underCamera = PatchIndexAt(viewpoint.X, viewpoint.Z);
+        const VZ::u32 underLod = terrain.PatchLod(underCamera);
+
+        // (1) the patch under the camera is LOD 0.
+        {
+            wchar_t line[192] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 192, length, L"terrain-lod-test:   patch ");
+            AppendUnsigned(line, 192, length, underCamera);
+            AppendText(line, 192, length, L" under the camera is LOD ");
+            AppendUnsigned(line, 192, length, underLod);
+            AppendText(line, 192, length, (underLod == 0u) ? L"\n" : L" - FAILED, it must be 0\n");
+            VZ::StartupTrace::Write(line);
+            if (underLod != 0u) ++failures;
+        }
+
+        // (2) the block around it is LOD 0 too. TerrainPass::kNearFieldGuaranteeMetres is
+        //     the arithmetic behind that promise: the worst-case distance from the camera to
+        //     a neighbour's centre is 68.8 m, and the first band is wider than that.
+        {
+            const VZ::u32 perSide = VZ::TerrainPass::kPatchesPerSide;
+            const VZ::i32 column = static_cast<VZ::i32>(underCamera % perSide);
+            const VZ::i32 row = static_cast<VZ::i32>(underCamera / perSide);
+
+            VZ::u32 checked = 0u;
+            VZ::u32 worst = 0u;
+            VZ::u32 worstPatch = underCamera;
+            for (VZ::i32 dz = -1; dz <= 1; ++dz)
+            {
+                for (VZ::i32 dx = -1; dx <= 1; ++dx)
+                {
+                    const VZ::i32 c = column + dx;
+                    const VZ::i32 r = row + dz;
+                    if ((c < 0) || (r < 0) || (c >= static_cast<VZ::i32>(perSide)) ||
+                        (r >= static_cast<VZ::i32>(perSide)))
+                    {
+                        continue;
+                    }
+
+                    const VZ::u32 patch = (static_cast<VZ::u32>(r) * perSide) + static_cast<VZ::u32>(c);
+                    const VZ::u32 lod = terrain.PatchLod(patch);
+                    ++checked;
+                    if (lod > worst)
+                    {
+                        worst = lod;
+                        worstPatch = patch;
+                    }
+                }
+            }
+
+            wchar_t line[224] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 224, length, L"terrain-lod-test:   ");
+            AppendUnsigned(line, 224, length, checked);
+            AppendText(line, 224, length, L" patch(es) around it, worst is patch ");
+            AppendUnsigned(line, 224, length, worstPatch);
+            AppendText(line, 224, length, L" at LOD ");
+            AppendUnsigned(line, 224, length, worst);
+            const bool fullNeighbourhood = (checked == 9u);
+            const bool ok = (worst == 0u) && (!viewpoint.RequiresFullNeighbourhood || fullNeighbourhood);
+            AppendText(line, 224, length, ok ? L"\n" : L" - FAILED, the near field must be LOD 0\n");
+            VZ::StartupTrace::Write(line);
+            if (!ok) ++failures;
+        }
+
+        // (3) the far side is coarse: a distance measured from the ground's centre (or from
+        //     a camera-relative origin) would get this one backwards.
+        {
+            const VZ::u32 opposite = PatchIndexAt(viewpoint.OppositeX, viewpoint.OppositeZ);
+            const VZ::u32 lod = terrain.PatchLod(opposite);
+
+            wchar_t line[224] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 224, length, L"terrain-lod-test:   patch ");
+            AppendUnsigned(line, 224, length, opposite);
+            AppendText(line, 224, length, L" at the far corner is LOD ");
+            AppendUnsigned(line, 224, length, lod);
+            AppendText(line, 224, length, (lod == viewpoint.OppositeLod) ? L"\n" : L" - FAILED, that is the wrong level\n");
+            VZ::StartupTrace::Write(line);
+            if (lod != viewpoint.OppositeLod) ++failures;
+        }
+
+        // (4) the seam rule's precondition still holds for this table.
+        if (terrain.MaxNeighbourGradient() > 1u) ++failures;
+
+        return failures;
     }
 
     // The window title is the telemetry channel: a /SUBSYSTEM:WINDOWS process has
@@ -1068,6 +1240,67 @@ int WINAPI wWinMain(
     // the world checksum with the one taken before the walk. Every step goes through
     // the same StreamToChunk() the render loop uses, so this is the shipped streaming
     // path, not a test-only one.
+    // ---- terrain LOD regression, CPU only ------------------------------------
+    //
+    // The rule is arithmetic, so it is checked without a device, a window or a frame:
+    // build the pass, hand it a camera and read the table. Hard check with its own exit
+    // code, because "the ground under the camera is coarse" is not something a screenshot
+    // proves and not something a warning catches.
+    //
+    // Two viewpoints. The first is the one that looks wrong when the rule is broken: a
+    // camera flying low (2 m above the surface) far from the origin and near the
+    // north-east corner. From there the patch under the camera is ~17 m away and has to be
+    // LOD 0, while the patch at the opposite corner is ~300 m away and has to be LOD 3 - a
+    // distance measured from the ground's centre, or from a camera-relative (0, 0, 0),
+    // would put the patch under the camera 141 m away and draw it at LOD 2. The second is
+    // inside the field, far enough from every edge for all nine patches of the 3 x 3 block
+    // to exist, so the "the camera and its eight neighbours are always LOD 0" promise is
+    // checked in full and not only in its clipped corner form.
+    if (options.TerrainLodTest)
+    {
+        // Three viewpoints, each earning its place:
+        //   (100, 100) - low, far from the centre, next to the north-east corner: the
+        //                report's case, and only four patches of the block exist.
+        //   (16, 16)   - inside the field, where all nine patches of the 3 x 3 block
+        //                exist, so the "camera and eight neighbours" promise is checked
+        //                in full. From the middle of the field the farthest patch centre
+        //                (patch 0, at (-112, -112)) is 181 m away, so its level is 2 and
+        //                not 3: the band table is not "far away means coarsest", and the
+        //                test says the level the distance predicts.
+        //   (32, 32)   - exactly on a patch corner, which is the worst case behind the
+        //                70 m first band: the diagonal patch of the block, patch 54 at
+        //                (80, 80), has its centre 67.9 m away horizontally. With a 64 m
+        //                band that one patch alone would drop to LOD 1 under the camera's
+        //                elbow, and this is the viewpoint that would show it.
+        const LodViewpoint viewpoints[] = {
+            { L"north-east corner", 100.0f, 100.0f, false, -100.0f, -100.0f, 3u },
+            { L"inside the field", 16.0f, 16.0f, true, -100.0f, -100.0f, 2u },
+            { L"on a patch corner", 32.0f, 32.0f, true, -100.0f, -100.0f, 2u },
+        };
+
+        VZ::u32 failures = 0u;
+        for (const LodViewpoint& viewpoint : viewpoints)
+        {
+            failures += RunTerrainLodViewpoint(viewpoint);
+        }
+
+        if (failures != 0u)
+        {
+            wchar_t summary[128] = {};
+            VZ::u32 length = 0;
+            AppendText(summary, 128, length, L"terrain-lod-test: FAILED - ");
+            AppendUnsigned(summary, 128, length, failures);
+            AppendText(summary, 128, length, L" check(s)\n");
+            VZ::StartupTrace::Write(summary);
+            return 65;
+        }
+
+        VZ::StartupTrace::Write(L"terrain-lod-test: passed - under every camera the patch and the block around it are "
+                                L"LOD 0, the far corner got the level its distance predicts, and the seam gradient "
+                                L"stays within one level\n");
+        return 0;
+    }
+
     if (options.StreamTest)
     {
         VZ::StartupTrace::Write(L"stream-test: walking the chunk grid\n");

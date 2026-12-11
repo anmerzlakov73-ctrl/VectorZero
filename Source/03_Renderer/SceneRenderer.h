@@ -510,7 +510,7 @@ namespace VZ
         static constexpr f32 TerrainLodBandMetres(u32 lod) noexcept { return TerrainPass::LodDistanceMetres(lod); }
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
 
-        // "8x8 auto (0:2 1:11 2:21 3:30) 3344 tris" or "8x8 LOD 2 fixed 2048 tris" - one
+        // "8x8 auto (0:8 1:22 2:22 3:12) 7712 tris" or "8x8 LOD 2 fixed 2048 tris" - one
         // formatter for the title and for the trace, so the two cannot describe different
         // decisions for the same frame. Returns the length written.
         u32 TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept;
