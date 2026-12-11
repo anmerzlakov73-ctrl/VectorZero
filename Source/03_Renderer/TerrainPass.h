@@ -138,11 +138,14 @@ namespace VZ
         //     change a level: a 3D distance does exactly that, and it is why the ground
         //     used to re-tessellate while walking over flat-looking relief;
         //   * to the nearest point of the patch's 32 m square, not to its centre. Centre
-        //     distance makes the corner between four patches - where the player actually
-        //     walks - 45 m away from all four of them at once, so the patch under the feet
-        //     changes level twice per patch as it is crossed. Edge distance is 0 inside the
-        //     patch and 0 on its boundary, so the patch under the camera has distance
-        //     exactly 0 and is never anything but LOD 0, at any height, on any slope.
+        //     distance jumps by a whole patch - 32 m - the instant the player crosses a
+        //     patch border, for the patch just entered and the one just left alike, so
+        //     walking a straight line re-levels two patches at every border without
+        //     anything changing under the player's feet. Edge distance changes by 0 in that
+        //     instant, because the patch being entered measures 0 before and after: it is
+        //     0 inside the patch and 0 on its boundary, so the patch under the camera has
+        //     distance exactly 0 and is never anything but LOD 0, at any height, on any
+        //     slope.
         constexpr f32 PatchDistanceSquaredXZ(f32 x, f32 z, f32 patchOriginX, f32 patchOriginZ) noexcept
         {
             const f32 maxX = patchOriginX + kPatchMetres;
