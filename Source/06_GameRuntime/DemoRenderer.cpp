@@ -54,6 +54,11 @@ namespace VZ
         }
     }
 
+    u32 DemoRenderer::SwapChainFenceBlocks() const noexcept
+    {
+        return (m_SwapChain != nullptr) ? m_SwapChain->FenceBlockCount() : 0u;
+    }
+
     bool DemoRenderer::Initialize(Rhi::RhiDevice& device,
                                   Rhi::RhiSwapChain& swapChain,
                                   bool forceDescriptorTable) noexcept
