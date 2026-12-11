@@ -93,6 +93,7 @@ namespace VZ
         constexpr f32 kPatchMetres = 256.0f;        // the patch, at every level
         constexpr f32 kHalfExtent = kPatchMetres * 0.5f;
         constexpr u32 kVerticesPerQuad = 6u;        // two triangles, no index buffer
+        constexpr u32 kTrianglesPerQuad = 2u;       // A C B | B C D
 
         constexpr u32 LodQuads(u32 lod) noexcept
         {
@@ -108,7 +109,7 @@ namespace VZ
         }
         constexpr u32 LodTriangleCount(u32 lod) noexcept
         {
-            return LodQuads(lod) * LodQuads(lod) * (kVerticesPerQuad / 2u);
+            return LodQuads(lod) * LodQuads(lod) * kTrianglesPerQuad;
         }
 
         static_assert(LodQuads(0u) == 128u, "LOD 0 is the reference grid");
@@ -156,6 +157,7 @@ namespace VZ
         static constexpr f32 kPatchMetres = TerrainDetail::kPatchMetres;
         static constexpr f32 kHalfExtent = TerrainDetail::kHalfExtent;
         static constexpr u32 kVerticesPerQuad = TerrainDetail::kVerticesPerQuad;
+        static constexpr u32 kTrianglesPerQuad = TerrainDetail::kTrianglesPerQuad;
 
         // b0: eight 32-bit values of grid description, mirrored by TerrainConstants in
         // Terrain.vs.hlsl. GridResolution is the quad count per side; it and CellSize
