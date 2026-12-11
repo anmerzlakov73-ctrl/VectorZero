@@ -307,11 +307,11 @@ namespace VZ
 
             bool wrote = false;
 
-            D3D12_DRED_AUTO_BREADCRUMB_OUTPUT breadcrumbs{};
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
             if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)))
             {
                 UINT32 nodes = 0;
-                for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pAutoBreadcrumbNode;
+                for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
                      (node != nullptr) && (nodes < 8u); node = node->pNext, ++nodes)
                 {
                     WriteBreadcrumbNode(node);
@@ -352,7 +352,7 @@ namespace VZ
                                                                            : L"(unnamed)");
                     VZ::StartupTrace::Write(L"\n");
                 }
-                for (const D3D12_DRED_ALLOCATION_NODE* node = pageFault.pHeadRecentFreedAllocationNodes;
+                for (const D3D12_DRED_ALLOCATION_NODE* node = pageFault.pHeadRecentFreedAllocationNode;
                      (node != nullptr); node = node->pNext)
                 {
                     VZ::StartupTrace::Write(L"  DRED: allocation freed just before the fault: ");
