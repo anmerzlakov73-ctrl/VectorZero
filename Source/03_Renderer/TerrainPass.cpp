@@ -9,7 +9,7 @@
 #pragma comment(lib, "dxgi.lib")
 
 //
-// TerrainPass.cpp - root signature, two rasterizer states, one draw.
+// TerrainPass.cpp - root signature, two rasterizer states, the clipmap rectangle list.
 //
 // The two pipeline states differ in exactly two fields of
 // D3D12_RASTERIZER_DESC:
@@ -112,39 +112,30 @@ namespace VZ
         m_Enabled = true;
         m_AutoLod = true;
         m_PinnedLod = 0u;
-        for (u32 index = 0; index < kPatchCount; ++index)
-        {
-            m_PatchLod[index] = 0u;
-            m_PatchStitch[index] = 0u;
-        }
-        m_NearestEdgeDistance = 0.0f;
-        m_NearestCentreDistance = 0.0f;
-        m_NearestHeight = 0.0f;
-        m_LodsValid = false;
+        m_RectCount = 0u;
+        m_CentreX = 0.0f;
+        m_CentreZ = 0.0f;
+        m_CameraOverBlock = false;
         RefreshCounters();
         m_LastResult = 0;
     }
 
-    // ---- the LOD decision -------------------------------------------------------
+    // ---- the clipmap ------------------------------------------------------------
     //
-    // Three passes, each of them cheap enough to run per frame:
+    // Two ways to fill the rectangle list, and nothing else in the pass:
     //
-    //   1. distance: level = the first band in kLodDistanceMetres (70/140/210 m) that
-    //      still covers the *horizontal* distance from the camera to the patch's nearest
-    //      edge - not in 3D, and not to the centre. The camera's own patch is 0 m away by
-    //      construction, so walking over it cannot make it coarser; a patch is measured
-    //      where the player would stand on it, so a slope cannot re-tessellate the ground
-    //      either. A patch may keep the level it already had until the distance is past
-    //      its band + kLodHysteresisMetres, which removes the flicker of a patch that sits
-    //      on a threshold while the player walks; refining is never delayed;
-    //   2. gradient: a neighbour may be at most one level away (see the stitch rule), so
-    //      a patch is refined until `lod <= min(neighbour) + 1` holds everywhere. The
-    //      update only ever *lowers* a level number - it refines, never coarsens - so it
-    //      terminates (below 0 it cannot go) and it never takes detail away from a patch
-    //      the distance rule decided on;
-    //   3. mask: each of the four directions is stitched when that neighbour ended up
-    //      coarser. One level coarser, never two, because of pass 2 - which is what makes
-    //      a single midpoint per odd vertex sufficient.
+    //   1. auto (the default): snap the camera to the 16 m grid, then walk the rings -
+    //      the LOD 0 block, then eight rectangles for each of rings 1..3 - and clip each
+    //      rectangle to the field. A rectangle lost to the clip is simply not appended:
+    //      the ring's square is the previous ring's square plus its frame, so the parts
+    //      of a frame that hang over the edge are parts no other ring has either;
+    //   2. pinned ('1'..'4'): one rectangle over the whole field at one level, which is
+    //      what the four grids look like in isolation and what the CI measures.
+    //
+    // The seam bits are decided per rectangle by the ring it belongs to (see RingRect),
+    // and then cleared by the clip where the edge it names is the field border rather
+    // than another ring's edge. There is no neighbour search left anywhere: the ring
+    // structure *is* the neighbour information.
     bool TerrainPass::SetLod(u32 lod) noexcept
     {
         if (lod >= kLodCount) return false;
@@ -157,30 +148,31 @@ namespace VZ
 
     void TerrainPass::ApplyPinnedLevel() noexcept
     {
-        for (u32 index = 0; index < kPatchCount; ++index)
-        {
-            m_PatchLod[index] = static_cast<u8>(m_PinnedLod);
-        }
-        // A uniform grid has no seams: every neighbour is at the same level.
-        for (u32 index = 0; index < kPatchCount; ++index) m_PatchStitch[index] = 0u;
-        // A pinned table is not a distance decision, so it is not a history for the
-        // hysteresis either: returning to auto with 'L' must start from the rule.
-        m_LodsValid = false;
+        m_RectCount = 0u;
+
+        const f32 cell = TerrainDetail::LodCellMetres(m_PinnedLod);
+        const u32 quads = TerrainDetail::UniformQuadsPerSide(m_PinnedLod);
+
+        Rect rect{};
+        rect.OriginX = -kHalfExtent;
+        rect.OriginZ = -kHalfExtent;
+        rect.CellSize = cell;
+        rect.QuadsX = quads;
+        rect.QuadsZ = quads;
+        rect.VertexCount = quads * quads * TerrainDetail::kVerticesPerQuad;
+        // A uniform grid has no seam inside it and nothing outside it: every edge of the
+        // one rectangle is the edge of the ground.
+        rect.StitchMask = 0u;
+        rect.Lod = m_PinnedLod;
+        m_Rects[0] = rect;
+        m_RectCount = 1u;
+
+        // Pinned mode has no rings, so the centre it reports is the field's, and the
+        // camera is inside the block whenever it is on the ground at all.
+        m_CentreX = 0.0f;
+        m_CentreZ = 0.0f;
+        m_CameraOverBlock = true;
         RefreshCounters();
-    }
-
-    u32 TerrainPass::NeighbourIndex(u32 index, u32 direction) noexcept
-    {
-        const u32 px = index % kPatchesPerSide;
-        const u32 pz = index / kPatchesPerSide;
-
-        switch (direction)
-        {
-        case 0u: return ((pz + 1u) < kPatchesPerSide) ? (index + kPatchesPerSide) : kNoNeighbour;
-        case 1u: return (pz > 0u) ? (index - kPatchesPerSide) : kNoNeighbour;
-        case 2u: return ((px + 1u) < kPatchesPerSide) ? (index + 1u) : kNoNeighbour;
-        default: return (px > 0u) ? (index - 1u) : kNoNeighbour;
-        }
     }
 
     f32 TerrainPass::TerrainHeightAt(f32 x, f32 z) noexcept
@@ -191,16 +183,27 @@ namespace VZ
                (kDiagonalAmplitude * std::sin((x + z) * (kFrequencyX * 2.0f)));
     }
 
-    f32 TerrainPass::PatchDistanceXZ(u32 index, f32 x, f32 z) noexcept
+    void TerrainPass::AppendRect(const TerrainDetail::ClippedRect& clipped, u32 lod) noexcept
     {
-        const f32 squared = TerrainDetail::PatchDistanceSquaredXZ(
-            x, z, TerrainDetail::PatchOriginX(index), TerrainDetail::PatchOriginZ(index));
-        return std::sqrt(squared);
+        if (!clipped.Valid) return;
+        if (m_RectCount >= kMaxRectangles) return;
+
+        Rect rect{};
+        rect.OriginX = clipped.OriginX;
+        rect.OriginZ = clipped.OriginZ;
+        rect.CellSize = TerrainDetail::LodCellMetres(lod);
+        rect.QuadsX = clipped.QuadsX;
+        rect.QuadsZ = clipped.QuadsZ;
+        rect.VertexCount = clipped.QuadsX * clipped.QuadsZ * TerrainDetail::kVerticesPerQuad;
+        rect.StitchMask = clipped.StitchMask;
+        rect.Lod = lod;
+        m_Rects[m_RectCount] = rect;
+        ++m_RectCount;
     }
 
     void TerrainPass::UpdateLods(const f32 cameraWorldPosition[3]) noexcept
     {
-        // Kept for the trace whether or not the table is recomputed below: the pinned path
+        // Kept for the trace whether or not the rings are rebuilt below: the pinned path
         // does not use a camera, but the line still has to name the camera of the frame.
         if (cameraWorldPosition != nullptr)
         {
@@ -217,195 +220,107 @@ namespace VZ
 
         if (!m_AutoLod)
         {
-            // Pinned: the table is already uniform and the counters follow it.
+            // Pinned: one uniform grid over the field, no rings.
             ApplyPinnedLevel();
             return;
         }
 
         if (cameraWorldPosition == nullptr)
         {
-            // No camera, no distance: the finest level everywhere is the honest default -
-            // it is what the ground looks like when nothing has been decided yet - and
-            // there is no history to carry into the next frame.
-            for (u32 index = 0; index < kPatchCount; ++index) m_PatchLod[index] = 0u;
-            m_NearestEdgeDistance = 0.0f;
-            m_NearestCentreDistance = 0.0f;
-            m_NearestHeight = 0.0f;
-            m_LodsValid = false;
-            ComputeStitchMasks();
+            // No camera, no centre: the block under the origin is the honest default - it
+            // is what the ground looks like when nothing has been decided yet.
+            m_CentreX = 0.0f;
+            m_CentreZ = 0.0f;
+            m_CameraOverBlock = false;
+            m_RectCount = 0u;
+            AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, 0.0f, 0.0f), 0u);
+            for (u32 lod = 1u; lod < kLodCount; ++lod)
+            {
+                for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
+                {
+                    AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), lod, 0.0f, 0.0f), lod);
+                }
+            }
             RefreshCounters();
             return;
         }
 
-        // 1. Distance, in the horizontal plane, from the camera to each patch's nearest
-        //    edge. Two deliberate omissions: the camera's height (a player walking up a
-        //    hillside must not re-tessellate the ground) and the patch's centre (the centre
-        //    is 45 m from the corner between four patches, which is where walking crosses,
-        //    so a centre-based rule re-levels the ground under the player on every patch
-        //    border). With the edge metric the patch under the camera measures exactly 0
-        //    and the eight around it at most sqrt(2) * 32 m = 45.25 m, so the near field
-        //    is LOD 0 by construction rather than by tuning.
-        const f32 cameraX = cameraWorldPosition[0];
-        const f32 cameraZ = cameraWorldPosition[2];
-        const bool haveHistory = m_LodsValid;
+        // The centre: the camera snapped to the 16 m grid. Only X and Z take part - the
+        // ground is a height field, and the camera's height is the player's, not the
+        // terrain's. The 16 m grid is the coarsest cell, and a multiple of every finer
+        // one, so all four rings keep their vertices on shared lines; it is also why the
+        // block under the player only ever moves in 16 m steps while the camera walks
+        // freely, which is the whole "the ground does not swim" property.
+        m_CentreX = TerrainDetail::SnapCentre(cameraWorldPosition[0]);
+        m_CentreZ = TerrainDetail::SnapCentre(cameraWorldPosition[2]);
 
-        f32 nearestEdgeDistance = 0.0f;
-        f32 nearestCentreDistance = 0.0f;
-        f32 nearestHeight = 0.0f;
+        const f32 offsetX = cameraWorldPosition[0] - m_CentreX;
+        const f32 offsetZ = cameraWorldPosition[2] - m_CentreZ;
+        const f32 blockHalf = kCentreSquareMetres * 0.5f;
+        m_CameraOverBlock = ((offsetX >= -blockHalf) && (offsetX <= blockHalf) &&
+                             (offsetZ >= -blockHalf) && (offsetZ <= blockHalf));
 
-        for (u32 index = 0; index < kPatchCount; ++index)
+        m_RectCount = 0u;
+
+        // The block, then the rings around it. Each rectangle is clipped to the field
+        // before it is kept, so nothing outside [-128, +128] is ever drawn and the shader
+        // never has to clamp.
+        AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, m_CentreX, m_CentreZ), 0u);
+        for (u32 lod = 1u; lod < kLodCount; ++lod)
         {
-            const f32 originX = TerrainDetail::PatchOriginX(index);
-            const f32 originZ = TerrainDetail::PatchOriginZ(index);
-            const f32 distanceSquared = TerrainDetail::PatchDistanceSquaredXZ(cameraX, cameraZ, originX, originZ);
-
-            // Compared squared: the decision is a threshold, so a square root per patch
-            // would buy nothing at all. The bands are walked in order, so a coarse level
-            // can never be chosen ahead of the band that covers it.
-            u32 lod = 0u;
-            while ((lod + 1u) < kLodCount)
+            for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
             {
-                const f32 band = TerrainDetail::LodDistanceMetres(lod);
-                if (distanceSquared < (band * band)) break;
-                ++lod;
-            }
-
-            // Hysteresis, one sided: a patch that was coarser a frame ago keeps that level
-            // until the distance is past the band plus the deadband. A patch that is now
-            // closer than its band takes the finer level at once - the near field is never
-            // late, only the far field is, and only by three metres.
-            if (haveHistory && (lod > m_PatchLod[index]))
-            {
-                const u32 previous = m_PatchLod[index];
-                const f32 hold = TerrainDetail::LodDistanceMetres(previous) + kLodHysteresisMetres;
-                if (distanceSquared < (hold * hold)) lod = previous;
-            }
-
-            m_PatchLod[index] = static_cast<u8>(lod);
-
-            const f32 distance = std::sqrt(distanceSquared);
-            if ((index == 0u) || (distance < nearestEdgeDistance))
-            {
-                nearestEdgeDistance = distance;
-            }
-
-            // The centre measurements are reported, not decided on: the centre distance is
-            // what the rule used to use, and the centre's height is what proves the CPU
-            // height field still matches the shader's.
-            const f32 centreX = TerrainDetail::PatchCentreX(index);
-            const f32 centreZ = TerrainDetail::PatchCentreZ(index);
-            const f32 dx = centreX - cameraX;
-            const f32 dz = centreZ - cameraZ;
-            const f32 centreDistance = std::sqrt((dx * dx) + (dz * dz));
-            if ((index == 0u) || (centreDistance < nearestCentreDistance))
-            {
-                nearestCentreDistance = centreDistance;
-                nearestHeight = TerrainHeightAt(centreX, centreZ);
+                AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), lod, m_CentreX, m_CentreZ), lod);
             }
         }
 
-        m_NearestEdgeDistance = nearestEdgeDistance;
-        m_NearestCentreDistance = nearestCentreDistance;
-        m_NearestHeight = nearestHeight;
-
-        // 2. Gradient limit: at most one level between neighbours. kLodCount passes are
-        //    enough because each pass can only lower a level by the difference the
-        //    previous one left, and the ladder is four rungs deep.
-        for (u32 pass = 0; pass < kLodCount; ++pass)
-        {
-            bool changed = false;
-            for (u32 index = 0; index < kPatchCount; ++index)
-            {
-                u32 finestNeighbour = kLodCount;
-                for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
-                {
-                    const u32 neighbour = NeighbourIndex(index, direction);
-                    if (neighbour == kNoNeighbour) continue;
-
-                    const u32 neighbourLod = m_PatchLod[neighbour];
-                    if (neighbourLod < finestNeighbour) finestNeighbour = neighbourLod;
-                }
-
-                if ((finestNeighbour < kLodCount) &&
-                    (static_cast<u32>(m_PatchLod[index]) > (finestNeighbour + 1u)))
-                {
-                    m_PatchLod[index] = static_cast<u8>(finestNeighbour + 1u);
-                    changed = true;
-                }
-            }
-            if (!changed) break;
-        }
-
-        // 3. Seams.
-        ComputeStitchMasks();
         RefreshCounters();
-
-        // The table is now a decision this pass made from a camera, which is exactly what
-        // the next frame's hysteresis compares against.
-        m_LodsValid = true;
-    }
-
-    void TerrainPass::ComputeStitchMasks() noexcept
-    {
-        for (u32 index = 0; index < kPatchCount; ++index)
-        {
-            u32 mask = 0u;
-            for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
-            {
-                const u32 neighbour = NeighbourIndex(index, direction);
-                if (neighbour == kNoNeighbour) continue;
-
-                const u32 neighbourLod = m_PatchLod[neighbour];
-                const u32 myLod = m_PatchLod[index];
-                if (neighbourLod > myLod) mask |= kStitchBit(direction);
-            }
-            m_PatchStitch[index] = static_cast<u8>(mask);
-        }
     }
 
     void TerrainPass::RefreshCounters() noexcept
     {
-        for (u32 lod = 0; lod < kLodCount; ++lod) m_PatchCountAtLod[lod] = 0u;
+        for (u32 lod = 0u; lod < kLodCount; ++lod)
+        {
+            m_RectsAtLod[lod] = 0u;
+            m_QuadsAtLod[lod] = 0u;
+        }
 
+        u32 quads = 0u;
         u32 vertices = 0u;
         u32 triangles = 0u;
         u32 stitched = 0u;
-        for (u32 index = 0; index < kPatchCount; ++index)
+        for (u32 index = 0u; index < m_RectCount; ++index)
         {
-            const u32 lod = m_PatchLod[index];
-            if (lod < kLodCount) ++m_PatchCountAtLod[lod];
-
-            vertices += TerrainDetail::LodVerticesPerPatch(lod);
-            triangles += TerrainDetail::LodTrianglesPerPatch(lod);
-            for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
+            const Rect& rect = m_Rects[index];
+            const u32 rectQuads = rect.QuadsX * rect.QuadsZ;
+            quads += rectQuads;
+            vertices += rect.VertexCount;
+            triangles += rectQuads * TerrainDetail::kTrianglesPerQuad;
+            if (rect.Lod < kLodCount)
             {
-                if ((m_PatchStitch[index] & kStitchBit(direction)) != 0u) ++stitched;
+                ++m_RectsAtLod[rect.Lod];
+                m_QuadsAtLod[rect.Lod] += rectQuads;
+            }
+            for (u32 direction = 0u; direction < TerrainDetail::kStitchDirections; ++direction)
+            {
+                if ((rect.StitchMask & (1u << direction)) != 0u) ++stitched;
             }
         }
 
+        m_QuadsDrawn = quads;
         m_VerticesDrawn = vertices;
         m_TrianglesDrawn = triangles;
         m_StitchedEdges = stitched;
+    }
 
-        // The stitch rule's precondition, measured on the table the draw will read: one
-        // midpoint per odd vertex is enough only while neighbours are at most one level
-        // apart, so the largest difference is what the telemetry reports.
-        u32 gradient = 0u;
-        for (u32 index = 0; index < kPatchCount; ++index)
-        {
-            const u32 myLod = m_PatchLod[index];
-            for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
-            {
-                const u32 neighbour = NeighbourIndex(index, direction);
-                if (neighbour == kNoNeighbour) continue;
-
-                const u32 neighbourLod = m_PatchLod[neighbour];
-                const u32 difference = (myLod > neighbourLod) ? (myLod - neighbourLod)
-                                                              : (neighbourLod - myLod);
-                if (difference > gradient) gradient = difference;
-            }
-        }
-        m_MaxGradient = gradient;
+    u32 TerrainPass::LevelAt(f32 x, f32 z) const noexcept
+    {
+        // Pinned first, and it is not a convenience: ApplyPinnedLevel parks the centre at the
+        // origin because there are no rings to place, so the ring rule would answer 0 for the
+        // middle of the field at every pinned level - a level nothing is drawn at. The map the
+        // trace prints and the level the draw uses have to be the same question.
+        if (!m_AutoLod) return m_PinnedLod;
+        return TerrainDetail::LevelCovering(x, z, m_CentreX, m_CentreZ);
     }
 
     void TerrainPass::WriteFrameConstants(void* destination,
@@ -463,28 +378,29 @@ namespace VZ
         // state is a pass that breaks when the other one changes.
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // A patch is exactly its root constants: origin, grid, cell size and stitch
-        // mask. GridResolution and CellSize come from the same table on the CPU and in
-        // the shader's arithmetic and always multiply out to the patch's 32 m, so a
-        // level changes the sampling of one patch and never its share of the ground.
+        // A rectangle is exactly its root constants: origin, grid, cell size and stitch
+        // mask. The CPU has already clipped it to the field, so the shader places the
+        // cells it is told and nothing else.
         //
-        // b1 once, then one draw per patch with its own seven root constants. The frame
-        // block (matrices, camera, colour, wave) is shared by all 64 patches, so it is
-        // bound outside the loop; everything that differs between patches is in b0.
+        // b1 once, then one draw per rectangle with its own eight root constants. The
+        // frame block (matrices, camera, colour, wave) is shared by all of them, so it is
+        // bound outside the loop; everything that differs between rectangles is in b0.
+        // Twenty-five draws is the most a frame can have: the block and three rings.
         commandList->SetGraphicsRootConstantBufferView(1, frameConstantsGpu);
 
-        for (u32 index = 0; index < kPatchCount; ++index)
+        for (u32 index = 0; index < m_RectCount; ++index)
         {
-            const u32 lod = m_PatchLod[index];
+            const Rect& rect = m_Rects[index];
 
             DrawConstants draw{};
-            draw.GridResolution = TerrainDetail::LodQuadsPerPatch(lod);
-            draw.VertexCount = TerrainDetail::LodVerticesPerPatch(lod);
+            draw.QuadsX = rect.QuadsX;
+            draw.QuadsZ = rect.QuadsZ;
+            draw.VertexCount = rect.VertexCount;
             draw.FillMode = m_WireframeEnabled ? 1u : 0u;
-            draw.CellSize = TerrainDetail::LodCellSize(lod);
-            draw.PatchOriginX = TerrainDetail::PatchOriginX(index);
-            draw.PatchOriginZ = TerrainDetail::PatchOriginZ(index);
-            draw.StitchMask = m_PatchStitch[index];
+            draw.CellSize = rect.CellSize;
+            draw.OriginX = rect.OriginX;
+            draw.OriginZ = rect.OriginZ;
+            draw.StitchMask = rect.StitchMask;
 
             commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
             commandList->DrawInstanced(draw.VertexCount, 1u, 0u, 0u);

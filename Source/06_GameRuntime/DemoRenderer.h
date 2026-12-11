@@ -116,36 +116,33 @@ namespace VZ
         // any angle.
         bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
 
-        // ---- terrain MVP ------------------------------------------------------
-        // 'G' flips the patch between solid fill and wireframe. Both PSOs are built
+        // ---- terrain: the clipmap rings ---------------------------------------
+        // 'G' flips the ground between solid fill and wireframe. Both PSOs are built
         // during initialization, so this never creates anything and cannot fail.
         bool ToggleTerrainWireframe() noexcept { return m_Scene.ToggleTerrainWireframe(); }
         void SetTerrainWireframe(bool wireframe) noexcept { m_Scene.SetTerrainWireframe(wireframe); }
         bool TerrainWireframe() const noexcept { return m_Scene.TerrainWireframe(); }
-        u32 TerrainVertexCount() const noexcept { return m_Scene.TerrainVertexCount(); }
+        VZ::u32 TerrainVertexCount() const noexcept { return m_Scene.TerrainVertexCount(); }
         void SetWorldDrawn(bool drawn) noexcept { m_Scene.SetWorldDrawn(drawn); }
         bool WorldDrawn() const noexcept { return m_Scene.WorldDrawn(); }
-        // '1'..'4' pin a level, 'L' returns to auto.
+        // '1'..'4' pin a level over the whole field, 'L' returns to the rings.
         bool SetTerrainLod(VZ::u32 lod) noexcept { return m_Scene.SetTerrainLod(lod); }
         void SetTerrainAutoLod(bool autoLod) noexcept { m_Scene.SetTerrainAutoLod(autoLod); }
         bool TerrainAutoLod() const noexcept { return m_Scene.TerrainAutoLod(); }
         VZ::u32 TerrainPinnedLod() const noexcept { return m_Scene.TerrainPinnedLod(); }
-        VZ::u32 TerrainPatchCountAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainPatchCountAtLod(lod); }
+        VZ::u32 TerrainRectCount() const noexcept { return m_Scene.TerrainRectCount(); }
+        VZ::u32 TerrainRectsAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainRectsAtLod(lod); }
+        VZ::u32 TerrainQuadsAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainQuadsAtLod(lod); }
         VZ::u32 TerrainStitchedEdgeCount() const noexcept { return m_Scene.TerrainStitchedEdgeCount(); }
-        VZ::u32 TerrainMaxNeighbourGradient() const noexcept { return m_Scene.TerrainMaxNeighbourGradient(); }
-        VZ::f32 TerrainNearestPatchEdgeDistance() const noexcept { return m_Scene.TerrainNearestPatchEdgeDistance(); }
-        VZ::f32 TerrainNearestPatchCentreDistance() const noexcept { return m_Scene.TerrainNearestPatchCentreDistance(); }
-        VZ::f32 TerrainNearestPatchCentreHeight() const noexcept { return m_Scene.TerrainNearestPatchCentreHeight(); }
+        VZ::f32 TerrainCentreX() const noexcept { return m_Scene.TerrainCentreX(); }
+        VZ::f32 TerrainCentreZ() const noexcept { return m_Scene.TerrainCentreZ(); }
+        bool TerrainCameraOverCentreBlock() const noexcept { return m_Scene.TerrainCameraOverCentreBlock(); }
         VZ::f32 TerrainLodCameraX() const noexcept { return m_Scene.TerrainLodCameraX(); }
         VZ::f32 TerrainLodCameraY() const noexcept { return m_Scene.TerrainLodCameraY(); }
         VZ::f32 TerrainLodCameraZ() const noexcept { return m_Scene.TerrainLodCameraZ(); }
         VZ::u32 TerrainLevelGrid(wchar_t* buffer, VZ::u32 capacity) const noexcept
         {
             return m_Scene.TerrainLevelGrid(buffer, capacity);
-        }
-        static constexpr VZ::f32 TerrainLodBandMetres(VZ::u32 lod) noexcept
-        {
-            return VZ::SceneRenderer::TerrainLodBandMetres(lod);
         }
         VZ::u32 TerrainTriangleCount() const noexcept { return m_Scene.TerrainTriangleCount(); }
         VZ::u32 TerrainSummary(wchar_t* buffer, VZ::u32 capacity) const noexcept

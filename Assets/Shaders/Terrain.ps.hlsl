@@ -12,23 +12,28 @@
 // the clear background is hard to read. One colour, one shade of it.
 // -----------------------------------------------------------------------------
 
+// b0: the same eight values the vertex shader is handed, in the same order. The pixel
+// shader needs one of them (the fill mode) and reads it at its x86-side offset, so the
+// two structs have to agree or the tint follows the wrong DWORD. Kept field-for-field
+// with TerrainConstants in Terrain.vs.hlsl, which is what TerrainPass::DrawConstants is
+// static_asserted against.
 struct TerrainConstants
 {
-    uint  QuadsPerSide;
-    uint  VertexCount;
+    uint  QuadsX;       // cells along X of this rectangle
+    uint  QuadsZ;       // cells along Z
+    uint  VertexCount;  // 6 * QuadsX * QuadsZ
     uint  FillMode;     // 0 solid, 1 wireframe
-    float StepMetres;
-    float HalfExtent;
-    uint  Reserved0;
-    uint  Reserved1;
-    uint  Reserved2;
+    float CellSize;     // metres between neighbours
+    float OriginX;      // world metres of the rectangle's minimum corner
+    float OriginZ;
+    uint  StitchMask;   // ring seam bits, unused here
 };
 
 struct TerrainFrame
 {
     row_major float4x4 ViewProjection;
     float4 CameraPosition;
-    float4 BaseColor;   // the patch's one colour
+    float4 BaseColor;   // the ground's one colour
     float4 WaveParams;
 };
 
