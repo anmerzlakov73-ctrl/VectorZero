@@ -1191,6 +1191,68 @@ jobs:
         }
         Write-Host "descriptor-table path OK: one frame presented, exit 0"
 
+    # DRED in a build that does not arm it by default.
+    #
+    # Device Removed Extended Data is what turns "the device was removed" into "the
+    # GPU stopped on this Dispatch, in this command list, faulting this allocation".
+    # It used to be armed inside #if defined(_DEBUG), which meant the one
+    # configuration that ever sees 0x887A0006 - a release build at a few hundred
+    # frames per second - was the one configuration that could not report where it
+    # happened. Arming it is a runtime setting now (--dred), and this step runs it in
+    # *both* configurations: the debug run would pass even if the release path were
+    # still compiled out, so the release job is the one that makes this a gate.
+    - name: Run smoke test (--smoke --dred, breadcrumbs armed in this build)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "dred-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke','--dred' -PassThru `
+          -RedirectStandardOutput "dred-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "dred-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(180000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke --dred did not finish within 180 s. trace: $partial"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($process.ExitCode -ne 0) {
+          Write-Host "::error::--smoke --dred exited with code $($process.ExitCode). trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch '--dred') {
+          Write-Host "::error::--dred was not honoured: the run never reported it. trace: $trace"
+          exit 1
+        }
+        # What CI can prove is that the *build* reached the DRED code path: the flag is
+        # plumbed and the arming block is not compiled out of this configuration. What
+        # it cannot prove is that the machine's Direct3D 12 runtime hands out DRED
+        # settings - a runner without them is a warning, not a verdict on the code.
+        if ($trace -notmatch 'DRED armed') {
+          if ($trace -match 'refused the DRED settings') {
+            Write-Host "::warning::this machine's Direct3D 12 runtime refused the DRED settings: --dred reached the arming code and did nothing with it. The acceptance run for 0x887A0006 needs a machine that grants them."
+            Write-Host "DRED plumbing OK (${{ matrix.configuration }}): --dred reached the arming code, this runtime refused it"
+            exit 0
+          }
+          Write-Host "::error::--dred reached neither an armed DRED nor a refusal: the arming block did not run at all in this build. trace: $trace"
+          exit 1
+        }
+        Write-Host "DRED OK: breadcrumbs armed in ${{ matrix.configuration }}, one frame presented, exit 0"
+
     # GPU-based validation: the one configuration of this test that can see what a
     # hanging driver sees.
     #

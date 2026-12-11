@@ -85,7 +85,15 @@ namespace VZ
             // catches exactly what a WARP run cannot: out-of-range UAV access, reads of
             // uninitialised resources and barrier hazards, i.e. the class of bug that
             // hangs real hardware instead of drawing the wrong pixel.
-            bool Initialize(bool forceWarp = false, bool gpuValidation = false) noexcept;
+            // `armDred` turns on Device Removed Extended Data (auto-breadcrumbs, page
+            // fault reporting and breadcrumb context) *before* the device is created,
+            // which is the only moment the runtime reads those settings. Debug builds
+            // pass true; a release build passes it when the run asked for it (--dred),
+            // because that is where a device removal is usually seen, and breadcrumbs
+            // cost 2-5% of the frame - which is enough to hide a race that only shows
+            // up at a few hundred frames per second.
+            bool Initialize(bool forceWarp = false, bool gpuValidation = false,
+                            bool armDred = false) noexcept;
             void Shutdown() noexcept;
 
             bool IsValid() const noexcept { return (m_Device != nullptr) && (m_CommandQueue != nullptr); }

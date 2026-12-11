@@ -393,11 +393,22 @@ namespace VZ
         }
 
         // The object array lives in the upload ring and moves every frame, so its
-        // slot is created empty here and re-pointed in RecordFrame().
-        m_ObjectSlot = m_Bindless.CreateRawBufferSrv(m_UploadRing.Resource(), 0, FrameObjectBufferBytes());
-        if (m_ObjectSlot == Rhi::BindlessHeap::kInvalidSlot)
+        // slots are created here and re-pointed in RecordFrame(). One per frame in
+        // flight, because a descriptor is read by the GPU when it executes a command
+        // list: a single slot rewritten every frame races the frames still in the
+        // queue, and at 500 fps without vsync (where the CPU is two frames ahead) the
+        // driver can read a half-written 64-bit address and fault on it. With one slot
+        // per frame, the descriptor written this frame belongs to the slot whose own
+        // frame the ring has already proven retired.
+        for (u32 slotIndex = 0; slotIndex < Rhi::UploadRingBuffer::kFramesInFlight; ++slotIndex)
         {
-            return WriteDiagnostic("bindless SRV for the object array failed", nullptr);
+            m_ObjectSlots[slotIndex] =
+                m_Bindless.CreateRawBufferSrv(m_UploadRing.Resource(), 0, FrameObjectBufferBytes());
+            if (m_ObjectSlots[slotIndex] == Rhi::BindlessHeap::kInvalidSlot)
+            {
+                return WriteDiagnostic("bindless SRV for the object array failed (one per frame "
+                                       "in flight, see SceneRenderer::m_ObjectSlots)", nullptr);
+            }
         }
 
         // ---- the scene --------------------------------------------------------
@@ -986,7 +997,10 @@ namespace VZ
 
         if (m_Bindless.IsValid())
         {
-            m_Bindless.Release(m_ObjectSlot);
+            for (u32 slotIndex = 0; slotIndex < Rhi::UploadRingBuffer::kFramesInFlight; ++slotIndex)
+            {
+                m_Bindless.Release(m_ObjectSlots[slotIndex]);
+            }
             m_Bindless.Release(m_CounterUavSlot);
             m_Bindless.Release(m_VisibleSlot);
             m_Bindless.Release(m_VisiblePhase2Slot);
@@ -1043,7 +1057,10 @@ namespace VZ
         m_HiZState = D3D12_RESOURCE_STATE_COMMON;
         for (u32 index = 0; index < 16u; ++index) m_PrevViewProjection[index] = 0.0f;
         m_SwapChain = nullptr;
-        m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
+        for (u32 slotIndex = 0; slotIndex < Rhi::UploadRingBuffer::kFramesInFlight; ++slotIndex)
+        {
+            m_ObjectSlots[slotIndex] = Rhi::BindlessHeap::kInvalidSlot;
+        }
         m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;
         m_VisiblePhase2Slot = Rhi::BindlessHeap::kInvalidSlot;
         m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
@@ -1148,6 +1165,7 @@ namespace VZ
     void SceneRenderer::RecordTriangleDraw(ID3D12GraphicsCommandList* commandList,
                                            ID3D12Resource* arguments,
                                            u32 triangleSlot,
+                                           u32 objectSlot,
                                            D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept
     {
         m_Bindless.Bind(commandList);        // SetDescriptorHeaps
@@ -1168,7 +1186,7 @@ namespace VZ
         DrawConstants draw{};
         draw.VertexSlot = m_VertexSlot;
         draw.VisibleSlot = m_VisibleSlot;
-        draw.ObjectSlot = m_ObjectSlot;
+        draw.ObjectSlot = objectSlot;
         draw.VertexCount = kVertexCount;
         draw.TriangleSlot = triangleSlot;
         draw.VertexShift = Geometry::kVertexShift;
@@ -1293,6 +1311,7 @@ namespace VZ
     void SceneRenderer::RecordDraw(ID3D12GraphicsCommandList* commandList,
                                    ID3D12Resource* arguments,
                                    u32 visibleSlot,
+                                   u32 objectSlot,
                                    D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept
     {
         m_Bindless.Bind(commandList);        // SetDescriptorHeaps
@@ -1309,7 +1328,7 @@ namespace VZ
         DrawConstants draw{};
         draw.VertexSlot = m_VertexSlot;
         draw.VisibleSlot = visibleSlot;
-        draw.ObjectSlot = m_ObjectSlot;
+        draw.ObjectSlot = objectSlot;
         draw.VertexCount = kVertexCount;
         draw.ObjectCount = FrameObjectCount();
         commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
@@ -1472,9 +1491,14 @@ namespace VZ
 
         std::memcpy(objects.Cpu, objectSource, static_cast<usize>(frameObjectBytes));
 
-        // Re-point the bindless slot at this frame's segment: one descriptor
-        // write, and the shaders keep using the slot number they were given.
-        m_Bindless.UpdateRawBufferSrv(m_ObjectSlot, m_UploadRing.Resource(), objects.Offset, objects.Size);
+        // Re-point *this frame's* descriptor at this frame's segment. The slice is the
+        // slot's: the frame that used it last has retired (BeginFrame waited for its
+        // fence before the ring handed the window over), so nothing is still reading
+        // the descriptor being written - which is the whole reason there are three of
+        // them. frameSlot comes from the swap chain's back-buffer index; the modulo is
+        // the array bound rather than a belief about that index.
+        const u32 objectSlot = m_ObjectSlots[frameSlot % Rhi::UploadRingBuffer::kFramesInFlight];
+        m_Bindless.UpdateRawBufferSrv(objectSlot, m_UploadRing.Resource(), objects.Offset, objects.Size);
 
         // ---- the culling camera ------------------------------------------------
         //
@@ -1587,7 +1611,9 @@ namespace VZ
                 while ((count > 0u) && (length < 95u)) numbers[length++] = digits[--count];
             };
             appendSlot(m_VertexSlot);
-            appendSlot(m_ObjectSlot);
+            appendSlot(m_ObjectSlots[0]);
+            appendSlot(m_ObjectSlots[1]);
+            appendSlot(m_ObjectSlots[2]);
             appendSlot(m_VisibleSlot);
             appendSlot(m_VisiblePhase2Slot);
             appendSlot(m_CounterUavSlot);
@@ -1595,8 +1621,8 @@ namespace VZ
             appendSlot(m_HiZ.SrvSlot());
             numbers[length] = L'\0';
             VZ::StartupTrace::Write(numbers);
-            VZ::StartupTrace::Write(L" (vertex, objects, phase1 list, phase2 list, counter, "
-                                    L"depth SRV, pyramid SRV)\n");
+            VZ::StartupTrace::Write(L" (vertex, objects frame 0/1/2, phase1 list, phase2 list, "
+                                    L"counter, depth SRV, pyramid SRV)\n");
         }
 
         // ---- every buffer back to UAV ----------------------------------------
@@ -1721,7 +1747,7 @@ namespace VZ
 
             FlushBarriers();
             RecordTriangleDraw(commandList, m_TriangleArguments1.Resource(), m_TriangleStreamSlot1,
-                               constants.Gpu);
+                               objectSlot, constants.Gpu);
         }
         else
         {
@@ -1729,7 +1755,8 @@ namespace VZ
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
             FlushBarriers();
-            RecordDraw(commandList, m_ArgumentsPhase1.Resource(), m_VisibleSlot, constants.Gpu);
+            RecordDraw(commandList, m_ArgumentsPhase1.Resource(), m_VisibleSlot, objectSlot,
+                       constants.Gpu);
         }
 
         // The list is written again by the next frame's phase 1; keeping it a UAV
@@ -1904,7 +1931,7 @@ namespace VZ
         {
             FlushBarriers();
             RecordTriangleDraw(commandList, m_TriangleArguments2.Resource(), m_TriangleStreamSlot2,
-                               constants.Gpu);
+                               objectSlot, constants.Gpu);
         }
         else
         {
@@ -1914,7 +1941,8 @@ namespace VZ
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
             FlushBarriers();
-            RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, constants.Gpu);
+            RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, objectSlot,
+                       constants.Gpu);
         }
 
         // The matrix the pyramid was just built with becomes "previous" for the next
