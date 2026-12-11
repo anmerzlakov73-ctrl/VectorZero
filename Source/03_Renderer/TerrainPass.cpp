@@ -182,8 +182,23 @@ namespace VZ
                (kDiagonalAmplitude * std::sin((x + z) * (kFrequencyX * 2.0f)));
     }
 
-    void TerrainPass::UpdateLods(const f32 cameraPosition[3]) noexcept
+    void TerrainPass::UpdateLods(const f32 cameraWorldPosition[3]) noexcept
     {
+        // Kept for the trace whether or not the table is recomputed below: the pinned path
+        // does not use a camera, but the line still has to name the camera of the frame.
+        if (cameraWorldPosition != nullptr)
+        {
+            m_LodCamera[0] = cameraWorldPosition[0];
+            m_LodCamera[1] = cameraWorldPosition[1];
+            m_LodCamera[2] = cameraWorldPosition[2];
+        }
+        else
+        {
+            m_LodCamera[0] = 0.0f;
+            m_LodCamera[1] = 0.0f;
+            m_LodCamera[2] = 0.0f;
+        }
+
         if (!m_AutoLod)
         {
             // Pinned: the table is already uniform and the counters follow it.
@@ -191,7 +206,7 @@ namespace VZ
             return;
         }
 
-        if (cameraPosition == nullptr)
+        if (cameraWorldPosition == nullptr)
         {
             // No camera, no distance: the finest level everywhere is the honest default -
             // it is what the ground looks like when nothing has been decided yet.
@@ -217,9 +232,13 @@ namespace VZ
             const f32 centreZ = TerrainDetail::PatchCentreZ(index);
             const f32 centreY = TerrainHeightAt(centreX, centreZ);
 
-            const f32 dx = centreX - cameraPosition[0];
-            const f32 dy = centreY - cameraPosition[1];
-            const f32 dz = centreZ - cameraPosition[2];
+            // From the frame's eye to this patch's centre - the whole rule in three
+            // subtractions. No reference point of the ground's own (its centre, the
+            // origin) appears here: a patch's level depends on the camera and on nothing
+            // else, which is what makes the level pattern move with the player.
+            const f32 dx = centreX - cameraWorldPosition[0];
+            const f32 dy = centreY - cameraWorldPosition[1];
+            const f32 dz = centreZ - cameraWorldPosition[2];
             const f32 distanceSquared = (dx * dx) + (dy * dy) + (dz * dz);
 
             // Compared squared: the decision is a threshold, so a square root per patch

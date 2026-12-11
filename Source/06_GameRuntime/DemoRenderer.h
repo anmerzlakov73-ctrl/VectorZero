@@ -135,6 +135,13 @@ namespace VZ
         VZ::u32 TerrainMaxNeighbourGradient() const noexcept { return m_Scene.TerrainMaxNeighbourGradient(); }
         VZ::f32 TerrainNearestPatchDistance() const noexcept { return m_Scene.TerrainNearestPatchDistance(); }
         VZ::f32 TerrainNearestPatchCentreHeight() const noexcept { return m_Scene.TerrainNearestPatchCentreHeight(); }
+        VZ::f32 TerrainLodCameraX() const noexcept { return m_Scene.TerrainLodCameraX(); }
+        VZ::f32 TerrainLodCameraY() const noexcept { return m_Scene.TerrainLodCameraY(); }
+        VZ::f32 TerrainLodCameraZ() const noexcept { return m_Scene.TerrainLodCameraZ(); }
+        VZ::u32 TerrainLevelGrid(wchar_t* buffer, VZ::u32 capacity) const noexcept
+        {
+            return m_Scene.TerrainLevelGrid(buffer, capacity);
+        }
         static constexpr VZ::f32 TerrainLodBandMetres(VZ::u32 lod) noexcept
         {
             return VZ::SceneRenderer::TerrainLodBandMetres(lod);

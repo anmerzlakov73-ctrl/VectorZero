@@ -1451,6 +1451,86 @@ jobs:
         if ([math]::Abs($nearHeight) -gt 5.7) {
           Stop-WithTrace ("the nearest patch centre reports a height of {0} m, outside the wave's +-5.6 m: the CPU height field does not match the shader's" -f $nearHeight) $auto.Trace
         }
+
+        # ---- the LOD pattern follows the camera, not the ground -----------------
+        #
+        # Two runs, two corners of the 256 m ground, 271 m apart (the largest separation
+        # it offers). Each reports the camera the decision was made from and the 8 x 8
+        # level table that decision produced. If the distance were measured from a fixed
+        # point of the ground - its centre, the origin, the middle of the first patch -
+        # both runs would print the same table. So the property is a string comparison:
+        # the tables differ, and the 2 m cells are under the camera in each of them, i.e.
+        # in the southern rows for the south-west camera and in the northern rows for the
+        # north-east one.
+        function Get-TerrainLevels([string]$trace) {
+          $match = [regex]::Match($trace, 'terrain: levels ([0-9 ]+) [(]south row first')
+          if (-not $match.Success) { return @() }
+          return ($match.Groups[1].Value.Trim() -split '\s+')
+        }
+        function Get-TerrainLodCamera([string]$trace) {
+          $match = [regex]::Match($trace, 'camera [(](-?[0-9]+[.][0-9]), (-?[0-9]+[.][0-9]), (-?[0-9]+[.][0-9])[)]')
+          if (-not $match.Success) { return '' }
+          return ($match.Groups[1].Value + ',' + $match.Groups[2].Value + ',' + $match.Groups[3].Value)
+        }
+
+        $swRun = Invoke-Terrain 'corner-sw' @('--terrain-corner-sw')
+        if ($swRun.ExitCode -ne 0) {
+          Stop-WithTrace "--smoke --terrain-corner-sw exited with code $($swRun.ExitCode)" $swRun.Trace
+        }
+        if ($swRun.Trace -notmatch 'camera: terrain corner view - south-west corner') {
+          Stop-WithTrace 'the south-west corner run did not report its viewpoint' $swRun.Trace
+        }
+
+        $neRun = Invoke-Terrain 'corner-ne' @('--terrain-corner-ne')
+        if ($neRun.ExitCode -ne 0) {
+          Stop-WithTrace "--smoke --terrain-corner-ne exited with code $($neRun.ExitCode)" $neRun.Trace
+        }
+        if ($neRun.Trace -notmatch 'camera: terrain corner view - north-east corner') {
+          Stop-WithTrace 'the north-east corner run did not report its viewpoint' $neRun.Trace
+        }
+
+        $swLevels = @(Get-TerrainLevels $swRun.Trace)
+        $neLevels = @(Get-TerrainLevels $neRun.Trace)
+        if ($swLevels.Count -ne 8) {
+          Stop-WithTrace ("the south-west run did not report an 8-row level table (got {0} row(s))" -f $swLevels.Count) $swRun.Trace
+        }
+        if ($neLevels.Count -ne 8) {
+          Stop-WithTrace ("the north-east run did not report an 8-row level table (got {0} row(s))" -f $neLevels.Count) $neRun.Trace
+        }
+        if ((($swLevels -join '').Length) -ne 64) {
+          Stop-WithTrace 'the south-west level table does not describe 64 patches' $swRun.Trace
+        }
+        if ((($neLevels -join '').Length) -ne 64) {
+          Stop-WithTrace 'the north-east level table does not describe 64 patches' $neRun.Trace
+        }
+
+        # The camera the decision was made from is the camera the run was placed at.
+        $swCamera = Get-TerrainLodCamera $swRun.Trace
+        if ($swCamera -ne '-120.0,6.0,-120.0') {
+          Stop-WithTrace ("the south-west run decided its levels from camera ({0}), not from the render camera (-120.0,6.0,-120.0)" -f $swCamera) $swRun.Trace
+        }
+        $neCamera = Get-TerrainLodCamera $neRun.Trace
+        if ($neCamera -ne '120.0,6.0,120.0') {
+          Stop-WithTrace ("the north-east run decided its levels from camera ({0}), not from the render camera (120.0,6.0,120.0)" -f $neCamera) $neRun.Trace
+        }
+
+        # The 2 m band is where the camera is: southern rows for the south-west camera,
+        # northern rows for the north-east one, and never at the far end in either.
+        if ($swLevels[0] -notmatch '0') {
+          Stop-WithTrace ("the south-west camera has no LOD 0 patch in its own southern row ({0}) - the table is not following the camera" -f $swLevels[0]) $swRun.Trace
+        }
+        if ($swLevels[7] -match '0') {
+          Stop-WithTrace ("the south-west camera has an LOD 0 patch 236 m away in the northern row ({0})" -f $swLevels[7]) $swRun.Trace
+        }
+        if ($neLevels[7] -notmatch '0') {
+          Stop-WithTrace ("the north-east camera has no LOD 0 patch in its own northern row ({0}) - the table is not following the camera" -f $neLevels[7]) $neRun.Trace
+        }
+        if ($neLevels[0] -match '0') {
+          Stop-WithTrace ("the north-east camera has an LOD 0 patch 236 m away in the southern row ({0})" -f $neLevels[0]) $neRun.Trace
+        }
+        if ((($swLevels -join '') -eq ($neLevels -join ''))) {
+          Stop-WithTrace ("both corners produced the same level table ({0}) - the decision does not depend on the camera" -f ($swLevels -join ' ')) $swRun.Trace
+        }
         if ($stitched -le 0) {
           Stop-WithTrace ("auto-LOD reported mixed levels ({0}) but no stitched edge - the seam mask is not following the table" -f ($counts -join ':')) $auto.Trace
         }
@@ -1471,8 +1551,10 @@ jobs:
 
         Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}, nearest centre {9} m at {10} m" -f `
           $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient, $nearDistance, $nearHeight)
+        Write-Host ("::notice::terrain corners: south-west ({0}) -> {1}; north-east ({2}) -> {3}" -f `
+          $swCamera, ($swLevels -join ' '), $neCamera, ($neLevels -join ' '))
 
-        Write-Host "terrain OK: four pinned levels, each reporting its own triangles, wireframe distinct, auto-LOD reaching all four levels at once with stitched seams"
+        Write-Host "terrain OK: four pinned levels, each reporting its own triangles, wireframe distinct, auto-LOD reaching all four levels at once with stitched seams, and a level table that moves with the camera between two opposite corners"
 
     # DRED in a build that does not arm it by default.
     #

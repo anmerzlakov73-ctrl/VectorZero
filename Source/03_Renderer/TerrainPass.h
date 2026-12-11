@@ -325,7 +325,14 @@ namespace VZ
         // camera position. O(patches * levels), no allocation, no GPU readback: the
         // decision is a distance and a 4-bit mask per patch, and at 64 patches it is not
         // worth a compute dispatch - it is worth being readable.
-        void UpdateLods(const f32 cameraPosition[3]) noexcept;
+        //
+        // `cameraWorldPosition` is RenderCamera::WorldPosition(), i.e. the eye of the
+        // frame that is being recorded: every patch is measured from that point to its own
+        // centre, so the level pattern is a function of where the player stands and moves
+        // with the camera. Nothing here reads a fixed reference point - and the position
+        // is kept (LodCameraX/Y/Z) so the trace can print the one that was actually used
+        // instead of the one someone believes was passed.
+        void UpdateLods(const f32 cameraWorldPosition[3]) noexcept;
 
         // ---- what the last UpdateLods() decided ---------------------------------
         u32 PatchLod(u32 index) const noexcept { return (index < kPatchCount) ? m_PatchLod[index] : 0u; }
@@ -350,6 +357,14 @@ namespace VZ
         // terrain height and measured to a flat plane cannot report a non-zero centre.
         f32 NearestPatchDistance() const noexcept { return m_NearestDistance; }
         f32 NearestPatchCentreHeight() const noexcept { return m_NearestHeight; }
+
+        // The camera the levels above were computed from - the frame's render eye, kept
+        // only so the trace can print it. If this ever disagreed with the camera the frame
+        // was drawn from, the LOD pattern would describe a viewpoint nobody is looking
+        // through.
+        f32 LodCameraX() const noexcept { return m_LodCamera[0]; }
+        f32 LodCameraY() const noexcept { return m_LodCamera[1]; }
+        f32 LodCameraZ() const noexcept { return m_LodCamera[2]; }
 
         // Fills a caller-provided ring allocation with one frame's b1 block. Static
         // because the memory is the caller's: the ring belongs to SceneRenderer, and
@@ -403,6 +418,7 @@ namespace VZ
         u32 m_MaxGradient = 0;
         f32 m_NearestDistance = 0.0f;
         f32 m_NearestHeight = 0.0f;
+        f32 m_LodCamera[3] = { 0.0f, 0.0f, 0.0f };
 
         long m_LastResult = 0;
     };
