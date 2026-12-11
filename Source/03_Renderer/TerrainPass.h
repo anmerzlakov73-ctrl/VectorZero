@@ -9,27 +9,26 @@
 #include "03_Renderer/ShaderCache.h"
 
 //
-// TerrainPass.h - the terrain MVP: one static patch, one flat colour, two PSOs.
+// TerrainPass.h - the terrain MVP: a patch grid, distance LOD, seams without
+// T-junctions, one flat colour, two PSOs.
 //
-// What it is: a regular 256 m x 256 m patch centred on the world origin, displaced
-// by an analytic wave, drawn in a single flat colour - and the same geometry drawn
-// as a wireframe when the user presses 'G'. The patch keeps its world size and
-// changes its resolution instead: four levels of detail, 128 x 128 quads of 2 m at
-// LOD 0 down to 16 x 16 quads of 16 m at LOD 3 ('1'..'4'). Nothing else: no
-// texture, no lighting, no collision, no streaming, no stitching of neighbouring
-// levels. It is a prototype of the *pass*, and its value is that it exercises the
-// draw path with the smallest possible number of moving parts.
+// What it is: 256 m x 256 m of ground centred on the world origin, split into 8 x 8
+// patches of 32 m, displaced by an analytic wave, drawn in a single flat colour - and
+// the same geometry drawn as a wireframe when the user presses 'G'. Each patch gets
+// its own level of detail, chosen from the distance between the camera and the patch
+// centre (2 m cells at LOD 0, doubling to 16 m at LOD 3), and neighbouring patches of
+// different levels are stitched so that no T-junction is left in the mesh. Nothing
+// else: no texture, no lighting, no collision, no streaming.
 //
 // Why it is worth having:
+//   * the LOD decision is a distance and the seam is a 4-bit mask, so the whole
+//     mechanism is visible in the constants of one draw call: GridResolution, CellSize
+//     and StitchMask say exactly what the patch is going to look like;
 //   * it is procedural - the vertex shader enumerates the grid from SV_VertexID
 //     (see Terrain.vs.hlsl), so it needs no vertex buffer, no index buffer, no
 //     input layout and no bindless slot. When the terrain draws, the root
 //     signature, the constant layout, the winding and the camera-relative
 //     convention are all proven at once;
-//   * the level of detail is one pair of numbers in the root constants, so changing
-//     it changes the draw and nothing else: same PSO, same shader, same constants
-//     layout, no re-creation, no resource - which is what makes it useful for
-//     debugging the grid itself;
 //   * it is camera-relative like every other pass: the shader subtracts the camera
 //     position before the projection, and the CPU hands it the same
 //     ViewProjection (eye at the origin) the mesh pass uses. A patch built any
@@ -39,6 +38,15 @@
 //     the depth buffer and the render target the mesh draws already left in the
 //     right states. That is the whole state contract, and it is why Record() can
 //     be called after the mesh draws without touching BarrierBatch.
+//
+// Seams: a patch whose neighbour is one level coarser has twice as many vertices along
+// the shared edge, so the odd ones are T-junctions - they sit on the neighbour's
+// segment without being part of it, and the analytic wave pulls them off it. The CPU
+// writes the four directions into StitchMask and the vertex shader moves those odd
+// vertices onto the straight line between their even neighbours; the two edges then
+// describe the same polyline and the crack is gone by construction rather than by a
+// skirt that hides it. The gradient is limited to one level between neighbours (see
+// UpdateLods), because one midpoint is what a 2:1 difference needs.
 //
 // Binding model: b0 root constants (the grid, so the shader places exactly the
 // cells the CPU counted) and b1 root CBV (the matrices, ring-allocated per frame
@@ -71,110 +79,146 @@ namespace VZ
     using f64 = double;
     using usize = std::size_t;
 
-    // ---- the levels of detail, as arithmetic ------------------------------------
+    // ---- the patch grid and its levels of detail, as arithmetic ------------------
     //
     // A namespace rather than members of TerrainPass: MSVC refuses to evaluate a
     // constexpr member function of a class that is still incomplete (C2131), and the
     // static_asserts below are exactly that - the class proving its own table. A free
     // function in a complete namespace has no such problem, and the class re-exports
-    // the constants so callers still read them as TerrainPass::kQuadsPerSide.
+    // the constants so callers still read them as TerrainPass::kPatchesPerSide.
     //
-    //   LOD 0   128 x 128 quads of  2 m   98 304 vertices   32 768 triangles
-    //   LOD 1    64 x  64 quads of  4 m   24 576 vertices    8 192 triangles
-    //   LOD 2    32 x  32 quads of  8 m    6 144 vertices    2 048 triangles
-    //   LOD 3    16 x  16 quads of 16 m    1 536 vertices      512 triangles
+    // The ground is 256 m x 256 m, [-128, +128] on both axes, split into 8 x 8 patches
+    // of 32 m. The level decides the cell size, never the patch size:
     //
-    // Every level is the same 256 m: LodQuads(lod) * LodCellSize(lod) == kPatchMetres,
-    // which is the invariant the whole idea rests on and what the asserts check.
+    //   LOD 0    2 m cells   16 x 16 quads per patch   1 536 vertices    512 triangles
+    //   LOD 1    4 m cells    8 x  8 quads per patch     384 vertices    128 triangles
+    //   LOD 2    8 m cells    4 x  4 quads per patch      96 vertices     32 triangles
+    //   LOD 3   16 m cells    2 x  2 quads per patch      24 vertices      8 triangles
+    //
+    // Every cell size divides 32 m exactly, so a coarser patch's edge vertices are the
+    // even ones of its finer neighbour - the property the seam stitch depends on, and
+    // which the asserts below check instead of assuming.
     namespace TerrainDetail
     {
         constexpr u32 kLodCount = 4u;
-        constexpr u32 kQuadsPerSide = 128u;         // LOD 0, quads along one axis
-        constexpr f32 kPatchMetres = 256.0f;        // the patch, at every level
-        constexpr f32 kHalfExtent = kPatchMetres * 0.5f;
+        constexpr f32 kTerrainMetres = 256.0f;      // the whole ground, at every level
+        constexpr f32 kHalfExtent = kTerrainMetres * 0.5f;
+        constexpr u32 kPatchesPerSide = 8u;
+        constexpr u32 kPatchCount = kPatchesPerSide * kPatchesPerSide;
+        constexpr f32 kPatchMetres = kTerrainMetres / static_cast<f32>(kPatchesPerSide);
+        constexpr f32 kFinestCellMetres = 2.0f;
         constexpr u32 kVerticesPerQuad = 6u;        // two triangles, no index buffer
         constexpr u32 kTrianglesPerQuad = 2u;       // A C B | B C D
 
-        constexpr u32 LodQuads(u32 lod) noexcept
-        {
-            return (lod < kLodCount) ? (kQuadsPerSide >> lod) : kQuadsPerSide;
-        }
+        // Stitch bits, mirrored by the constants in Terrain.vs.hlsl. The name is the
+        // direction of the *neighbour*: kStitchPositiveZ means "the patch at +Z is
+        // coarser than I am, so my +Z edge has to be morphed".
+        constexpr u32 kStitchPositiveZ = 1u;
+        constexpr u32 kStitchNegativeZ = 2u;
+        constexpr u32 kStitchPositiveX = 4u;
+        constexpr u32 kStitchNegativeX = 8u;
+
+        // How many patch edges one stitch mask can name.
+        constexpr u32 kStitchDirections = 4u;
+
+        // How far one cell may be from the camera, measured in cells: a patch is drawn at
+        // level l while its centre is closer than `LodCellSize(l) * kLodErrorRatio`, i.e.
+        // within 256 m at LOD 0, 512 m at LOD 1 and 1 km at LOD 2, LOD 3 beyond. Because
+        // the cell size doubles per level, the threshold doubles with it and every rung of
+        // the ladder is reached at the same apparent size of one cell on screen.
+        constexpr f32 kLodErrorRatio = 128.0f;
+
         constexpr f32 LodCellSize(u32 lod) noexcept
         {
-            return kPatchMetres / static_cast<f32>(LodQuads(lod));
+            const u32 clamped = (lod < kLodCount) ? lod : (kLodCount - 1u);
+            return kFinestCellMetres * static_cast<f32>(1u << clamped);
         }
-        constexpr u32 LodVertexCount(u32 lod) noexcept
+        constexpr u32 LodQuadsPerPatch(u32 lod) noexcept
         {
-            return LodQuads(lod) * LodQuads(lod) * kVerticesPerQuad;
+            return static_cast<u32>(kPatchMetres / LodCellSize(lod));
         }
-        constexpr u32 LodTriangleCount(u32 lod) noexcept
+        constexpr u32 LodVerticesPerPatch(u32 lod) noexcept
         {
-            return LodQuads(lod) * LodQuads(lod) * kTrianglesPerQuad;
+            const u32 quads = LodQuadsPerPatch(lod);
+            return quads * quads * kVerticesPerQuad;
+        }
+        constexpr u32 LodTrianglesPerPatch(u32 lod) noexcept
+        {
+            const u32 quads = LodQuadsPerPatch(lod);
+            return quads * quads * kTrianglesPerQuad;
+        }
+        constexpr u32 TotalVertices(u32 lod) noexcept
+        {
+            return LodVerticesPerPatch(lod) * kPatchCount;
+        }
+        constexpr u32 TotalTriangles(u32 lod) noexcept
+        {
+            return LodTrianglesPerPatch(lod) * kPatchCount;
         }
 
-        static_assert(LodQuads(0u) == 128u, "LOD 0 is the reference grid");
-        static_assert(LodQuads(1u) == 64u, "each level halves the resolution");
-        static_assert(LodQuads(2u) == 32u, "each level halves the resolution");
-        static_assert(LodQuads(3u) == 16u, "LOD 3 is the coarsest grid");
-        static_assert(LodCellSize(0u) == 2.0f, "LOD 0 samples every 2 m");
-        static_assert(LodCellSize(1u) == 4.0f, "each level doubles the cell");
-        static_assert(LodCellSize(2u) == 8.0f, "each level doubles the cell");
-        static_assert(LodCellSize(3u) == 16.0f, "LOD 3 samples every 16 m");
-        static_assert(LodVertexCount(0u) == 98304u, "98 304 vertices at LOD 0");
-        static_assert(LodVertexCount(1u) == 24576u, "24 576 vertices at LOD 1");
-        static_assert(LodVertexCount(2u) == 6144u, "6 144 vertices at LOD 2");
-        static_assert(LodVertexCount(3u) == 1536u, "1 536 vertices at LOD 3");
-        static_assert(LodTriangleCount(0u) == 32768u, "32 768 triangles at LOD 0");
-        static_assert(LodTriangleCount(1u) == 8192u, "8 192 triangles at LOD 1");
-        static_assert(LodTriangleCount(2u) == 2048u, "2 048 triangles at LOD 2");
-        static_assert(LodTriangleCount(3u) == 512u, "512 triangles at LOD 3");
-        static_assert((static_cast<f32>(LodQuads(1u)) * LodCellSize(1u)) == kPatchMetres,
-                      "the patch keeps its 256 m when the level changes: the cell grows by "
-                      "exactly what the resolution loses");
+        // Patch index -> its minimum corner in world metres. Index 0 is the corner at
+        // (-128, -128); index 63 the one at (+96, +96).
+        constexpr f32 PatchOriginX(u32 index) noexcept
+        {
+            return -kHalfExtent + static_cast<f32>(index % kPatchesPerSide) * kPatchMetres;
+        }
+        constexpr f32 PatchOriginZ(u32 index) noexcept
+        {
+            return -kHalfExtent + static_cast<f32>(index / kPatchesPerSide) * kPatchMetres;
+        }
+        constexpr f32 PatchCentreX(u32 index) noexcept { return PatchOriginX(index) + (kPatchMetres * 0.5f); }
+        constexpr f32 PatchCentreZ(u32 index) noexcept { return PatchOriginZ(index) + (kPatchMetres * 0.5f); }
+
+        static_assert(kPatchMetres == 32.0f, "8 x 8 patches of 32 m cover the 256 m ground");
+        static_assert(kPatchCount == 64u, "64 patches");
+        static_assert(LodQuadsPerPatch(0u) == 16u, "LOD 0 is 2 m cells");
+        static_assert(LodQuadsPerPatch(1u) == 8u, "each level doubles the cell");
+        static_assert(LodQuadsPerPatch(2u) == 4u, "each level doubles the cell");
+        static_assert(LodQuadsPerPatch(3u) == 2u, "LOD 3 is 16 m cells");
+        static_assert(LodVerticesPerPatch(0u) == 1536u, "1 536 vertices per patch at LOD 0");
+        static_assert(LodVerticesPerPatch(3u) == 24u, "24 vertices per patch at LOD 3");
+        static_assert(TotalVertices(0u) == 98304u, "98 304 vertices over the ground at LOD 0");
+        static_assert(TotalTriangles(0u) == 32768u, "32 768 triangles over the ground at LOD 0");
+        static_assert(TotalTriangles(3u) == 512u, "512 triangles over the ground at LOD 3");
+
+        // The stitch rule, stated as the precondition it actually has: a coarser level's
+        // edge samples are the even ones of the level below, because the cell doubles and
+        // the patch does not. If that ever stops holding, midpoint morphing stops being
+        // enough and the seam needs a different rule - so it is checked here.
+        static_assert((LodQuadsPerPatch(0u) % 2u) == 0u, "even edge: no corner is ever a T-junction");
+        static_assert(LodQuadsPerPatch(1u) * 2u == LodQuadsPerPatch(0u),
+                      "one level up skips every other vertex");
+        static_assert(LodQuadsPerPatch(2u) * 2u == LodQuadsPerPatch(1u),
+                      "one level up skips every other vertex");
+        static_assert(LodQuadsPerPatch(3u) * 2u == LodQuadsPerPatch(2u),
+                      "one level up skips every other vertex");
     }
 
     class TerrainPass
     {
     public:
-        // ---- the patch and its levels of detail -------------------------------
-        //
-        // The patch is always 256 m x 256 m, centred on the world origin: the world
-        // size never changes with the level of detail, only how finely the grid
-        // samples it. Four levels, each halving the resolution and doubling the cell:
-        //
-        //   LOD 0   128 x 128 quads of  2 m   98 304 vertices   32 768 triangles
-        //   LOD 1    64 x  64 quads of  4 m   24 576 vertices    8 192 triangles
-        //   LOD 2    32 x  32 quads of  8 m    6 144 vertices    2 048 triangles
-        //   LOD 3    16 x  16 quads of 16 m    1 536 vertices      512 triangles
-        //
-        // 6 vertices per quad (two triangles, no index buffer), so the draw's vertex
-        // count is GridResolution * GridResolution * 6 and the triangle count is half
-        // that. LOD 0 is the reference grid every earlier run measured; LOD 3 is the
-        // same 256 m of ground at 16 m, which is where the shape of the wave falls
-        // apart - and seeing that fall apart is the point of being able to switch.
+        // ---- the patch grid ----------------------------------------------------
         static constexpr u32 kLodCount = TerrainDetail::kLodCount;
-        static constexpr u32 kQuadsPerSide = TerrainDetail::kQuadsPerSide;
+        static constexpr u32 kPatchesPerSide = TerrainDetail::kPatchesPerSide;
+        static constexpr u32 kPatchCount = TerrainDetail::kPatchCount;
         static constexpr f32 kPatchMetres = TerrainDetail::kPatchMetres;
+        static constexpr f32 kTerrainMetres = TerrainDetail::kTerrainMetres;
         static constexpr f32 kHalfExtent = TerrainDetail::kHalfExtent;
-        static constexpr u32 kVerticesPerQuad = TerrainDetail::kVerticesPerQuad;
-        static constexpr u32 kTrianglesPerQuad = TerrainDetail::kTrianglesPerQuad;
 
-        // b0: eight 32-bit values of grid description, mirrored by TerrainConstants in
-        // Terrain.vs.hlsl. GridResolution is the quad count per side; it and CellSize
-        // always multiply out to kPatchMetres, which is why the patch does not change
-        // size when the level does.
-        static constexpr u32 kRootConstantCount = 8u;
+        // b0: seven 32-bit values of patch description, mirrored by TerrainConstants in
+        // Terrain.vs.hlsl. Seven and not eight because nothing else is needed: the patch
+        // origin, its grid, its cell and its stitch mask *are* the geometry.
+        static constexpr u32 kRootConstantCount = 7u;
 
         struct DrawConstants
         {
-            u32 GridResolution = kQuadsPerSide;                                 // 128/64/32/16
-            u32 VertexCount = TerrainDetail::LodVertexCount(0u);                // 6 * res * res
+            u32 GridResolution = TerrainDetail::LodQuadsPerPatch(0u);           // 16/8/4/2
+            u32 VertexCount = TerrainDetail::LodVerticesPerPatch(0u);           // 6 * res * res
             u32 FillMode = 0u;                                                  // 0 solid, 1 wireframe
             f32 CellSize = TerrainDetail::LodCellSize(0u);                      // 2/4/8/16 m
-            f32 HalfExtent = kHalfExtent;           // 128 m on both axes, at every level
-            u32 Reserved0 = 0u;
-            u32 Reserved1 = 0u;
-            u32 Reserved2 = 0u;
+            f32 PatchOriginX = 0.0f;                                            // world metres
+            f32 PatchOriginZ = 0.0f;                                            // world metres
+            u32 StitchMask = 0u;                                                // 1:+Z 2:-Z 4:+X 8:-X
         };
 
         static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
@@ -185,21 +229,20 @@ namespace VZ
         {
             f32 ViewProjection[16];     // camera at the origin (RenderCamera::ViewProjection)
             f32 CameraPosition[4];      // absolute world position, w = 1
-            f32 BaseColor[4];           // the one colour the patch is drawn in
+            f32 BaseColor[4];           // the one colour the ground is drawn in
             f32 WaveParams[4];          // amplitude, frequency x, frequency z, diagonal
         };
 
         static_assert(sizeof(FrameConstants) == (64u + 16u + 16u + 16u),
                       "FrameConstants must match TerrainFrame in Terrain.vs.hlsl");
 
-        // The patch's colour: matte olive, dark enough that the cube palette still
+        // The ground's colour: matte olive, dark enough that the cube palette still
         // reads against it and bright enough to be obvious against the clear colour.
         static constexpr f32 kBaseColor[3] = { 0.30f, 0.34f, 0.21f };
 
-        // Gentle hills over a 256 m patch. The wave lengths are ~110-150 m, i.e. far
-        // longer than the 2 m step, so the grid samples a shape rather than a moire
-        // pattern; the amplitude is big enough to read as relief from the demo camera
-        // (110 m up, 900 m back) and small enough that no hill reaches eye level.
+        // Gentle hills. The wave lengths are ~110-150 m, i.e. far longer than the 2 m cell,
+        // so the grid samples a shape rather than a moire pattern; the amplitude is big
+        // enough to read as relief and small enough that no hill reaches eye level.
         static constexpr f32 kAmplitude = 5.0f;
         static constexpr f32 kFrequencyX = 0.055f;      // 2*pi/0.055 ~ 114 m
         static constexpr f32 kFrequencyZ = 0.043f;      // 2*pi/0.043 ~ 146 m
@@ -236,26 +279,42 @@ namespace VZ
         void SetEnabled(bool enabled) noexcept { m_Enabled = enabled; }
         bool Enabled() const noexcept { return m_Enabled; }
 
-        // ---- levels of detail -------------------------------------------------
+        // ---- the two LOD modes -------------------------------------------------
         //
-        // 0..3 ('1'..'4'). Out of range is refused rather than clamped: a silent
-        // clamp would turn a typo in a CI argument into a run that measured a
-        // different grid than the one it named.
-        bool SetLod(u32 lod) noexcept
+        // Auto is the default: every frame the CPU measures the distance from the camera
+        // to each patch centre and picks a level, then stitches the seams. '1'..'4' pin
+        // one level over the whole ground and freeze the selection; 'L' returns to auto.
+        //
+        // Pinning is refused outside 0..3 rather than clamped: a silent clamp would turn a
+        // typo in a CI argument into a run that measured a different grid than it named.
+        bool SetLod(u32 lod) noexcept;
+        u32 PinnedLod() const noexcept { return m_PinnedLod; }
+
+        void SetAutoLod(bool autoLod) noexcept { m_AutoLod = autoLod; }
+        bool AutoLod() const noexcept { return m_AutoLod; }
+
+        // Recomputes the per-patch levels, the stitch masks and the counters from the
+        // camera position. O(patches * levels), no allocation, no GPU readback: the
+        // decision is a distance and a 4-bit mask per patch, and at 64 patches it is not
+        // worth a compute dispatch - it is worth being readable.
+        void UpdateLods(const f32 cameraPosition[3]) noexcept;
+
+        // ---- what the last UpdateLods() decided ---------------------------------
+        u32 PatchLod(u32 index) const noexcept { return (index < kPatchCount) ? m_PatchLod[index] : 0u; }
+        u32 PatchStitchMask(u32 index) const noexcept
         {
-            if (lod >= kLodCount) return false;
-            m_Lod = lod;
-            return true;
+            return (index < kPatchCount) ? m_PatchStitch[index] : 0u;
         }
-        u32 Lod() const noexcept { return m_Lod; }
-        u32 GridResolution() const noexcept { return TerrainDetail::LodQuads(m_Lod); }
-        f32 CellSize() const noexcept { return TerrainDetail::LodCellSize(m_Lod); }
-        u32 CellSizeMetres() const noexcept
-        {
-            return static_cast<u32>(TerrainDetail::LodCellSize(m_Lod) + 0.5f);
-        }
-        u32 VertexCount() const noexcept { return TerrainDetail::LodVertexCount(m_Lod); }
-        u32 TriangleCount() const noexcept { return TerrainDetail::LodTriangleCount(m_Lod); }
+        u32 PatchCountAtLod(u32 lod) const noexcept { return (lod < kLodCount) ? m_PatchCountAtLod[lod] : 0u; }
+        u32 VertexCount() const noexcept { return m_VerticesDrawn; }
+        u32 TriangleCount() const noexcept { return m_TrianglesDrawn; }
+        u32 StitchedEdgeCount() const noexcept { return m_StitchedEdges; }
+
+        // The largest level difference between two neighbours in the table the draw is
+        // about to read. The stitch rule's precondition is that this never exceeds one -
+        // one midpoint per odd vertex is exactly what a 2:1 difference needs - so the
+        // number is reported (and asserted in CI) rather than assumed.
+        u32 MaxNeighbourGradient() const noexcept { return m_MaxGradient; }
 
         // Fills a caller-provided ring allocation with one frame's b1 block. Static
         // because the memory is the caller's: the ring belongs to SceneRenderer, and
@@ -265,9 +324,10 @@ namespace VZ
                                         const f32 viewProjection[16],
                                         const f32 cameraPosition[3]) noexcept;
 
-        // Records the draw. `frameConstantsGpu` must point at a block written by
-        // WriteFrameConstants() and allocated from the frame's upload window. No
-        // barriers: the patch reads nothing and writes only the render target and the
+        // Records the draw: one instanceless DrawInstanced per patch, each preceded by
+        // its own seven root constants. `frameConstantsGpu` must point at a block written
+        // by WriteFrameConstants() and allocated from the frame's upload window. No
+        // barriers: the ground reads nothing and writes only the render target and the
         // depth buffer, which are already in their target states.
         bool Record(ID3D12GraphicsCommandList* commandList,
                     D3D12_GPU_VIRTUAL_ADDRESS frameConstantsGpu) noexcept;
@@ -276,12 +336,37 @@ namespace VZ
         long LastResult() const noexcept { return m_LastResult; }
 
     private:
+        // Index of the neighbour in `direction` (0 = +Z, 1 = -Z, 2 = +X, 3 = -X), or
+        // kNoNeighbour when the patch is on the boundary of the ground. The boundary has
+        // no neighbour, so it is never stitched - there is nothing on the other side to
+        // stitch to.
+        static constexpr u32 kNoNeighbour = 0xFFFFFFFFu;
+        static u32 NeighbourIndex(u32 index, u32 direction) noexcept;
+        static constexpr u32 kStitchBit(u32 direction) noexcept
+        {
+            return (direction < TerrainDetail::kStitchDirections) ? (1u << direction) : 0u;
+        }
+
+        void ApplyPinnedLevel() noexcept;
+        void ComputeStitchMasks() noexcept;
+        void RefreshCounters() noexcept;
+
         Rhi::RootSignature m_RootSignature;
         Rhi::PipelineState m_Solid;
         Rhi::PipelineState m_Wireframe;
         bool m_Enabled = true;
         bool m_WireframeEnabled = false;
-        u32 m_Lod = 0;
+
+        bool m_AutoLod = true;
+        u32 m_PinnedLod = 0;
+        u8 m_PatchLod[kPatchCount] = {};        // one level per patch, 0..3
+        u8 m_PatchStitch[kPatchCount] = {};     // 4-bit mask per patch
+        u32 m_PatchCountAtLod[kLodCount] = {};  // telemetry: how the levels are distributed
+        u32 m_VerticesDrawn = 0;
+        u32 m_TrianglesDrawn = 0;
+        u32 m_StitchedEdges = 0;
+        u32 m_MaxGradient = 0;
+
         long m_LastResult = 0;
     };
 

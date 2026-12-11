@@ -108,9 +108,204 @@ namespace VZ
         m_Solid.Shutdown();
         m_RootSignature.Shutdown();
         m_WireframeEnabled = false;
-        m_Lod = 0u;
         m_Enabled = true;
+        m_AutoLod = true;
+        m_PinnedLod = 0u;
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            m_PatchLod[index] = 0u;
+            m_PatchStitch[index] = 0u;
+        }
+        RefreshCounters();
         m_LastResult = 0;
+    }
+
+    // ---- the LOD decision -------------------------------------------------------
+    //
+    // Three passes, each of them cheap enough to run per frame:
+    //
+    //   1. distance: level = how many times the LOD 0 reach has to double before it
+    //      covers the distance from the camera to the patch centre. The reach is
+    //      kLodErrorRatio cells of that level, so because the cell doubles per level the
+    //      transition happens at the same apparent error all the way down the ladder;
+    //   2. gradient: a neighbour may be at most one level away (see the stitch rule), so
+    //      a patch is refined until `lod <= min(neighbour) + 1` holds everywhere. The
+    //      update only ever *lowers* a level number - it refines, never coarsens - so it
+    //      terminates (below 0 it cannot go) and it never takes detail away from a patch
+    //      the distance rule decided on;
+    //   3. mask: each of the four directions is stitched when that neighbour ended up
+    //      coarser. One level coarser, never two, because of pass 2 - which is what makes
+    //      a single midpoint per odd vertex sufficient.
+    bool TerrainPass::SetLod(u32 lod) noexcept
+    {
+        if (lod >= kLodCount) return false;
+
+        m_AutoLod = false;
+        m_PinnedLod = lod;
+        ApplyPinnedLevel();
+        return true;
+    }
+
+    void TerrainPass::ApplyPinnedLevel() noexcept
+    {
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            m_PatchLod[index] = static_cast<u8>(m_PinnedLod);
+        }
+        // A uniform grid has no seams: every neighbour is at the same level.
+        for (u32 index = 0; index < kPatchCount; ++index) m_PatchStitch[index] = 0u;
+        RefreshCounters();
+    }
+
+    u32 TerrainPass::NeighbourIndex(u32 index, u32 direction) noexcept
+    {
+        const u32 px = index % kPatchesPerSide;
+        const u32 pz = index / kPatchesPerSide;
+
+        switch (direction)
+        {
+        case 0u: return ((pz + 1u) < kPatchesPerSide) ? (index + kPatchesPerSide) : kNoNeighbour;
+        case 1u: return (pz > 0u) ? (index - kPatchesPerSide) : kNoNeighbour;
+        case 2u: return ((px + 1u) < kPatchesPerSide) ? (index + 1u) : kNoNeighbour;
+        default: return (px > 0u) ? (index - 1u) : kNoNeighbour;
+        }
+    }
+
+    void TerrainPass::UpdateLods(const f32 cameraPosition[3]) noexcept
+    {
+        if (!m_AutoLod)
+        {
+            // Pinned: the table is already uniform and the counters follow it.
+            ApplyPinnedLevel();
+            return;
+        }
+
+        if (cameraPosition == nullptr)
+        {
+            // No camera, no distance: the finest level everywhere is the honest default -
+            // it is what the ground looks like when nothing has been decided yet.
+            for (u32 index = 0; index < kPatchCount; ++index) m_PatchLod[index] = 0u;
+            ComputeStitchMasks();
+            RefreshCounters();
+            return;
+        }
+
+        // 1. Distance to the patch centre, in 3D: the camera is usually above the ground,
+        //    and a level chosen from the horizontal distance alone would refine the patch
+        //    under a camera that is 400 m up.
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            const f32 dx = TerrainDetail::PatchCentreX(index) - cameraPosition[0];
+            const f32 dy = -cameraPosition[1];
+            const f32 dz = TerrainDetail::PatchCentreZ(index) - cameraPosition[2];
+            const f32 distanceSquared = (dx * dx) + (dy * dy) + (dz * dz);
+
+            // Compared squared: the decision is a threshold, so a square root per patch
+            // would buy nothing at all.
+            u32 lod = 0u;
+            f32 threshold = TerrainDetail::LodCellSize(0u) * TerrainDetail::kLodErrorRatio;
+            while (((lod + 1u) < kLodCount) && (distanceSquared >= (threshold * threshold)))
+            {
+                ++lod;
+                threshold *= 2.0f;
+            }
+            m_PatchLod[index] = static_cast<u8>(lod);
+        }
+
+        // 2. Gradient limit: at most one level between neighbours. kLodCount passes are
+        //    enough because each pass can only lower a level by the difference the
+        //    previous one left, and the ladder is four rungs deep.
+        for (u32 pass = 0; pass < kLodCount; ++pass)
+        {
+            bool changed = false;
+            for (u32 index = 0; index < kPatchCount; ++index)
+            {
+                u32 finestNeighbour = kLodCount;
+                for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
+                {
+                    const u32 neighbour = NeighbourIndex(index, direction);
+                    if (neighbour == kNoNeighbour) continue;
+
+                    const u32 neighbourLod = m_PatchLod[neighbour];
+                    if (neighbourLod < finestNeighbour) finestNeighbour = neighbourLod;
+                }
+
+                if ((finestNeighbour < kLodCount) &&
+                    (static_cast<u32>(m_PatchLod[index]) > (finestNeighbour + 1u)))
+                {
+                    m_PatchLod[index] = static_cast<u8>(finestNeighbour + 1u);
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+
+        // 3. Seams.
+        ComputeStitchMasks();
+        RefreshCounters();
+    }
+
+    void TerrainPass::ComputeStitchMasks() noexcept
+    {
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            u32 mask = 0u;
+            for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
+            {
+                const u32 neighbour = NeighbourIndex(index, direction);
+                if (neighbour == kNoNeighbour) continue;
+
+                const u32 neighbourLod = m_PatchLod[neighbour];
+                const u32 myLod = m_PatchLod[index];
+                if (neighbourLod > myLod) mask |= kStitchBit(direction);
+            }
+            m_PatchStitch[index] = static_cast<u8>(mask);
+        }
+    }
+
+    void TerrainPass::RefreshCounters() noexcept
+    {
+        for (u32 lod = 0; lod < kLodCount; ++lod) m_PatchCountAtLod[lod] = 0u;
+
+        u32 vertices = 0u;
+        u32 triangles = 0u;
+        u32 stitched = 0u;
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            const u32 lod = m_PatchLod[index];
+            if (lod < kLodCount) ++m_PatchCountAtLod[lod];
+
+            vertices += TerrainDetail::LodVerticesPerPatch(lod);
+            triangles += TerrainDetail::LodTrianglesPerPatch(lod);
+            for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
+            {
+                if ((m_PatchStitch[index] & kStitchBit(direction)) != 0u) ++stitched;
+            }
+        }
+
+        m_VerticesDrawn = vertices;
+        m_TrianglesDrawn = triangles;
+        m_StitchedEdges = stitched;
+
+        // The stitch rule's precondition, measured on the table the draw will read: one
+        // midpoint per odd vertex is enough only while neighbours are at most one level
+        // apart, so the largest difference is what the telemetry reports.
+        u32 gradient = 0u;
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            const u32 myLod = m_PatchLod[index];
+            for (u32 direction = 0; direction < TerrainDetail::kStitchDirections; ++direction)
+            {
+                const u32 neighbour = NeighbourIndex(index, direction);
+                if (neighbour == kNoNeighbour) continue;
+
+                const u32 neighbourLod = m_PatchLod[neighbour];
+                const u32 difference = (myLod > neighbourLod) ? (myLod - neighbourLod)
+                                                              : (neighbourLod - myLod);
+                if (difference > gradient) gradient = difference;
+            }
+        }
+        m_MaxGradient = gradient;
     }
 
     void TerrainPass::WriteFrameConstants(void* destination,
@@ -168,20 +363,32 @@ namespace VZ
         // state is a pass that breaks when the other one changes.
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // The level of detail is exactly this: the two numbers the shader enumerates
-        // the grid from. GridResolution and CellSize are derived from the same table on
-        // the CPU and in the shader's arithmetic, and their product is the patch's 256 m
-        // at every level, so switching levels changes the sampling and not the ground.
-        DrawConstants draw{};
-        draw.GridResolution = GridResolution();
-        draw.VertexCount = VertexCount();
-        draw.FillMode = m_WireframeEnabled ? 1u : 0u;
-        draw.CellSize = CellSize();
-        draw.HalfExtent = kHalfExtent;
-        commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+        // A patch is exactly its root constants: origin, grid, cell size and stitch
+        // mask. GridResolution and CellSize come from the same table on the CPU and in
+        // the shader's arithmetic and always multiply out to the patch's 32 m, so a
+        // level changes the sampling of one patch and never its share of the ground.
+        //
+        // b1 once, then one draw per patch with its own seven root constants. The frame
+        // block (matrices, camera, colour, wave) is shared by all 64 patches, so it is
+        // bound outside the loop; everything that differs between patches is in b0.
         commandList->SetGraphicsRootConstantBufferView(1, frameConstantsGpu);
 
-        commandList->DrawInstanced(VertexCount(), 1u, 0u, 0u);
+        for (u32 index = 0; index < kPatchCount; ++index)
+        {
+            const u32 lod = m_PatchLod[index];
+
+            DrawConstants draw{};
+            draw.GridResolution = TerrainDetail::LodQuadsPerPatch(lod);
+            draw.VertexCount = TerrainDetail::LodVerticesPerPatch(lod);
+            draw.FillMode = m_WireframeEnabled ? 1u : 0u;
+            draw.CellSize = TerrainDetail::LodCellSize(lod);
+            draw.PatchOriginX = TerrainDetail::PatchOriginX(index);
+            draw.PatchOriginZ = TerrainDetail::PatchOriginZ(index);
+            draw.StitchMask = m_PatchStitch[index];
+
+            commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
+            commandList->DrawInstanced(draw.VertexCount, 1u, 0u, 0u);
+        }
         return true;
     }
 }
