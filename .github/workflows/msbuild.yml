@@ -1537,21 +1537,38 @@ jobs:
           Stop-WithTrace 'the north-east level map does not describe 64 blocks' $neRun.Trace
         }
 
-        # Level 0 is under the camera in both, and never 236 m away in the far row.
-        if ($swLevels[7] -notmatch '0') {
-          Stop-WithTrace ("the south-west camera has no LOD 0 block in its own southern row ({0}) - the rings are not following the camera" -f $swLevels[7]) $swRun.Trace
+        # Level 0 is under the camera in both, and never 236 m away in the far row. Row 0 is
+        # the southern row of the map, row 7 the northern one: the south-west camera's fine
+        # block is in row 0 and the north-east camera's in row 7.
+        if ($swLevels[0] -notmatch '0') {
+          Stop-WithTrace ("the south-west camera has no LOD 0 block in its own southern row ({0}) - the rings are not following the camera" -f $swLevels[0]) $swRun.Trace
         }
-        if ($swLevels[0] -match '0') {
-          Stop-WithTrace ("the south-west camera has an LOD 0 block 236 m away in the northern row ({0})" -f $swLevels[0]) $swRun.Trace
+        if ($swLevels[7] -match '0') {
+          Stop-WithTrace ("the south-west camera has an LOD 0 block 236 m away in the northern row ({0})" -f $swLevels[7]) $swRun.Trace
         }
-        if ($neLevels[0] -notmatch '0') {
-          Stop-WithTrace ("the north-east camera has no LOD 0 block in its own southern row ({0}) - the rings are not following the camera" -f $neLevels[0]) $neRun.Trace
+        if ($neLevels[7] -notmatch '0') {
+          Stop-WithTrace ("the north-east camera has no LOD 0 block in its own northern row ({0}) - the rings are not following the camera" -f $neLevels[7]) $neRun.Trace
         }
-        if ($neLevels[7] -match '0') {
-          Stop-WithTrace ("the north-east camera has an LOD 0 block 236 m away in the northern row ({0})" -f $neLevels[7]) $neRun.Trace
+        if ($neLevels[0] -match '0') {
+          Stop-WithTrace ("the north-east camera has an LOD 0 block 236 m away in the southern row ({0})" -f $neLevels[0]) $neRun.Trace
         }
         if ((($swLevels -join '') -eq ($neLevels -join ''))) {
           Stop-WithTrace ("both corners produced the same level map ({0}) - the rings do not depend on the camera" -f ($swLevels -join ' ')) $swRun.Trace
+        }
+
+        # And because the two cameras are mirror images about the origin, so must the maps be:
+        # the north-east map is the south-west one rotated by 180 degrees - rows reversed, and
+        # every row reversed. That is a much sharper statement than "they differ": a snap that
+        # leaked a sign, or a ring table that was not symmetric, would break it while both maps
+        # still looked plausible on their own.
+        $mirror = @()
+        for ($row = 7; $row -ge 0; $row--) {
+          $chars = $swLevels[$row].ToCharArray()
+          [array]::Reverse($chars)
+          $mirror += (-join $chars)
+        }
+        if (($mirror -join ' ') -ne ($neLevels -join ' ')) {
+          Stop-WithTrace ("the two corner maps are not each other's 180 degree rotation (mirrored: {0}; north-east: {1}) - the rings are not symmetric about the origin" -f ($mirror -join ' '), ($neLevels -join ' ')) $neRun.Trace
         }
 
         Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; rings from (0, -124) 12 rect(s) 2816 tris with 13 stitched edge(s)" -f `
