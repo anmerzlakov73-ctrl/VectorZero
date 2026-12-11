@@ -9,50 +9,59 @@
 #include "03_Renderer/ShaderCache.h"
 
 //
-// TerrainPass.h - the terrain MVP: a patch grid, distance LOD, seams without
-// T-junctions, one flat colour, two PSOs.
+// TerrainPass.h - the terrain: concentric clipmap rings, stitched without a single
+// T-junction, one flat colour, two PSOs.
 //
-// What it is: 256 m x 256 m of ground centred on the world origin, split into 8 x 8
-// patches of 32 m, displaced by an analytic wave, drawn in a single flat colour - and
-// the same geometry drawn as a wireframe when the user presses 'G'. Each patch gets
-// its own level of detail, chosen from the horizontal distance between the camera and
-// the *nearest edge* of the patch (2 m cells at LOD 0, doubling to 16 m at LOD 3), and
-// neighbouring patches of different levels are stitched so that no T-junction is left in
-// the mesh. Nothing else: no texture, no lighting, no collision, no streaming.
+// What it is: 256 m x 256 m of ground centred on the world origin, displaced by an
+// analytic wave, drawn in a single flat colour - and the same geometry drawn as a
+// wireframe when the user presses 'G'. The ground is not a grid of patches any more; it
+// is four concentric square rings around the camera (geometry clipmaps):
+//
+//   LOD 0   2 m cells    64 m x  64 m   solid block around the camera
+//   LOD 1   4 m cells   128 m x 128 m   hollow frame around the block
+//   LOD 2   8 m cells   256 m x 256 m   hollow frame around the first
+//   LOD 3  16 m cells   512 m x 512 m   hollow frame around the second, clipped to the field
+//
+// The rings share one centre, snapped to a 16 m grid, so the level under the player is
+// always LOD 0 and the mesh does not swim as the camera walks. Every ring's outer square
+// is the inner square of the next one, which is what makes the seam between them a fixed
+// 2:1 edge rather than a search: the odd vertices of the finer ring's outer perimeter are
+// averaged onto the coarse ring's segments, and nothing else in the mesh is stitched.
 //
 // Why it is worth having:
-//   * the LOD decision is a distance and the seam is a 4-bit mask, so the whole
-//     mechanism is visible in the constants of one draw call: GridResolution, CellSize
-//     and StitchMask say exactly what the patch is going to look like;
-//   * it is procedural - the vertex shader enumerates the grid from SV_VertexID
-//     (see Terrain.vs.hlsl), so it needs no vertex buffer, no index buffer, no
-//     input layout and no bindless slot. When the terrain draws, the root
-//     signature, the constant layout, the winding and the camera-relative
-//     convention are all proven at once;
+//   * the whole structure is arithmetic on the CPU - 25 rectangles of one to four
+//     numbers each, no neighbour search, no per-patch state - and it is provable: the
+//     rectangles tile the field exactly once (see the tests), the ring centre is a 16 m
+//     multiple (so every level's grid lines up), and the seam mask of a rectangle is a
+//     function of its ring alone;
+//   * it is procedural - the vertex shader enumerates a rectangle from SV_VertexID (see
+//     Terrain.vs.hlsl), so it needs no vertex buffer, no index buffer, no input layout
+//     and no bindless slot. When the terrain draws, the root signature, the constant
+//     layout, the winding and the camera-relative convention are all proven at once;
 //   * it is camera-relative like every other pass: the shader subtracts the camera
-//     position before the projection, and the CPU hands it the same
-//     ViewProjection (eye at the origin) the mesh pass uses. A patch built any
-//     other way would jitter against the cubes as the camera moves away from the
-//     origin, which is the bug camera-relative rendering exists to prevent;
-//   * it costs no barrier: the pass touches no UAV and no copy destination, only
-//     the depth buffer and the render target the mesh draws already left in the
-//     right states. That is the whole state contract, and it is why Record() can
-//     be called after the mesh draws without touching BarrierBatch.
+//     position before the projection, and the CPU hands it the same ViewProjection (eye
+//     at the origin) the mesh pass uses. Ground built any other way would jitter against
+//     the cubes as the camera moves away from the origin, which is the bug
+//     camera-relative rendering exists to prevent;
+//   * it costs no barrier: the pass touches no UAV and no copy destination, only the
+//     depth buffer and the render target the mesh draws already left in the right
+//     states. That is the whole state contract, and it is why Record() can be called
+//     after the mesh draws without touching BarrierBatch.
 //
-// Seams: a patch whose neighbour is one level coarser has twice as many vertices along
-// the shared edge, so the odd ones are T-junctions - they sit on the neighbour's
-// segment without being part of it, and the analytic wave pulls them off it. The CPU
-// writes the four directions into StitchMask and the vertex shader moves those odd
-// vertices onto the straight line between their even neighbours; the two edges then
-// describe the same polyline and the crack is gone by construction rather than by a
-// skirt that hides it. The gradient is limited to one level between neighbours (see
-// UpdateLods), because one midpoint is what a 2:1 difference needs.
+// Clipping instead of clamping: a ring whose square hangs over the edge of the field is
+// clipped to [-128, +128] on the CPU, per rectangle, before it becomes root constants.
+// Clamping vertices in the shader would fold the outside of a ring onto the border line
+// and leave the finer ring's collapsed edge next to the coarser ring's edge there - a
+// crack along the field border. Clipping keeps every vertex on its own ring's grid: the
+// border is a grid line for all four cell sizes (128 is a multiple of 16 and the centre
+// is too), so a clipped rectangle is still a whole number of cells, and the region a
+// ring loses to the clip is exactly the region another ring never had.
 //
-// Binding model: b0 root constants (the grid, so the shader places exactly the
-// cells the CPU counted) and b1 root CBV (the matrices, ring-allocated per frame
-// by the caller). No descriptor table, no root SRV: the same root signature works
-// in both binding modes, which is what makes one blob pair enough for the direct
-// heap path and the portable table path alike.
+// Binding model: b0 root constants (the rectangle, so the shader places exactly the
+// cells the CPU counted) and b1 root CBV (the matrices, ring-allocated per frame by the
+// caller). No descriptor table, no root SRV: the same root signature works in both
+// binding modes, which is what makes one blob pair enough for the direct heap path and
+// the portable table path alike.
 //
 // Winding, checked at compile time: the six vertices of a quad are submitted as
 // A C B | B C D with A = (0,0), B = (1,0), C = (0,1), D = (1,1) in grid space.
@@ -79,224 +88,336 @@ namespace VZ
     using f64 = double;
     using usize = std::size_t;
 
-    // ---- the patch grid and its levels of detail, as arithmetic ------------------
+    // ---- the clipmap and its rings, as arithmetic -------------------------------
     //
     // A namespace rather than members of TerrainPass: MSVC refuses to evaluate a
     // constexpr member function of a class that is still incomplete (C2131), and the
     // static_asserts below are exactly that - the class proving its own table. A free
     // function in a complete namespace has no such problem, and the class re-exports
-    // the constants so callers still read them as TerrainPass::kPatchesPerSide.
+    // the constants so callers still read them as TerrainPass::kLodCount.
     //
-    // The ground is 256 m x 256 m, [-128, +128] on both axes, split into 8 x 8 patches
-    // of 32 m. The level decides the cell size, never the patch size:
+    // One ring, in cell units, is the same shape at every level: a 32 x 32 cell square
+    // with a 16 x 16 cell hole in the middle. The cell doubles per level, so the ring's
+    // outer square doubles too - 64, 128, 256, 512 m - and the hole of a ring is exactly
+    // the outer square of the ring inside it. That is the whole structure:
     //
-    //   LOD 0    2 m cells   16 x 16 quads per patch   1 536 vertices    512 triangles
-    //   LOD 1    4 m cells    8 x  8 quads per patch     384 vertices    128 triangles
-    //   LOD 2    8 m cells    4 x  4 quads per patch      96 vertices     32 triangles
-    //   LOD 3   16 m cells    2 x  2 quads per patch      24 vertices      8 triangles
+    //   ring lod: outer half = 16 cells of LodCellMetres(lod) = 32 * 2^lod metres
+    //             hole  half =  8 cells of LodCellMetres(lod) = 32 * 2^(lod-1) metres
     //
-    // Every cell size divides 32 m exactly, so a coarser patch's edge vertices are the
-    // even ones of its finer neighbour - the property the seam stitch depends on, and
-    // which the asserts below check instead of assuming.
+    // LOD 0 has no hole (it is the block under the camera), and LOD 3's square is wider
+    // than the field for any legal centre, so the four rings always cover the ground.
+    //
+    // The centre is snapped to kSnapMetres = 16 m: the coarsest cell, and a multiple of
+    // every finer one, so all four grids share their lines. It is also a multiple of the
+    // ring half-extents' difference, which is what keeps the ring boundaries on grid.
     namespace TerrainDetail
     {
         constexpr u32 kLodCount = 4u;
         constexpr f32 kTerrainMetres = 256.0f;      // the whole ground, at every level
         constexpr f32 kHalfExtent = kTerrainMetres * 0.5f;
-        constexpr u32 kPatchesPerSide = 8u;
-        constexpr u32 kPatchCount = kPatchesPerSide * kPatchesPerSide;
-        constexpr f32 kPatchMetres = kTerrainMetres / static_cast<f32>(kPatchesPerSide);
         constexpr f32 kFinestCellMetres = 2.0f;
         constexpr u32 kVerticesPerQuad = 6u;        // two triangles, no index buffer
         constexpr u32 kTrianglesPerQuad = 2u;       // A C B | B C D
 
+        // The ring, in cells: the outer square is 32 cells across, the hole 16.
+        constexpr u32 kRingCellsPerSide = 32u;
+        constexpr u32 kRingHoleCells = 16u;
+        constexpr f32 kCentreSquareMetres = 64.0f;  // = kFinestCellMetres * kRingCellsPerSide
+        constexpr f32 kSnapMetres = 16.0f;          // the coarsest cell, and every finer one's multiple
+
         // Stitch bits, mirrored by the constants in Terrain.vs.hlsl. The name is the
-        // direction of the *neighbour*: kStitchPositiveZ means "the patch at +Z is
+        // direction of the *neighbour*: kStitchPositiveZ means "the ring at +Z is
         // coarser than I am, so my +Z edge has to be morphed".
         constexpr u32 kStitchPositiveZ = 1u;
         constexpr u32 kStitchNegativeZ = 2u;
         constexpr u32 kStitchPositiveX = 4u;
         constexpr u32 kStitchNegativeX = 8u;
-
-        // How many patch edges one stitch mask can name.
         constexpr u32 kStitchDirections = 4u;
 
-        // The distance bands, in metres of *horizontal* distance from the camera to the
-        // nearest edge of a patch: LOD 0 inside 70 m, LOD 1 to 140 m, LOD 2 to 210 m,
-        // LOD 3 beyond. Short next to the 256 m of ground, because a band has to be
-        // narrower than the ground is wide for one frame to hold several levels at once.
-        //
-        // The ladder does not double: the cell does, but the bands are the thing being
-        // tuned, and an explicit table says what the rule is instead of hiding it in a
-        // ratio.
-        constexpr f32 kLodDistanceMetres[kLodCount - 1u] = { 70.0f, 140.0f, 210.0f };
-
-        // What "the distance to a patch" means, and why it is this:
-        //
-        //   * in the horizontal plane only - the camera's Y plays no part. The ground is
-        //     measured where the player stands on it, so walking up a 5 m hill cannot
-        //     change a level: a 3D distance does exactly that, and it is why the ground
-        //     used to re-tessellate while walking over flat-looking relief;
-        //   * to the nearest point of the patch's 32 m square, not to its centre. Centre
-        //     distance jumps by a whole patch - 32 m - the instant the player crosses a
-        //     patch border, for the patch just entered and the one just left alike, so
-        //     walking a straight line re-levels two patches at every border without
-        //     anything changing under the player's feet. Edge distance changes by 0 in that
-        //     instant, because the patch being entered measures 0 before and after: it is
-        //     0 inside the patch and 0 on its boundary, so the patch under the camera has
-        //     distance exactly 0 and is never anything but LOD 0, at any height, on any
-        //     slope.
-        constexpr f32 PatchDistanceSquaredXZ(f32 x, f32 z, f32 patchOriginX, f32 patchOriginZ) noexcept
-        {
-            const f32 maxX = patchOriginX + kPatchMetres;
-            const f32 maxZ = patchOriginZ + kPatchMetres;
-            const f32 closestX = (x < patchOriginX) ? patchOriginX : ((x > maxX) ? maxX : x);
-            const f32 closestZ = (z < patchOriginZ) ? patchOriginZ : ((z > maxZ) ? maxZ : z);
-            const f32 dx = x - closestX;
-            const f32 dz = z - closestZ;
-            return (dx * dx) + (dz * dz);
-        }
-
-        // Hysteresis, in metres, on every band: a patch gives up its level only once its
-        // distance is past the band *plus* this, and takes a finer level back the moment
-        // it is inside the band. Three metres is far more than a walking step (4 m/s at
-        // 60 Hz is 6.7 cm), so a player standing near a band cannot make a patch flicker
-        // between two levels no matter how the distance wobbles; it is small enough that
-        // the level a patch is drawn at is still the level its distance asks for.
-        constexpr f32 kLodHysteresisMetres = 3.0f;
-
-        // The near field, as arithmetic: with the edge metric the patch under the camera
-        // is 0 m away and the eight patches around it are at most the distance to the
-        // diagonal neighbour's nearest corner, sqrt(2) * 32 m = 45.25 m - no height term,
-        // no centre term, so this is a bound and not an estimate. The first band has to be
-        // wider than that, and the coarsening deadband must not reach back into it.
-        constexpr f32 kNearFieldGuaranteeMetres = 45.2548f;      // sqrt(2) * 32 m
-
-        // The far end of `lod`'s band: the distance at which a patch stops being drawn at
-        // that level. Clamped rather than asserted, because the caller walks lod + 1.
-        constexpr f32 LodDistanceMetres(u32 lod) noexcept
-        {
-            return kLodDistanceMetres[(lod < (kLodCount - 1u)) ? lod : (kLodCount - 2u)];
-        }
-
-        constexpr f32 LodCellSize(u32 lod) noexcept
+        constexpr f32 LodCellMetres(u32 lod) noexcept
         {
             const u32 clamped = (lod < kLodCount) ? lod : (kLodCount - 1u);
             return kFinestCellMetres * static_cast<f32>(1u << clamped);
         }
-        constexpr u32 LodQuadsPerPatch(u32 lod) noexcept
+
+        // Half the side of `lod`'s outer square, in metres: 32, 64, 128, 256.
+        constexpr f32 RingHalfMetres(u32 lod) noexcept
         {
-            return static_cast<u32>(kPatchMetres / LodCellSize(lod));
-        }
-        constexpr u32 LodVerticesPerPatch(u32 lod) noexcept
-        {
-            const u32 quads = LodQuadsPerPatch(lod);
-            return quads * quads * kVerticesPerQuad;
-        }
-        constexpr u32 LodTrianglesPerPatch(u32 lod) noexcept
-        {
-            const u32 quads = LodQuadsPerPatch(lod);
-            return quads * quads * kTrianglesPerQuad;
-        }
-        constexpr u32 TotalVertices(u32 lod) noexcept
-        {
-            return LodVerticesPerPatch(lod) * kPatchCount;
-        }
-        constexpr u32 TotalTriangles(u32 lod) noexcept
-        {
-            return LodTrianglesPerPatch(lod) * kPatchCount;
+            const u32 clamped = (lod < kLodCount) ? lod : (kLodCount - 1u);
+            return (kCentreSquareMetres * 0.5f) * static_cast<f32>(1u << clamped);
         }
 
-        // Patch index -> its minimum corner in world metres. Index 0 is the corner at
-        // (-128, -128); index 63 the one at (+96, +96).
-        constexpr f32 PatchOriginX(u32 index) noexcept
+        // Cell size in metres and quads per side for a *uniform* grid - what '1'..'4'
+        // pin: the whole field at one level, as it was before the rings.
+        constexpr u32 UniformQuadsPerSide(u32 lod) noexcept
         {
-            return -kHalfExtent + static_cast<f32>(index % kPatchesPerSide) * kPatchMetres;
+            return static_cast<u32>(kTerrainMetres / LodCellMetres(lod));
         }
-        constexpr f32 PatchOriginZ(u32 index) noexcept
+        constexpr u32 UniformQuadCount(u32 lod) noexcept
         {
-            return -kHalfExtent + static_cast<f32>(index / kPatchesPerSide) * kPatchMetres;
+            const u32 quads = UniformQuadsPerSide(lod);
+            return quads * quads;
         }
-        constexpr f32 PatchCentreX(u32 index) noexcept { return PatchOriginX(index) + (kPatchMetres * 0.5f); }
-        constexpr f32 PatchCentreZ(u32 index) noexcept { return PatchOriginZ(index) + (kPatchMetres * 0.5f); }
 
-        static_assert(kPatchMetres == 32.0f, "8 x 8 patches of 32 m cover the 256 m ground");
-        static_assert(kPatchCount == 64u, "64 patches");
-        static_assert(LodQuadsPerPatch(0u) == 16u, "LOD 0 is 2 m cells");
-        static_assert(LodQuadsPerPatch(1u) == 8u, "each level doubles the cell");
-        static_assert(LodQuadsPerPatch(2u) == 4u, "each level doubles the cell");
-        static_assert(LodQuadsPerPatch(3u) == 2u, "LOD 3 is 16 m cells");
-        static_assert(LodVerticesPerPatch(0u) == 1536u, "1 536 vertices per patch at LOD 0");
-        static_assert(LodVerticesPerPatch(3u) == 24u, "24 vertices per patch at LOD 3");
-        static_assert(TotalVertices(0u) == 98304u, "98 304 vertices over the ground at LOD 0");
-        static_assert(TotalTriangles(0u) == 32768u, "32 768 triangles over the ground at LOD 0");
-        static_assert(TotalTriangles(3u) == 512u, "512 triangles over the ground at LOD 3");
+        // One draw: a rectangle of cells of one level. `MinX/MinZ` are in cell units
+        // measured from the ring centre, so the same table serves every level.
+        struct RectCells
+        {
+            i32 MinX;
+            i32 MinZ;
+            u32 QuadsX;
+            u32 QuadsZ;
+            u32 StitchMask;
+        };
 
-        // The stitch rule, stated as the precondition it actually has: a coarser level's
-        // edge samples are the even ones of the level below, because the cell doubles and
-        // the patch does not. If that ever stops holding, midpoint morphing stops being
-        // enough and the seam needs a different rule - so it is checked here.
-        static_assert((LodQuadsPerPatch(0u) % 2u) == 0u, "even edge: no corner is ever a T-junction");
-        static_assert(kLodDistanceMetres[0] >= kNearFieldGuaranteeMetres,
-                      "the first band must cover the 3 x 3 block around the camera, or the ground under it can be coarse");
-        static_assert(kLodHysteresisMetres > 0.0f,
-                      "a zero deadband is the threshold chatter the hysteresis exists to remove");
-        static_assert((kLodDistanceMetres[0] - kLodHysteresisMetres) > kNearFieldGuaranteeMetres,
-                      "the coarsening deadband must not reach into the near field, or a patch could be held coarse around the camera");
-        // Which axis the index moves along, proven rather than commented: index + 1 steps
-        // in +X and index + 8 in +Z. UpdateLods decides a level per index and Record()
-        // draws patch `index` from PatchOriginX/Z(index), so a row/column swap would have
-        // to break these two lines first.
-        static_assert((PatchOriginX(1u) == (-kHalfExtent + kPatchMetres)) && (PatchOriginZ(1u) == -kHalfExtent),
-                      "index + 1 steps in +X: the column is X");
-        static_assert((PatchOriginX(kPatchesPerSide) == -kHalfExtent) &&
-                      (PatchOriginZ(kPatchesPerSide) == (-kHalfExtent + kPatchMetres)),
-                      "index + 8 steps in +Z: a row is eight patches wide");
-        static_assert(PatchDistanceSquaredXZ(0.0f, 0.0f, 0.0f, 0.0f) == 0.0f,
-                      "a point inside a patch is at zero distance from it");
-        static_assert(PatchDistanceSquaredXZ(64.0f, 0.0f, 0.0f, 0.0f) == 1024.0f,
-                      "a point 32 m past a patch's edge is 32 m away, not 64: the metric is to the edge");
-        static_assert(kLodDistanceMetres[0] < kLodDistanceMetres[1], "the bands must grow");
-        static_assert(kLodDistanceMetres[1] < kLodDistanceMetres[2], "the bands must grow");
-        static_assert(kLodDistanceMetres[2] < kTerrainMetres,
-                      "the last band must end inside the ground, or no camera in it could ever reach LOD 3");
-        static_assert(LodQuadsPerPatch(1u) * 2u == LodQuadsPerPatch(0u),
-                      "one level up skips every other vertex");
-        static_assert(LodQuadsPerPatch(2u) * 2u == LodQuadsPerPatch(1u),
-                      "one level up skips every other vertex");
-        static_assert(LodQuadsPerPatch(3u) * 2u == LodQuadsPerPatch(2u),
-                      "one level up skips every other vertex");
+        // The eight rectangles a ring is made of - four 8x8 corners and four middle
+        // pieces - chosen so that every edge of every rectangle is one of exactly three
+        // things: the ring's outer perimeter (stitch it), the hole's boundary (never
+        // stitched: the *finer* ring stitches to us), or an internal edge shared with
+        // another rectangle of the same ring (never stitched, same cell size).
+        //
+        // Splitting the ring into strips of the full width instead would put both kinds
+        // of edge on one line and make the mask per rectangle wrong - which is exactly
+        // the sort of "almost right" seam the stitch exists to rule out.
+        constexpr RectCells RingRect(u32 index) noexcept
+        {
+            constexpr i32 kOuter = 16;      // kRingCellsPerSide / 2
+            constexpr i32 kHole = 8;        // kRingHoleCells / 2
+            constexpr u32 kSide = 8u;       // corner size in cells
+            constexpr u32 kMiddle = 16u;    // middle piece length in cells
+
+            switch (index % 8u)
+            {
+            case 0u: return RectCells{ -kOuter, -kOuter, kSide, kSide, kStitchNegativeX | kStitchNegativeZ };
+            case 1u: return RectCells{ -kHole, -kOuter, kMiddle, kSide, kStitchNegativeZ };
+            case 2u: return RectCells{ kHole, -kOuter, kSide, kSide, kStitchPositiveX | kStitchNegativeZ };
+            case 3u: return RectCells{ -kOuter, -kHole, kSide, kMiddle, kStitchNegativeX };
+            case 4u: return RectCells{ kHole, -kHole, kSide, kMiddle, kStitchPositiveX };
+            case 5u: return RectCells{ -kOuter, kHole, kSide, kSide, kStitchNegativeX | kStitchPositiveZ };
+            case 6u: return RectCells{ -kHole, kHole, kMiddle, kSide, kStitchPositiveZ };
+            default: return RectCells{ kHole, kHole, kSide, kSide, kStitchPositiveX | kStitchPositiveZ };
+            }
+        }
+
+        // LOD 0 is a solid block, not a frame: the same 32 x 32 cell square with no hole,
+        // and all four of its sides stitch to ring 1.
+        constexpr RectCells BlockRect() noexcept
+        {
+            return RectCells{ -16, -16, kRingCellsPerSide, kRingCellsPerSide,
+                              kStitchPositiveZ | kStitchNegativeZ | kStitchPositiveX | kStitchNegativeX };
+        }
+
+        constexpr u32 kRingRectangles = 8u;
+        constexpr u32 kMaxRectangles = 1u + ((kLodCount - 1u) * kRingRectangles);
+
+        // The ring centre: the camera snapped down to the 16 m grid, and kept inside the
+        // field so the squares stay symmetric around the ground rather than around a point
+        // that is not on it. Both parts are exact in f32: the field is 256 m and the grid
+        // is 16 m.
+        // Round to the nearest integer, symmetrically. Not static_cast<i32>(x + 0.5f): that
+        // truncates toward zero and would round -7.75 down to -7 while rounding +7.75 up to
+        // 8, i.e. the two halves of the field would snap differently by one cell.
+        // |v| without <cmath>, so the header stays free of a translation unit's macros. The
+        // callers compare against half a cell, where the exactness of this matters more than
+        // the tidiness of calling fabs.
+        constexpr f32 Abs(f32 value) noexcept { return (value < 0.0f) ? -value : value; }
+        static_assert(Abs(-1.5f) == 1.5f, "Abs is symmetric");
+
+        constexpr i32 RoundToInt(f32 value) noexcept
+        {
+            return (value >= 0.0f) ? static_cast<i32>(value + 0.5f) : -static_cast<i32>((-value) + 0.5f);
+        }
+
+        constexpr f32 SnapCentre(f32 metres) noexcept
+        {
+            const f32 snapped = static_cast<f32>(RoundToInt(metres / kSnapMetres)) * kSnapMetres;
+            if (snapped < -kHalfExtent) return -kHalfExtent;
+            if (snapped > kHalfExtent) return kHalfExtent;
+            return snapped;
+        }
+
+        // The finest ring whose square contains a point - the level the ground is drawn
+        // at there. Coverage follows from the squares being nested: square lod minus
+        // square (lod - 1) is ring lod, so "the smallest square containing the point"
+        // names exactly one rectangle per point, and the level map the trace prints is
+        // this function.
+        constexpr u32 LevelCovering(f32 x, f32 z, f32 centreX, f32 centreZ) noexcept
+        {
+            const f32 dx = (x > centreX) ? (x - centreX) : (centreX - x);
+            const f32 dz = (z > centreZ) ? (z - centreZ) : (centreZ - z);
+            const f32 extent = (dx > dz) ? dx : dz;
+            for (u32 lod = 0; (lod + 1u) < kLodCount; ++lod)
+            {
+                if (extent <= RingHalfMetres(lod)) return lod;
+            }
+            return kLodCount - 1u;
+        }
+
+        // A rectangle after clipping to the field: the origin is a real world position on
+        // this level's grid, and the quads are whole cells. `Valid` is false when the clip
+        // removed the rectangle entirely, which happens to the outer rings when the centre
+        // is near a corner of the field.
+        struct ClippedRect
+        {
+            bool Valid;
+            f32 OriginX;
+            f32 OriginZ;
+            u32 QuadsX;
+            u32 QuadsZ;
+            u32 StitchMask;
+        };
+
+        // Clip one rectangle to [-128, +128] and fix its stitch mask.
+        //
+        // Three things happen here, and each one is a rule:
+        //   * an edge that falls outside the field is cut back to the border, and loses
+        //     its stitch bit - there is no coarser ring outside the ground to stitch to;
+        //   * an edge that sits exactly on the border loses its bit for the same reason:
+        //     the coarser ring's area beyond it is outside the field, so it is not drawn;
+        //   * an edge that survives inside the field keeps its bit, which is the ring's
+        //     outer perimeter - the fixed 2:1 seam, no neighbour search involved.
+        // The border itself is a grid line at every level (128 is a multiple of all four
+        // cell sizes, and the centre is a multiple of 16), so a cut rectangle is still a
+        // whole number of cells and its vertices stay on its own grid.
+        constexpr ClippedRect ClipRect(RectCells cells, u32 lod, f32 centreX, f32 centreZ) noexcept
+        {
+            const f32 cell = LodCellMetres(lod);
+            f32 minX = centreX + (static_cast<f32>(cells.MinX) * cell);
+            f32 maxX = minX + (static_cast<f32>(cells.QuadsX) * cell);
+            f32 minZ = centreZ + (static_cast<f32>(cells.MinZ) * cell);
+            f32 maxZ = minZ + (static_cast<f32>(cells.QuadsZ) * cell);
+
+            u32 mask = ((lod + 1u) < kLodCount) ? cells.StitchMask : 0u;
+
+            if (minX < -kHalfExtent) minX = -kHalfExtent;
+            if (maxX > kHalfExtent) maxX = kHalfExtent;
+            if (minZ < -kHalfExtent) minZ = -kHalfExtent;
+            if (maxZ > kHalfExtent) maxZ = kHalfExtent;
+
+            if (minX <= -kHalfExtent) mask &= ~kStitchNegativeX;
+            if (maxX >= kHalfExtent) mask &= ~kStitchPositiveX;
+            if (minZ <= -kHalfExtent) mask &= ~kStitchNegativeZ;
+            if (maxZ >= kHalfExtent) mask &= ~kStitchPositiveZ;
+
+            if ((maxX <= minX) || (maxZ <= minZ))
+            {
+                return ClippedRect{ false, 0.0f, 0.0f, 0u, 0u, 0u };
+            }
+
+            const f32 width = maxX - minX;
+            const f32 depth = maxZ - minZ;
+            return ClippedRect{ true, minX, minZ,
+                                static_cast<u32>((width / cell) + 0.5f),
+                                static_cast<u32>((depth / cell) + 0.5f),
+                                mask };
+        }
+
+        static_assert(kCentreSquareMetres == (kFinestCellMetres * static_cast<f32>(kRingCellsPerSide)),
+                      "the LOD 0 block is 32 quads of 2 m: 64 m");
+        static_assert(RingHalfMetres(0u) == 32.0f, "the block around the camera is 64 m across");
+        static_assert(RingHalfMetres(1u) == 64.0f, "each ring doubles the square");
+        static_assert(RingHalfMetres(2u) == 128.0f, "each ring doubles the square");
+        static_assert(RingHalfMetres(3u) == 256.0f, "each ring doubles the square");
+        static_assert(RingHalfMetres(3u) >= (2.0f * kHalfExtent),
+                      "the outermost square must contain the whole field from any legal centre, or a ring would leave a hole in the ground");
+        static_assert((LodCellMetres(0u) * static_cast<f32>(kRingCellsPerSide)) == kCentreSquareMetres,
+                      "a ring is 32 cells across at every level");
+        static_assert(((kRingHoleCells / 2u) * LodCellMetres(1u)) == RingHalfMetres(0u),
+                      "ring 1's hole is exactly the LOD 0 block: the seam has no gap to bridge");
+        static_assert(((kRingHoleCells / 2u) * LodCellMetres(2u)) == RingHalfMetres(1u),
+                      "ring 2's hole is exactly ring 1's square");
+        static_assert(((kRingHoleCells / 2u) * LodCellMetres(3u)) == RingHalfMetres(2u),
+                      "ring 3's hole is exactly ring 2's square");
+        static_assert((static_cast<u32>(kSnapMetres) % static_cast<u32>(LodCellMetres(0u))) == 0u,
+                      "the snap grid is a multiple of the finest cell");
+        static_assert((static_cast<u32>(kSnapMetres) % static_cast<u32>(LodCellMetres(1u))) == 0u,
+                      "the snap grid is a multiple of every cell size, or the rings' grids would not line up");
+        static_assert((static_cast<u32>(kSnapMetres) % static_cast<u32>(LodCellMetres(2u))) == 0u,
+                      "the snap grid is a multiple of every cell size");
+        static_assert((static_cast<u32>(kSnapMetres) % static_cast<u32>(LodCellMetres(3u))) == 0u,
+                      "the snap grid is a multiple of every cell size");
+        static_assert(LodCellMetres(1u) == (2.0f * LodCellMetres(0u)), "each level doubles the cell");
+        static_assert(LodCellMetres(2u) == (2.0f * LodCellMetres(1u)), "each level doubles the cell");
+        static_assert(LodCellMetres(3u) == (2.0f * LodCellMetres(2u)), "each level doubles the cell");
+        static_assert(UniformQuadCount(0u) == 16384u, "pinned LOD 0 is 128 x 128 quads over the field");
+        static_assert(UniformQuadCount(3u) == 256u, "pinned LOD 3 is 16 x 16 quads over the field");
+        static_assert(LevelCovering(0.0f, 0.0f, 0.0f, 0.0f) == 0u, "the centre of the field is LOD 0");
+        static_assert(LevelCovering(31.0f, 0.0f, 0.0f, 0.0f) == 0u, "inside the block is LOD 0");
+        static_assert(LevelCovering(33.0f, 0.0f, 0.0f, 0.0f) == 1u, "just outside it is ring 1");
+        static_assert(LevelCovering(100.0f, 0.0f, 0.0f, 0.0f) == 2u, "further out is ring 2");
+        static_assert(LevelCovering(200.0f, 0.0f, 0.0f, 0.0f) == 3u, "beyond ring 2 is ring 3");
+        static_assert(LevelCovering(kHalfExtent, kHalfExtent, kHalfExtent, kHalfExtent) == 0u,
+                      "the camera's own corner is always LOD 0");
+        static_assert(SnapCentre(7.0f) == 0.0f, "the centre snaps to the 16 m grid");
+        static_assert(SnapCentre(9.0f) == 16.0f, "the centre snaps to the 16 m grid");
+        static_assert(SnapCentre(-7.0f) == 0.0f, "the snap is symmetric about zero");
+        static_assert(SnapCentre(-9.0f) == -16.0f, "the snap is symmetric about zero");
+        static_assert(SnapCentre(-124.0f) == -128.0f, "-124 is nearer the -128 grid line than the -112 one");
+        static_assert(SnapCentre(-1000.0f) == -kHalfExtent, "the centre never leaves the field");
+        static_assert(SnapCentre(1000.0f) == kHalfExtent, "the centre never leaves the field");
+
+        // The rectangles of one ring must tile it exactly once: 4 corners of 64 cells and
+        // four middles of 128 cells is 768 cells, which is 32 x 32 minus 16 x 16.
+        static_assert((4u * 8u * 8u) + (2u * 16u * 8u) + (2u * 8u * 16u) == 768u,
+                      "the eight rectangles of a ring are its 768 cells, no more and no less");
+        static_assert((kRingCellsPerSide * kRingCellsPerSide) - (kRingHoleCells * kRingHoleCells) == 768u,
+                      "a ring is 32 x 32 minus its 16 x 16 hole");
+        static_assert(kMaxRectangles == 25u, "25 draws per frame at most: one block and three rings of eight");
     }
 
     class TerrainPass
     {
     public:
-        // ---- the patch grid ----------------------------------------------------
+        // ---- the clipmap --------------------------------------------------------
         static constexpr u32 kLodCount = TerrainDetail::kLodCount;
-        static constexpr u32 kPatchesPerSide = TerrainDetail::kPatchesPerSide;
-        static constexpr u32 kPatchCount = TerrainDetail::kPatchCount;
-        static constexpr f32 kPatchMetres = TerrainDetail::kPatchMetres;
+        static constexpr u32 kMaxRectangles = TerrainDetail::kMaxRectangles;
         static constexpr f32 kTerrainMetres = TerrainDetail::kTerrainMetres;
         static constexpr f32 kHalfExtent = TerrainDetail::kHalfExtent;
+        static constexpr f32 kSnapMetres = TerrainDetail::kSnapMetres;
+        static constexpr f32 kCentreSquareMetres = TerrainDetail::kCentreSquareMetres;
+        static constexpr f32 kFinestCellMetres = TerrainDetail::kFinestCellMetres;
 
-        // b0: seven 32-bit values of patch description, mirrored by TerrainConstants in
-        // Terrain.vs.hlsl. Seven and not eight because nothing else is needed: the patch
-        // origin, its grid, its cell and its stitch mask *are* the geometry.
-        static constexpr u32 kRootConstantCount = 7u;
+        static constexpr f32 LodCellMetres(u32 lod) noexcept { return TerrainDetail::LodCellMetres(lod); }
+        static constexpr f32 RingHalfMetres(u32 lod) noexcept { return TerrainDetail::RingHalfMetres(lod); }
+        static constexpr u32 UniformQuadsPerSide(u32 lod) noexcept { return TerrainDetail::UniformQuadsPerSide(lod); }
+
+        // b0: eight 32-bit values of rectangle description, mirrored by TerrainConstants
+        // in Terrain.vs.hlsl. Eight and not more because nothing else is needed: the
+        // rectangle's origin, its grid, its cell and its stitch mask *are* the geometry.
+        // The field bounds are not here - the CPU clips, so the shader never has to.
+        static constexpr u32 kRootConstantCount = 8u;
 
         struct DrawConstants
         {
-            u32 GridResolution = TerrainDetail::LodQuadsPerPatch(0u);           // 16/8/4/2
-            u32 VertexCount = TerrainDetail::LodVerticesPerPatch(0u);           // 6 * res * res
+            u32 QuadsX = TerrainDetail::kRingCellsPerSide;                      // cells along X
+            u32 QuadsZ = TerrainDetail::kRingCellsPerSide;                      // cells along Z
+            u32 VertexCount = 6u * TerrainDetail::kRingCellsPerSide *
+                              TerrainDetail::kRingCellsPerSide;                 // 6 * QuadsX * QuadsZ
             u32 FillMode = 0u;                                                  // 0 solid, 1 wireframe
-            f32 CellSize = TerrainDetail::LodCellSize(0u);                      // 2/4/8/16 m
-            f32 PatchOriginX = 0.0f;                                            // world metres
-            f32 PatchOriginZ = 0.0f;                                            // world metres
+            f32 CellSize = TerrainDetail::kFinestCellMetres;                    // 2/4/8/16 m
+            f32 OriginX = 0.0f;                                                 // world metres of MinX/MinZ
+            f32 OriginZ = 0.0f;
             u32 StitchMask = 0u;                                                // 1:+Z 2:-Z 4:+X 8:-X
         };
 
         static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
                       "DrawConstants must stay one 32-bit value per root constant");
+
+        // One DrawInstanced: a rectangle of one level's cells, already clipped to the
+        // field and already carrying the seam bits the ring rule gives it. The trace and
+        // the tests read this list, so "what the CPU decided" is one array and not a
+        // re-derivation.
+        struct Rect
+        {
+            f32 OriginX = 0.0f;
+            f32 OriginZ = 0.0f;
+            f32 CellSize = 0.0f;
+            u32 QuadsX = 0u;
+            u32 QuadsZ = 0u;
+            u32 VertexCount = 0u;
+            u32 StitchMask = 0u;
+            u32 Lod = 0u;
+        };
 
         // b1: written into the upload ring by the caller every frame.
         struct FrameConstants
@@ -310,23 +431,6 @@ namespace VZ
         static_assert(sizeof(FrameConstants) == (64u + 16u + 16u + 16u),
                       "FrameConstants must match TerrainFrame in Terrain.vs.hlsl");
 
-        // The bands the distance rule uses, re-exported so the trace and the CI can quote
-        // the thresholds the decision actually uses instead of a copy of them.
-        static constexpr f32 LodDistanceMetres(u32 lod) noexcept
-        {
-            return TerrainDetail::LodDistanceMetres(lod);
-        }
-        static constexpr f32 kLodHysteresisMetres = TerrainDetail::kLodHysteresisMetres;
-        static constexpr f32 kNearFieldGuaranteeMetres = TerrainDetail::kNearFieldGuaranteeMetres;
-
-        // Horizontal distance from a world point to patch `index`'s nearest edge - the
-        // number the level of that patch is decided from, exposed so a test can ask the
-        // same question the pass asks instead of re-deriving the rectangle. Uses
-        // TerrainDetail::PatchOriginX/Z, which is also what Record() hands the vertex
-        // shader for that index: one mapping, so a patch cannot be measured in one place
-        // and drawn in another.
-        static f32 PatchDistanceXZ(u32 index, f32 x, f32 z) noexcept;
-
         // The ground's colour: matte olive, dark enough that the cube palette still
         // reads against it and bright enough to be obvious against the clear colour.
         static constexpr f32 kBaseColor[3] = { 0.30f, 0.34f, 0.21f };
@@ -339,12 +443,12 @@ namespace VZ
         static constexpr f32 kFrequencyZ = 0.043f;      // 2*pi/0.043 ~ 146 m
         static constexpr f32 kDiagonalAmplitude = 1.2f;
 
-        // The shader's TerrainHeight(), term for term (see Terrain.vs.hlsl). The LOD
-        // decision no longer uses it - the distance is measured in the XZ plane to a
-        // patch's edge, so a hill cannot change a level - but the trace still prints the
-        // height of the nearest patch centre, and two callers of one formula is what keeps
-        // that number meaningful: if this and the shader ever disagree, the reported height
-        // describes ground nobody is looking at.
+        // The shader's TerrainHeight(), term for term (see Terrain.vs.hlsl). The rings only
+        // need the xz extents, so nothing in the level decision uses this any more - but
+        // --terrain-lod-test places every camera 2 m above the surface with it, which is the
+        // one way a test can stand on the ground it is reasoning about instead of on a plane
+        // at y = 0, and two callers of one formula is what keeps those numbers describing the
+        // surface the shader draws.
         static f32 TerrainHeightAt(f32 x, f32 z) noexcept;
 
         TerrainPass() noexcept = default;
@@ -380,10 +484,10 @@ namespace VZ
 
         // ---- the two LOD modes -------------------------------------------------
         //
-        // Auto is the default: every frame the CPU measures the horizontal distance from
-        // the camera to each patch's nearest edge and picks a level, then stitches the
-        // seams. '1'..'4' pin one level over the whole ground and freeze the selection;
-        // 'L' returns to auto (and starts the hysteresis from scratch).
+        // Auto is the default and it is the clipmap: four concentric rings around the
+        // camera, rebuilt per frame from one snapped centre. '1'..'4' pin one level over
+        // the whole field - one rectangle, no rings, no seams - which is what makes the
+        // four grids measurable in isolation; 'L' returns to the rings.
         //
         // Pinning is refused outside 0..3 rather than clamped: a silent clamp would turn a
         // typo in a CI argument into a run that measured a different grid than it named.
@@ -393,64 +497,53 @@ namespace VZ
         void SetAutoLod(bool autoLod) noexcept { m_AutoLod = autoLod; }
         bool AutoLod() const noexcept { return m_AutoLod; }
 
-        // Recomputes the per-patch levels, the stitch masks and the counters from the
-        // camera position. O(patches * levels), no allocation, no GPU readback: the
-        // decision is a distance and a 4-bit mask per patch, and at 64 patches it is not
-        // worth a compute dispatch - it is worth being readable.
+        // Rebuilds the rectangle list from the camera position. O(rectangles), no
+        // allocation, no search: the ring a rectangle belongs to decides its cell, its
+        // position and its stitch mask, and the only per-frame state is the snapped
+        // centre. Cheap enough to run every frame, which is what the clipmap exists for.
         //
-        // `cameraWorldPosition` is RenderCamera::WorldPosition(), i.e. the eye of the
-        // frame that is being recorded. Only its X and Z are used: every patch is measured
-        // in the horizontal plane to its own nearest edge (see
-        // TerrainDetail::PatchDistanceSquaredXZ), so the level pattern is a function of
-        // where the player stands and moves with the camera - and cannot change because
-        // the player walked up a slope. Nothing here reads a fixed reference point, and
-        // the position is kept (LodCameraX/Y/Z) so the trace can print the one that was
-        // actually used instead of the one someone believes was passed.
-        //
-        // Hysteresis: a patch that was LOD 0 last frame keeps it until the distance is
-        // past band[0] + kLodHysteresisMetres, and takes back a finer level immediately.
-        // That asymmetry is the point - refining is never delayed (so the ground under the
-        // camera is LOD 0 on the frame the player arrives, not two frames later), while
-        // coarsening has to be earned, which is what stops a patch on a band from
-        // flickering while the player is walking along it. The first call after a reset
-        // has no history and computes the table without hysteresis.
+        // `cameraWorldPosition` is RenderCamera::WorldPosition(), the eye of the frame
+        // being recorded: only X and Z are used, and only through SnapCentre. Nothing
+        // here reads a fixed reference point of the ground - and the position is kept
+        // (LodCameraX/Y/Z) so the trace can print the one that was actually used.
         void UpdateLods(const f32 cameraWorldPosition[3]) noexcept;
 
-        // ---- what the last UpdateLods() decided ---------------------------------
-        u32 PatchLod(u32 index) const noexcept { return (index < kPatchCount) ? m_PatchLod[index] : 0u; }
-        u32 PatchStitchMask(u32 index) const noexcept
+        // ---- what the last update decided ---------------------------------------
+        u32 RectCount() const noexcept { return m_RectCount; }
+        const Rect& GetRect(u32 index) const noexcept
         {
-            return (index < kPatchCount) ? m_PatchStitch[index] : 0u;
+            return m_Rects[(index < m_RectCount) ? index : 0u];
         }
-        u32 PatchCountAtLod(u32 lod) const noexcept { return (lod < kLodCount) ? m_PatchCountAtLod[lod] : 0u; }
+        u32 QuadsAtLod(u32 lod) const noexcept { return (lod < kLodCount) ? m_QuadsAtLod[lod] : 0u; }
+        u32 RectanglesAtLod(u32 lod) const noexcept { return (lod < kLodCount) ? m_RectsAtLod[lod] : 0u; }
+        u32 QuadCount() const noexcept { return m_QuadsDrawn; }
         u32 VertexCount() const noexcept { return m_VerticesDrawn; }
         u32 TriangleCount() const noexcept { return m_TrianglesDrawn; }
+
+        // How many rectangle edges carry a seam bit: the fixed 2:1 seams between a ring and
+        // the one outside it. Reported rather than assumed - a ring that forgot its mask
+        // draws a crack, and a ring that stitched an internal edge draws a dent.
         u32 StitchedEdgeCount() const noexcept { return m_StitchedEdges; }
 
-        // The largest level difference between two neighbours in the table the draw is
-        // about to read. The stitch rule's precondition is that this never exceeds one -
-        // one midpoint per odd vertex is exactly what a 2:1 difference needs - so the
-        // number is reported (and asserted in CI) rather than assumed.
-        u32 MaxNeighbourGradient() const noexcept { return m_MaxGradient; }
+        // The snapped centre the rings are built around, in world metres.
+        f32 CentreX() const noexcept { return m_CentreX; }
+        f32 CentreZ() const noexcept { return m_CentreZ; }
 
-        // The measurements behind the decision, in metres: the horizontal distance to the
-        // nearest patch *edge* (the number the levels are chosen from - 0 whenever the
-        // camera stands over the ground, which is exactly the property that keeps the
-        // ground under the player at LOD 0), the horizontal distance to the nearest patch
-        // *centre* (what the rule used to be built on), and how high above y = 0 that
-        // centre is. The last one is not part of the decision any more; it is reported so
-        // the trace still proves the CPU height field matches the shader's.
-        f32 NearestPatchEdgeDistance() const noexcept { return m_NearestEdgeDistance; }
-        f32 NearestPatchCentreDistance() const noexcept { return m_NearestCentreDistance; }
-        f32 NearestPatchCentreHeight() const noexcept { return m_NearestHeight; }
+        // True when the camera is inside the LOD 0 block - which is the property the
+        // snapping exists for, so it is reported instead of being taken for granted.
+        bool CameraOverCentreBlock() const noexcept { return m_CameraOverBlock; }
 
-        // The camera the levels above were computed from - the frame's render eye, kept
-        // only so the trace can print it. If this ever disagreed with the camera the frame
-        // was drawn from, the LOD pattern would describe a viewpoint nobody is looking
-        // through.
+        // The camera the rectangles were computed from - the frame's render eye, kept only
+        // so the trace can print it. If this ever disagreed with the camera the frame was
+        // drawn from, the rings would describe a viewpoint nobody is looking through.
         f32 LodCameraX() const noexcept { return m_LodCamera[0]; }
         f32 LodCameraY() const noexcept { return m_LodCamera[1]; }
         f32 LodCameraZ() const noexcept { return m_LodCamera[2]; }
+
+        // The level the ground is drawn at a world position: the finest ring containing it.
+        // The trace's level map and the tests both ask this question, and it is the same
+        // arithmetic the rectangles are built from (see TerrainDetail::LevelCovering).
+        u32 LevelAt(f32 x, f32 z) const noexcept;
 
         // Fills a caller-provided ring allocation with one frame's b1 block. Static
         // because the memory is the caller's: the ring belongs to SceneRenderer, and
@@ -460,8 +553,8 @@ namespace VZ
                                         const f32 viewProjection[16],
                                         const f32 cameraPosition[3]) noexcept;
 
-        // Records the draw: one instanceless DrawInstanced per patch, each preceded by
-        // its own seven root constants. `frameConstantsGpu` must point at a block written
+        // Records the draws: one instanceless DrawInstanced per rectangle, each preceded by
+        // its own eight root constants. `frameConstantsGpu` must point at a block written
         // by WriteFrameConstants() and allocated from the frame's upload window. No
         // barriers: the ground reads nothing and writes only the render target and the
         // depth buffer, which are already in their target states.
@@ -472,19 +565,8 @@ namespace VZ
         long LastResult() const noexcept { return m_LastResult; }
 
     private:
-        // Index of the neighbour in `direction` (0 = +Z, 1 = -Z, 2 = +X, 3 = -X), or
-        // kNoNeighbour when the patch is on the boundary of the ground. The boundary has
-        // no neighbour, so it is never stitched - there is nothing on the other side to
-        // stitch to.
-        static constexpr u32 kNoNeighbour = 0xFFFFFFFFu;
-        static u32 NeighbourIndex(u32 index, u32 direction) noexcept;
-        static constexpr u32 kStitchBit(u32 direction) noexcept
-        {
-            return (direction < TerrainDetail::kStitchDirections) ? (1u << direction) : 0u;
-        }
-
         void ApplyPinnedLevel() noexcept;
-        void ComputeStitchMasks() noexcept;
+        void AppendRect(const TerrainDetail::ClippedRect& clipped, u32 lod) noexcept;
         void RefreshCounters() noexcept;
 
         Rhi::RootSignature m_RootSignature;
@@ -495,22 +577,20 @@ namespace VZ
 
         bool m_AutoLod = true;
         u32 m_PinnedLod = 0;
-        u8 m_PatchLod[kPatchCount] = {};        // one level per patch, 0..3
-        u8 m_PatchStitch[kPatchCount] = {};     // 4-bit mask per patch
-        u32 m_PatchCountAtLod[kLodCount] = {};  // telemetry: how the levels are distributed
+
+        Rect m_Rects[kMaxRectangles] = {};
+        u32 m_RectCount = 0;
+        u32 m_RectsAtLod[kLodCount] = {};
+        u32 m_QuadsAtLod[kLodCount] = {};
+        u32 m_QuadsDrawn = 0;
         u32 m_VerticesDrawn = 0;
         u32 m_TrianglesDrawn = 0;
         u32 m_StitchedEdges = 0;
-        u32 m_MaxGradient = 0;
-        f32 m_NearestEdgeDistance = 0.0f;
-        f32 m_NearestCentreDistance = 0.0f;
-        f32 m_NearestHeight = 0.0f;
-        f32 m_LodCamera[3] = { 0.0f, 0.0f, 0.0f };
 
-        // False until the table has been decided by the distance rule at least once: the
-        // hysteresis has nothing to compare against before that, and a pinned table is not
-        // a history either, so pinning and shutdown clear it.
-        bool m_LodsValid = false;
+        f32 m_CentreX = 0.0f;
+        f32 m_CentreZ = 0.0f;
+        bool m_CameraOverBlock = false;
+        f32 m_LodCamera[3] = { 0.0f, 0.0f, 0.0f };
 
         long m_LastResult = 0;
     };
@@ -556,5 +636,5 @@ namespace VZ
     static_assert(TerrainDetail::WindingFacesUp(),
                   "the terrain quads must face +Y: D3D12_CULL_MODE_BACK with "
                   "FrontCounterClockwise = FALSE keeps a triangle whose right-hand-rule normal "
-                  "points away from the viewer, and a patch that faces down is a patch culled away");
+                  "points away from the viewer, and a rectangle that faces down is one culled away");
 }

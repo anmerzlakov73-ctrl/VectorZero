@@ -1,35 +1,44 @@
 // -----------------------------------------------------------------------------
-// Terrain.vs.hlsl - the terrain patch, generated entirely from SV_VertexID.
+// Terrain.vs.hlsl - one clipmap rectangle, generated entirely from SV_VertexID.
 //
-// No vertex buffer, no index buffer, no input layout, no bindless slot: one patch of
-// the ground is described by four numbers - PatchOriginX/Z, GridResolution and
-// CellSize - and enumerated by the vertex shader. That makes the terrain MVP the
-// cheapest possible proof of the pull-vertex pipeline - if this draws, the root
-// signature, the camera-relative convention and the winding order are all right, with
-// nothing else in the way.
+// No vertex buffer, no index buffer, no input layout, no bindless slot: one rectangle
+// of the ground is described by four numbers - OriginX/Z, QuadsX/Z and CellSize - and
+// enumerated by the vertex shader. That makes the terrain the cheapest possible proof
+// of the pull-vertex pipeline - if this draws, the root signature, the
+// camera-relative convention and the winding order are all right, with nothing else in
+// the way.
 //
-// One draw per patch: the CPU picks a level per patch from the distance to the camera,
-// writes that level's GridResolution (16/8/4/2 quads) and CellSize (2/4/8/16 m) into
-// the root constants and draws 6 * GridResolution^2 vertices. Nothing here branches on
-// the level: the same arithmetic places a coarser grid, so all four levels and both
-// fill modes re-use this one compiled shader and one pipeline state per fill mode.
+// One draw per rectangle: the CPU builds four concentric rings around the camera out of
+// 25 rectangles at most (a solid LOD 0 block and three hollow frames), clips them to the
+// field and writes each one's grid and cell size (2/4/8/16 m) into the root constants.
+// Nothing here branches on the level: the same arithmetic places a coarser grid, so all
+// four levels and both fill modes re-use this one compiled shader and one pipeline state
+// per fill mode.
 //
-// Seams: where a neighbour is one level coarser, this patch has twice as many vertices
-// along the shared edge as the neighbour has, and the odd ones are T-junctions - they
-// hang off the neighbour's segment and the wave lifts them off it, which is a crack.
-// StitchMask names those edges, and for every odd vertex on one the height is replaced
-// by the average of its two even neighbours' heights: the odd vertex keeps its place on
-// the segment (it is exactly the midpoint in x and z) and gets the height that keeps it
-// on the straight line, so both patches describe the same edge and nothing is missing.
+// Seams: a ring's outer square is the next ring's inner square, so at every ring boundary
+// this rectangle has twice as many vertices along the shared edge as its coarser
+// neighbour has, and the odd ones are T-junctions - they hang off the neighbour's segment
+// and the wave lifts them off it, which is a crack. StitchMask names the edges where that
+// is true, and for every odd vertex on one the height is replaced by the average of its
+// two even neighbours' heights: the odd vertex keeps its place on the segment (it is
+// exactly the midpoint in x and z) and gets the height that keeps it on the straight
+// line, so both rectangles describe the same edge and nothing is missing. Because the
+// rings are fixed, the mask is a property of the ring, not a search over neighbours.
 //
 //   vertexId -> quad = vertexId / 6, corner = vertexId % 6
-//   quad     -> (x, z) cell index;  corner -> one of the two triangles
+//   quad     -> (cellX, cellZ) = (quad % QuadsX, quad / QuadsX)
 //
-// 6 vertices per quad (1 536 for a patch at LOD 0, 24 at LOD 3) is what "no index
-// buffer" costs: the four shared corners are submitted twice. Even 64 patches at the
-// finest level - 98 304 vertices - are a rounding error next to the indirect draws of
-// the streamed world, and it buys ground that cannot be corrupted by a stale buffer or
-// a wrong stride.
+// 6 vertices per quad is what "no index buffer" costs: the four shared corners are
+// submitted twice. A whole frame of rings is ~8 000 quads at most (a clipmap is cheaper
+// than the 64-patch grid it replaced, not more expensive), which is a rounding error
+// next to the indirect draws of the streamed world, and it buys ground that cannot be
+// corrupted by a stale buffer or a wrong stride.
+//
+// Clipping: the CPU has already clipped every rectangle to the field [-128, +128], so
+// there is no clamp here. Clamping in the shader would fold the parts of a ring that hang
+// over the edge onto the border line and leave the finer ring's collapsed edge beside the
+// coarser ring's edge - a crack along the field border. Clipping on the CPU keeps every
+// vertex on its own ring's grid, because the border is a grid line at all four cell sizes.
 //
 // Winding: clockwise as seen from above, i.e. the right-hand-rule normal
 // (v1 - v0) x (v2 - v0) points up - the same rule the unit cube is proven against
@@ -38,7 +47,7 @@
 // the corner order and static_asserts the two triangles' normals, so a change to
 // this table fails the build instead of making the ground disappear.
 //
-// Camera-relative: the patch is placed in absolute world coordinates and the
+// Camera-relative: the rectangle is placed in absolute world coordinates and the
 // camera position is subtracted here, exactly like GpuScene::WriteRelativeObjects
 // does for the instance array. Both passes then share one ViewProjection whose
 // eye is the origin (RenderCamera::View is a LookToLH at 0,0,0), so the terrain
@@ -50,17 +59,18 @@
 // places the vertices with it, so the two can never disagree about the extent.
 struct TerrainConstants
 {
-    uint  GridResolution;   // quads along each axis of *this* patch: 16, 8, 4 or 2
-    uint  VertexCount;      // 6 * GridResolution^2: 1 536 / 384 / 96 / 24
+    uint  QuadsX;           // cells along X of *this* rectangle: 8, 12, 16, 32 ...
+    uint  QuadsZ;           // cells along Z (not always equal: a ring's middles are 16 x 8)
+    uint  VertexCount;      // 6 * QuadsX * QuadsZ
     uint  FillMode;         // 0 solid, 1 wireframe (the PSO decides; this is the tint)
     float CellSize;         // metres between neighbours: 2, 4, 8 or 16
-    float PatchOriginX;     // world metres of the patch's minimum corner
-    float PatchOriginZ;     //   (8 x 8 patches of 32 m over [-128, +128])
+    float OriginX;          // world metres of the rectangle's minimum corner
+    float OriginZ;
     uint  StitchMask;       // 1: +Z coarser, 2: -Z coarser, 4: +X coarser, 8: -X coarser
 };
 
 // Mirrors TerrainDetail in TerrainPass.h. The name is the direction of the neighbour
-// that is coarser than this patch is.
+// that is coarser than this rectangle is.
 static const uint kStitchPositiveZ = 1u;
 static const uint kStitchNegativeZ = 2u;
 static const uint kStitchPositiveX = 4u;
@@ -119,8 +129,9 @@ struct VsOutput
 
 VsOutput VSMain(uint vertexId : SV_VertexID)
 {
-    const uint quadsPerSide = max(g_Terrain.GridResolution, 1u);
-    const uint quadCount = quadsPerSide * quadsPerSide;
+    const uint quadsX = max(g_Terrain.QuadsX, 1u);
+    const uint quadsZ = max(g_Terrain.QuadsZ, 1u);
+    const uint quadCount = quadsX * quadsZ;
 
     // Clamped, not trusted: the draw's vertex count comes from the same constants,
     // but a shader that would read outside its own grid is a bug that shows up as
@@ -132,28 +143,29 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     uint dz = 0u;
     CornerOffset(corner, dx, dz);
 
-    const uint cellX = min((quad % quadsPerSide) + dx, quadsPerSide);
-    const uint cellZ = min((quad / quadsPerSide) + dz, quadsPerSide);
+    const uint cellX = min((quad % quadsX) + dx, quadsX);
+    const uint cellZ = min((quad / quadsX) + dz, quadsZ);
 
-    // Grid space -> world metres. Cell 0 is the patch's minimum corner and cell
-    // GridResolution its maximum one, whatever the level: CellSize doubles as
-    // GridResolution halves, so the patch keeps its 32 m and only the spacing inside it
-    // changes.
-    const float2 xz = float2(g_Terrain.PatchOriginX, g_Terrain.PatchOriginZ) +
-                      float2((float)cellX, (float)cellZ) * g_Terrain.CellSize;
+    // Grid space -> world metres. Cell 0 is the rectangle's minimum corner and cell
+    // QuadsX/Z its maximum one, whatever the level: CellSize doubles as the ring doubles,
+    // so a rectangle keeps the span the CPU clipped for it and only the spacing inside it
+    // changes. The CPU has already clipped to the field, so no clamp is needed here - and
+    // deliberately so, see the header.
+    const float step = g_Terrain.CellSize;
+    const float2 xz = float2(g_Terrain.OriginX, g_Terrain.OriginZ) +
+                      float2((float)cellX, (float)cellZ) * step;
 
     float height = TerrainHeight(xz);
 
     // ---- the seam -----------------------------------------------------------------
     //
     // Only the odd vertices of a stitched edge are T-junctions; corners are even (every
-    // level's edge has an even number of quads), so a corner never takes this branch.
+    // level's edge has an even number of cells), so a corner never takes this branch.
     // The odd vertex is already the midpoint in x and z, so putting its height halfway
     // between its two even neighbours puts it on the coarser neighbour's segment, in
     // three dimensions, exactly.
-    const float step = g_Terrain.CellSize;
     const uint  mask = g_Terrain.StitchMask;
-    if (((mask & kStitchPositiveZ) != 0u) && (cellZ == quadsPerSide) && ((cellX & 1u) != 0u))
+    if (((mask & kStitchPositiveZ) != 0u) && (cellZ == quadsZ) && ((cellX & 1u) != 0u))
     {
         height = 0.5f * (TerrainHeight(xz + float2(-step, 0.0f)) + TerrainHeight(xz + float2(step, 0.0f)));
     }
@@ -161,7 +173,7 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     {
         height = 0.5f * (TerrainHeight(xz + float2(-step, 0.0f)) + TerrainHeight(xz + float2(step, 0.0f)));
     }
-    else if (((mask & kStitchPositiveX) != 0u) && (cellX == quadsPerSide) && ((cellZ & 1u) != 0u))
+    else if (((mask & kStitchPositiveX) != 0u) && (cellX == quadsX) && ((cellZ & 1u) != 0u))
     {
         height = 0.5f * (TerrainHeight(xz + float2(0.0f, -step)) + TerrainHeight(xz + float2(0.0f, step)));
     }
@@ -170,7 +182,7 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
         height = 0.5f * (TerrainHeight(xz + float2(0.0f, -step)) + TerrainHeight(xz + float2(0.0f, step)));
     }
 
-    // The one line that makes this camera-relative: the patch is expressed in
+    // The one line that makes this camera-relative: the rectangle is expressed in
     // world metres, the matrix' eye is the origin, so the camera position is
     // subtracted here (in f32, after the subtraction the numbers are small again).
     const float3 relative = float3(xz.x, height, xz.y) - g_Frame.CameraPosition.xyz;

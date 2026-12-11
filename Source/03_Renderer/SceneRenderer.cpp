@@ -438,47 +438,46 @@ namespace VZ
 
         {
             // The structure the pass just built, in the trace. The numbers here are the
-            // static ones (how the ground is split, what a patch is); which level each
-            // patch ended up at is decided per frame from the camera, and the first frame
-            // prints that from the runtime, where the camera exists.
+            // static ones (how the ground is split, what a ring is); which rectangle is
+            // where is decided per frame from the camera, and the first frame prints that
+            // from the runtime, where the camera exists.
             wchar_t line[224] = {};
             wchar_t* out = line;
             wchar_t* end = line + 223;
             out = AppendWideText(out, end, L"  terrain: ");
-            out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
-            out = AppendWideText(out, end, L" x ");
-            out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
-            out = AppendWideText(out, end, L" patches of ");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kPatchMetres));
-            out = AppendWideText(out, end, L" m (");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kTerrainMetres));
-            out = AppendWideText(out, end, L" m of ground), auto-LOD, stitched seams");
+            out = AppendWideNumber(out, end, TerrainPass::kLodCount);
+            out = AppendWideText(out, end, L" concentric rings around a ");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kCentreSquareMetres));
+            out = AppendWideText(out, end, L" m block, centre snapped to ");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kSnapMetres));
             out = AppendWideText(out, end,
-                                 L"; solid and wireframe PSOs ready (G toggles, 1..4 pin a level, L returns to auto)\n");
+                                 L" m; solid and wireframe PSOs ready (G toggles, 1..4 pin a level, L returns to the rings)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
 
         {
-            // The bands the distance rule uses, quoted from the pass itself so the trace
-            // cannot disagree with the decision - together with the metric they are
-            // measured in, because "70 m" means nothing without it. The last band ends
-            // inside the ground, so a camera anywhere on it can reach LOD 3 without leaving
-            // the ground: that is what lets one frame hold all four levels.
-            wchar_t line[224] = {};
+            // The rings themselves, quoted from the pass so the trace cannot disagree with
+            // the geometry: cell size and square size per level, and the field they are
+            // clipped to. A ring is its square minus the square inside it, which is what
+            // makes the seam between them a fixed 2:1 edge rather than a search.
+            wchar_t line[256] = {};
             wchar_t* out = line;
-            wchar_t* end = line + 223;
-            out = AppendWideText(out, end, L"  terrain: LOD bands ");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodDistanceMetres(0u)));
-            out = AppendWideText(out, end, L"/");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodDistanceMetres(1u)));
-            out = AppendWideText(out, end, L"/");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodDistanceMetres(2u)));
-            out = AppendWideText(out, end,
-                                 L" m (XZ from the camera to the nearest patch edge), ");
-            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kLodHysteresisMetres));
-            out = AppendWideText(out, end,
-                                 L" m hysteresis, LOD 3 beyond, one level per patch\n");
+            wchar_t* end = line + 255;
+            out = AppendWideText(out, end, L"  terrain: rings ");
+            for (u32 lod = 0; lod < TerrainPass::kLodCount; ++lod)
+            {
+                if (lod != 0u) out = AppendWideText(out, end, L", ");
+                out = AppendWideNumber(out, end, lod);
+                out = AppendWideText(out, end, L" = ");
+                out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodCellMetres(lod)));
+                out = AppendWideText(out, end, L" m cells in ");
+                out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::RingHalfMetres(lod) * 2.0f));
+                out = AppendWideText(out, end, L" m");
+            }
+            out = AppendWideText(out, end, L", clipped to +-");
+            out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kHalfExtent));
+            out = AppendWideText(out, end, L" m, one level per ring\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -2056,7 +2055,7 @@ namespace VZ
         //
         // Drawn last, after both cube draws, for a reason that is worth stating: the
         // pyramid above is built from the depth buffer *before* this point, so the
-        // patch deliberately does not participate in occlusion culling yet. Drawing it
+        // ground deliberately does not participate in occlusion culling yet. Drawing it
         // first would make the ground an occluder (nice, but it changes what the
         // culling statistics mean, and those are what the CI gates read); drawing it
         // last keeps the pass additive. It is still depth-tested against the cubes,
@@ -2081,16 +2080,17 @@ namespace VZ
             }
 
             // The camera position goes in as f32 metres - the shader subtracts it from
-            // the patch's absolute grid coordinates. Within the patch (a few hundred
-            // metres) that is exact to far better than a millimetre; the cubes keep
+            // each rectangle's absolute grid coordinates. The field is 256 m across, so
+            // that is exact to far better than a millimetre; the cubes keep
             // their double-precision subtraction on the CPU because they are seen at
             // ten kilometres, where it matters.
             const Vec3d& eye = camera.WorldPosition();
             const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
                                             static_cast<f32>(eye.z) };
-            // The LOD decision happens here, once per frame, before the draw is
-            // recorded: distance, gradient limit, stitch masks. It reads only the camera,
-            // which is why it cannot disagree with the picture it is about to produce.
+            // The rings are built here, once per frame, before the draws are recorded:
+            // snap the camera to the 16 m grid, append the block and the three rings,
+            // clip each rectangle to the field. It reads only the camera, which is why it
+            // cannot disagree with the picture it is about to produce.
             m_Terrain.UpdateLods(cameraPosition);
             TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
 
@@ -2204,18 +2204,33 @@ namespace VZ
     {
         if ((buffer == nullptr) || (capacity == 0u)) return 0u;
 
-        // Row 0 is the southern row of patches (z = -112 m and up), row 7 the northern
-        // one; inside a row, x runs from -112 m to +112 m. A space between rows, so the
-        // table stays readable when a person reads it and unambiguous when CI splits it.
+        // Row 0 is the southern row of 32 m blocks, row 7 the northern one; inside a row, x
+        // runs from -112 m to +112 m. Each digit is the ring that covers the block's centre,
+        // which is exactly the coverage the rectangles tile: square lod minus square
+        // (lod - 1) is ring lod, so "the smallest square containing the point" names the
+        // level the ground is drawn at there.
+        //
+        // A pinned level makes every digit that level - the map is built from the same
+        // question either way, so it cannot describe a grid the draw is not using.
         wchar_t* out = buffer;
         const wchar_t* end = buffer + capacity - 1;
-        for (u32 index = 0; index < TerrainPass::kPatchCount; ++index)
+        const u32 perSide = 8u;
+        const f32 blockMetres = TerrainPass::kTerrainMetres / static_cast<f32>(perSide);
+        for (u32 row = 0; row < perSide; ++row)
         {
-            if (out >= end) break;
-            if ((index != 0u) && ((index % TerrainPass::kPatchesPerSide) == 0u)) *out++ = L' ';
-            if (out >= end) break;
-            const u32 lod = m_Terrain.PatchLod(index);
-            *out++ = static_cast<wchar_t>(L'0' + static_cast<wchar_t>((lod < 10u) ? lod : 9u));
+            if (row != 0u)
+            {
+                if (out >= end) break;
+                *out++ = L' ';
+            }
+            for (u32 column = 0; column < perSide; ++column)
+            {
+                if (out >= end) break;
+                const f32 x = (-TerrainPass::kHalfExtent) + ((static_cast<f32>(column) + 0.5f) * blockMetres);
+                const f32 z = (-TerrainPass::kHalfExtent) + ((static_cast<f32>(row) + 0.5f) * blockMetres);
+                const u32 lod = m_Terrain.LevelAt(x, z);
+                *out++ = static_cast<wchar_t>(L'0' + static_cast<wchar_t>((lod < 10u) ? lod : 9u));
+            }
         }
         *out = L'\0';
         return static_cast<u32>(out - buffer);
@@ -2227,27 +2242,27 @@ namespace VZ
 
         wchar_t* out = buffer;
         wchar_t* end = buffer + capacity - 1;
-        out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
-        out = AppendWideText(out, end, L"x");
-        out = AppendWideNumber(out, end, TerrainPass::kPatchesPerSide);
 
         if (m_Terrain.AutoLod())
         {
-            // The distribution is the point of auto mode: if every patch were at the same
-            // level, the camera would not be deciding anything.
-            out = AppendWideText(out, end, L" auto (");
+            // The distribution is the point of the rings: if every rectangle were at the
+            // same level, the camera would not be deciding anything. The numbers are quads
+            // per level *after* the clip, i.e. the cells this frame actually drew.
+            out = AppendWideText(out, end, L"clipmap ");
+            out = AppendWideNumber(out, end, m_Terrain.RectCount());
+            out = AppendWideText(out, end, L" rect(s) (");
             for (u32 lod = 0; lod < TerrainPass::kLodCount; ++lod)
             {
                 if (lod != 0u) out = AppendWideText(out, end, L" ");
                 out = AppendWideNumber(out, end, lod);
                 out = AppendWideText(out, end, L":");
-                out = AppendWideNumber(out, end, m_Terrain.PatchCountAtLod(lod));
+                out = AppendWideNumber(out, end, m_Terrain.QuadsAtLod(lod));
             }
-            out = AppendWideText(out, end, L") ");
+            out = AppendWideText(out, end, L" quads) ");
         }
         else
         {
-            out = AppendWideText(out, end, L" LOD ");
+            out = AppendWideText(out, end, L"clipmap LOD ");
             out = AppendWideNumber(out, end, m_Terrain.PinnedLod());
             out = AppendWideText(out, end, L" fixed ");
         }

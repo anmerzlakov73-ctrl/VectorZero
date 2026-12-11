@@ -461,11 +461,11 @@ namespace VZ
         bool TerrainEnabled() const noexcept { return m_Terrain.Enabled(); }
         // ---- the streamed cubes ------------------------------------------------
         //
-        // Off by default: the two cube draws are skipped and the frame is the terrain
-        // patch, so the grid, the level of detail and the wireframe are what the
-        // picture is about. --with-cubes turns them back on, and every culling and
-        // geometry gate in CI runs with that flag, so the numbers those gates read are
-        // still produced by the path they were written for.
+        // Off by default: the two cube draws are skipped and the frame is the clipmap,
+        // so the rings, the level of detail and the wireframe are what the picture is
+        // about. --with-cubes turns them back on, and every culling and geometry gate in
+        // CI runs with that flag, so the numbers those gates read are still produced by
+        // the path they were written for.
         //
         // The culling dispatches, the Hi-Z pyramid and the statistics run either way:
         // the decision is what the counters report, and a run that stopped computing it
@@ -475,46 +475,47 @@ namespace VZ
         void SetTerrainEnabled(bool enabled) noexcept { m_Terrain.SetEnabled(enabled); }
         u32 TerrainVertexCount() const noexcept { return m_Terrain.VertexCount(); }
 
-        // ---- terrain levels of detail (see TerrainPass.h) -----------------------
+        // ---- the clipmap rings (see TerrainPass.h) ------------------------------
         //
-        // Auto is the default: every frame the CPU picks a level per patch from the
-        // horizontal distance between the camera and that patch's nearest edge, with three
-        // metres of hysteresis, and stitches the seams.
-        // '1'..'4' pin one level over the whole ground, 'L' goes back to auto. Neither a
-        // level nor a mode rebuilds a PSO or touches a resource: the patch table is CPU
-        // state and the per-patch draw reads it.
+        // Auto is the default and it is the rings: four concentric squares around the
+        // camera, snapped to a 16 m grid, rebuilt from one centre every frame.
+        // '1'..'4' pin one level over the whole field (one rectangle, no seams), 'L' goes
+        // back to the rings. Neither a level nor a mode rebuilds a PSO or touches a
+        // resource: the rectangle list is CPU state and the draws read it.
         bool SetTerrainLod(u32 lod) noexcept { return m_Terrain.SetLod(lod); }
         void SetTerrainAutoLod(bool autoLod) noexcept { m_Terrain.SetAutoLod(autoLod); }
         bool TerrainAutoLod() const noexcept { return m_Terrain.AutoLod(); }
         u32 TerrainPinnedLod() const noexcept { return m_Terrain.PinnedLod(); }
-        u32 TerrainPatchCountAtLod(u32 lod) const noexcept { return m_Terrain.PatchCountAtLod(lod); }
+        u32 TerrainRectCount() const noexcept { return m_Terrain.RectCount(); }
+        u32 TerrainRectsAtLod(u32 lod) const noexcept { return m_Terrain.RectanglesAtLod(lod); }
+        u32 TerrainQuadsAtLod(u32 lod) const noexcept { return m_Terrain.QuadsAtLod(lod); }
         u32 TerrainStitchedEdgeCount() const noexcept { return m_Terrain.StitchedEdgeCount(); }
-        u32 TerrainMaxNeighbourGradient() const noexcept { return m_Terrain.MaxNeighbourGradient(); }
-        f32 TerrainNearestPatchEdgeDistance() const noexcept { return m_Terrain.NearestPatchEdgeDistance(); }
-        f32 TerrainNearestPatchCentreDistance() const noexcept { return m_Terrain.NearestPatchCentreDistance(); }
-        f32 TerrainNearestPatchCentreHeight() const noexcept { return m_Terrain.NearestPatchCentreHeight(); }
 
-        // The camera the last frame's levels were computed from (RenderCamera::WorldPosition
-        // at the moment RecordFrame ran). Printed next to the level table so a picture that
+        // The snapped centre the rings are built around, in world metres.
+        f32 TerrainCentreX() const noexcept { return m_Terrain.CentreX(); }
+        f32 TerrainCentreZ() const noexcept { return m_Terrain.CentreZ(); }
+        bool TerrainCameraOverCentreBlock() const noexcept { return m_Terrain.CameraOverCentreBlock(); }
+
+        // The camera the last frame's rings were computed from (RenderCamera::WorldPosition
+        // at the moment RecordFrame ran). Printed next to the level map so a picture that
         // does not follow the player can be diagnosed from the trace alone.
         f32 TerrainLodCameraX() const noexcept { return m_Terrain.LodCameraX(); }
         f32 TerrainLodCameraY() const noexcept { return m_Terrain.LodCameraY(); }
         f32 TerrainLodCameraZ() const noexcept { return m_Terrain.LodCameraZ(); }
 
-        // The 64 levels as eight rows of eight digits, south row first ("21100112 ..."):
-        // the frame's whole decision in 71 characters, and the only form in which "the
-        // high-detail zone moved with the camera" is a string comparison rather than an
-        // opinion about a screenshot.
+        // The level of the ground as eight rows of eight digits, south row first
+        // ("21100112 ..."): each digit is the ring that covers the centre of that 32 m
+        // block, i.e. the coverage the rectangles tile. It is the frame's whole decision in
+        // 71 characters, and the only form in which "the high-detail block sits under the
+        // camera" is a string comparison rather than an opinion about a screenshot.
         u32 TerrainLevelGrid(wchar_t* buffer, u32 capacity) const noexcept;
 
-        // The far end of a level's band, in metres (70/140/210). Static: it is a property
-        // of the rule, not of this frame, and the trace quotes it as such.
-        static constexpr f32 TerrainLodBandMetres(u32 lod) noexcept { return TerrainPass::LodDistanceMetres(lod); }
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
 
-        // "8x8 auto (0:8 1:22 2:22 3:12) 7712 tris" or "8x8 LOD 2 fixed 2048 tris" - one
-        // formatter for the title and for the trace, so the two cannot describe different
-        // decisions for the same frame. Returns the length written.
+        // "4 rings (0:1024 1:768 2:768 3:768 quads) 6656 tris" or
+        // "clipmap LOD 2 fixed 2048 tris" - one formatter for the title and for the
+        // trace, so the two cannot describe different decisions for the same frame.
+        // Returns the length written.
         u32 TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept;
 
         // Asks the next RecordFrame() to copy the counter into a readback buffer.
@@ -652,7 +653,7 @@ namespace VZ
         CullPipeline               m_CullPipeline;
         TriangleCullPipeline       m_TriangleCull;
 
-        // The terrain MVP (see TerrainPass.h): one procedural patch, one flat colour,
+        // The terrain MVP (see TerrainPass.h): a procedural clipmap, one flat colour,
         // two PSOs. It owns its own root signature and never touches a bindless slot,
         // so it is independent of the culling chain above and of the binding mode.
         TerrainPass                m_Terrain;

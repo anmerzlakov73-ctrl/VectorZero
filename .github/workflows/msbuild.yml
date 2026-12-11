@@ -1192,15 +1192,15 @@ jobs:
         }
         Write-Host "descriptor-table path OK: one frame presented, exit 0"
 
-    # The terrain MVP, in its second rasterizer state.
+    # The terrain clipmap, in its second rasterizer state.
     #
-    # The ground is procedural: Terrain.vs.hlsl enumerates one patch's grid from
+    # The ground is procedural: Terrain.vs.hlsl enumerates one rectangle's grid from
     # SV_VertexID alone, so it needs no vertex buffer, no index buffer and no bindless
     # slot - which makes it the smallest possible proof that a draw reaches the screen at
-    # all. It has two PSOs that differ only in RASTERIZER_DESC: solid fill with
-    # back-face culling, and wireframe with culling off. The ordinary smoke run
-    # exercises the first; this one starts in the second, because a PSO that only exists
-    # after a human presses 'G' is a PSO no automated run ever draws through.
+    # all. It has two PSOs that differ only in RASTERIZER_DESC: solid fill with back-face
+    # culling, and wireframe with culling off. The ordinary smoke run exercises the first;
+    # this one starts in the second, because a PSO that only exists after a human presses
+    # 'G' is a PSO no automated run ever draws through.
     - name: Run smoke test (--smoke --terrain-wire, the wireframe PSO)
       if: success()
       shell: pwsh
@@ -1234,48 +1234,46 @@ jobs:
           Write-Host "::error::--smoke --terrain-wire exited with code $($process.ExitCode) (53 = a graphics PSO failed to create). trace: $trace"
           exit 1
         }
-        # The pass reports the structure it built: 8 x 8 patches of 32 m over 256 m of
-        # ground, auto-LOD, stitched seams. A number here that disagrees with
-        # TerrainPass.h means the shader and the CPU are drawing different patches.
-        if ($trace -notmatch 'terrain: 8 x 8 patches of 32 m [(]256 m of ground[)], auto-LOD, stitched seams') {
-          Write-Host "::error::the terrain pass did not report its patch structure (expected 'terrain: 8 x 8 patches of 32 m (256 m of ground), auto-LOD, stitched seams'). trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch 'cubes: hidden') {
-          Write-Host "::error::the cube draws are on in a run that is supposed to be the patch alone. trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch 'terrain: wireframe [(]--terrain-wire[)]') {
-          Write-Host "::error::--terrain-wire never reached the renderer: the trace does not say the wireframe PSO is the one being bound. trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch 'pixels drawn [(][0-9]+%[)]') {
-          Write-Host "::error::the wireframe frame drew nothing (no 'pixels drawn' line). trace: $trace"
-          exit 1
+
+        # The pass reports the structure it built: four concentric rings around a 64 m
+        # block, snapped to 16 m, clipped to the 256 m field. A number here that disagrees
+        # with TerrainPass.h means the CPU and the shader are drawing different rings.
+        $expected = @(
+          'terrain: 4 concentric rings around a 64 m block, centre snapped to 16 m',
+          'terrain: rings 0 = 2 m cells in 64 m, 1 = 4 m cells in 128 m, 2 = 8 m cells in 256 m, 3 = 16 m cells in 512 m, clipped to +-128 m, one level per ring',
+          'cubes: hidden',
+          'terrain: wireframe (--terrain-wire)',
+          'pixels drawn ('
+        )
+        foreach ($needle in $expected) {
+          if ($trace.IndexOf($needle) -lt 0) {
+            Write-Host "::error::the wireframe terrain run did not report '$needle'. trace: $trace"
+            exit 1
+          }
         }
         if ($trace -match 'd3d12: ([0-9]+) debug layer error[(]s[)],' -and ([int]$Matches[1] -ne 0)) {
           Write-Host "::error::the D3D12 debug layer reported $($Matches[1]) error(s) while drawing the wireframe terrain. trace: $trace"
           exit 1
         }
-        Write-Host "terrain OK: the wireframe PSO drew a frame, exit 0"
+        Write-Host "terrain OK: the wireframe PSO drew a frame of all four rings, exit 0"
 
-    # The LOD rule as a hard check: no device, no window, no frame.
+    # The clipmap as a hard check: no device, no window, no frame.
     #
-    # "The ground under the camera is coarse" is arithmetic, not a picture, so the binary
-    # answers it with an exit code. --terrain-lod-test builds a pass, hands it a camera 2 m
-    # above the surface at (100, 100) - low, far from the origin, near the north-east
-    # corner - and requires the patch under it and the ones around it to be LOD 0 while the
-    # patch at the opposite corner is LOD 3. The second viewpoint sits inside the field,
-    # where all nine patches of the 3 x 3 block exist, so the "the camera and its eight
-    # neighbours are LOD 0" promise is checked in full and not only in its corner form.
+    # "The ground under the camera went coarse" is not something a picture proves, and "a
+    # hole in the middle of the field" is not something a warning catches - the rectangle
+    # list is arithmetic, so --terrain-lod-test reads the list the draw loop reads and
+    # answers with an exit code (65 = a check failed).
     #
-    # Three of the checks are about the rule rather than about a viewpoint, because the
-    # report that produced them was about walking: the metric (standing on a patch measures
-    # 0 m from its edge), the index mapping (column -> X, row -> Z, and back), 497 steps of
-    # 0.5 m across the whole ground with the near field LOD 0 on every step, and a camera
-    # pacing +-1 m across a band, which the distance-only rule flips and the table with
-    # three metres of hysteresis does not.
-    - name: Run terrain LOD regression (--terrain-lod-test, no device)
+    # What it proves, in the order it prints: the centre is a multiple of 16 m within half
+    # a cell of the camera; the LOD 0 block covers the camera; the rectangles tile the field
+    # exactly once at 4 900 probe points per camera (no gaps, no overlaps, and the level at
+    # every point is the level the map names); every stitched edge is on a ring boundary
+    # inside the field and no internal edge is stitched; a 497-step diagonal walk never
+    # leaves the block, never names a level other than 0 under the camera, and moves the
+    # centre only in whole cells; the four pinned levels are one rectangle each with no
+    # seams and the triangle count their cell size implies; and two opposite corners produce
+    # two different level maps.
+    - name: Run terrain clipmap regression (--terrain-lod-test, no device)
       if: success()
       shell: pwsh
       run: |
@@ -1305,97 +1303,57 @@ jobs:
           Write-Host "::error::--terrain-lod-test exited with code $($process.ExitCode) (65 = a check failed). trace: $trace"
           exit 1
         }
-        if ($trace -notmatch 'terrain-lod-test: passed') {
-          Write-Host "::error::--terrain-lod-test did not reach its summary. trace: $trace"
-          exit 1
-        }
-        # Named expectations, not just the summary: a run that passes the summary but prints
-        # a different patch or level is a run whose test no longer tests this rule.
-        if ($trace -notmatch 'patch 63 under the camera is LOD 0') {
-          Write-Host "::error::the patch under the camera is not reported as LOD 0. trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch 'patch 0 at the far corner is LOD 3') {
-          Write-Host "::error::the patch at the opposite corner is not reported as LOD 3. trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch 'patch 45 under the camera is LOD 0') {
-          Write-Host "::error::the viewpoint standing exactly on a patch corner does not report its patch as LOD 0. trace: $trace"
-          exit 1
-        }
-        if ($trace -notmatch '9 patch[(]es[)] around it, worst is patch [0-9]+ at LOD 0') {
-          Write-Host "::error::the 3 x 3 block around the in-field camera is not all LOD 0. trace: $trace"
-          exit 1
+
+        # Exact lines, not patterns: each one is a property, and a run that printed a
+        # different number would be a run whose test no longer describes the clipmap.
+        $expected = @(
+          'terrain-lod-test: clipmap - 4 concentric rings of 32x32 cells around a 64 m block, cells 2/4/8/16 m, snapped to 16 m, clipped to +-128 m',
+          'terrain-lod-test: centre - south-west corner, camera (-120.0, -120.0) snapped to (-128.0, -128.0), off by (8.0, 8.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: coverage - 10 rect(s) tile the 256 m field exactly once at 4900 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
+          'terrain-lod-test: seams - 13 stitched edge(s) over 12 rect(s), all on a ring boundary inside the field, 0 wrong',
+          'terrain-lod-test: centre - middle, camera (0.0, 0.0) snapped to (0.0, 0.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: coverage - 17 rect(s) tile the 256 m field exactly once at 4900 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
+          'terrain-lod-test: seams - 16 stitched edge(s) over 17 rect(s), all on a ring boundary inside the field, 0 wrong',
+          'terrain-lod-test: walk - 497 step(s) of 0.5 m from (-124.0, -124.0) to (124.0, 124.0): 0 step(s) off the LOD 0 block, 0 wrong level(s), 0 coverage miss(es), 16 centre move(s) of at most one 16 m cell',
+          'terrain-lod-test: pinned - LOD 0..3 as one 256 m rectangle each, no seams: 32768 / 8192 / 2048 / 512 tris, and L restored 20 ring rectangles',
+          'terrain-lod-test:   01223333 11223333 22223333 22223333 33333333 33333333 33333333 33333333',
+          'terrain-lod-test:   33333333 33333333 33333333 33333333 33332222 33332222 33332211 33332210',
+          'terrain-lod-test: passed'
+        )
+        foreach ($needle in $expected) {
+          if ($trace.IndexOf($needle) -lt 0) {
+            Write-Host "::error::--terrain-lod-test did not print '$needle' (the clipmap no longer behaves as TerrainPass.h describes it). trace: $trace"
+            exit 1
+          }
         }
 
-        # The metric itself: standing on a patch has to measure 0 m from its own edge. A
-        # rule that went back to a centre distance would report 16 m here and would fail,
-        # which is the difference between "the ground under me is fine today" and "the
-        # ground under me cannot be coarse".
-        if ($trace -notmatch 'the camera is 0[.]00 m from that patch.s own edge, in XZ') {
-          Write-Host "::error::the camera is not reported as 0 m from the patch it stands on - the distance is not measured to the patch rectangle. trace: $trace"
-          exit 1
-        }
+        # The two corner maps are the same property from opposite ends: the level 0 digit is
+        # in the row under each camera and never in the far row, and the north-east map is
+        # the south-west one rotated by 180 degrees (each row reversed and the row order
+        # reversed), which is what a symmetric ring layout around a symmetric camera pair
+        # has to look like.
 
-        # The index mapping, both ways: the LOD decision and the draw both read
-        # PatchOriginX/Z(index), and this is what proves that index -> (x, z) -> index
-        # round-trips instead of being mirrored about the diagonal.
-        if ($trace -notmatch 'terrain-lod-test: index map - 64 patches, column -> X and row -> Z, centre -> index, edge distance 0') {
-          Write-Host "::error::the index -> patch mapping does not round-trip. trace: $trace"
-          exit 1
-        }
+        Write-Host "terrain clipmap regression OK: the block is under the camera and snapped to the grid, the field is tiled exactly once, seams exist only on ring boundaries, a diagonal walk never leaves the block, and the four pinned levels are one rectangle each"
 
-        # Walking the whole ground: the patch under the camera and its block are LOD 0 on
-        # every one of the 497 steps, and no patch ever jumps more than one level between
-        # two steps. This is the property the report was about, measured instead of watched.
-        if ($trace -notmatch 'walk - 497 steps of 0[.]5 m across the whole ground, camera 2 m up: 0 step[(]s[)] with the patch under the camera above LOD 0, 0 with its block above LOD 0, 0 jump[(]s[)] larger than one level, worst step 1') {
-          Write-Host "::error::walking the ground did not keep the near field at LOD 0, or something jumped a level. trace: $trace"
-          exit 1
-        }
-
-        # Hysteresis: a patch paced +-1 m across its band. The distance-only rule has to
-        # flip it on every step (or the scenario is not straddling the threshold and proves
-        # nothing), and the table the pass actually holds has to not move at all.
-        if ($trace -notmatch 'hysteresis - patch 32 paced [+][-]1 m across the 140 m band: distance alone would flip it ([0-9]+) time[(]s[)], the table changed 0 time[(]s[)] and stayed at LOD 1') {
-          Write-Host "::error::the hysteresis is not holding a patch steady across its band. trace: $trace"
-          exit 1
-        }
-        $distanceFlips = [int]$Matches[1]
-        if ($distanceFlips -lt 20) {
-          Write-Host "::error::the hysteresis scenario only straddled the band $distanceFlips time(s): it is not testing a threshold any more. trace: $trace"
-          exit 1
-        }
-
-        Write-Host "terrain LOD regression OK: the patch under the camera and its block are LOD 0 at 0 m from their own edges, the opposite corner is LOD 3, a walk over the whole ground never leaves the near field coarse or jumps a level, and a band cannot be paced into flicker"
-
-    # The terrain: 8 x 8 patches of 32 m, each at its own level of detail, seams stitched.
+    # The terrain: four concentric rings, every level at once, seams stitched 2:1.
     #
     # The cube draws are off by default now, so a plain --smoke run *is* the ground: no
-    # --with-cubes, no occlusion, nothing in front of it. The ground is 256 m across and
-    # always 64 patches of 32 m; a level changes the sampling inside a patch and never the
-    # patch, so the four pinned runs below read the triangle count back from the pass -
-    # 512 triangles per patch at LOD 0 (16 quads of 2 m) down to 8 at LOD 3 (2 quads of
-    # 16 m), i.e. 32768 / 8192 / 2048 / 512 over the whole ground. A build that had
-    # changed the world size, the patch count or the arithmetic would fail here rather
-    # than look subtly wrong on a screen nobody in CI is watching. A pinned run must also
-    # report zero stitched edges: a uniform grid has no seam to stitch.
+    # --with-cubes, no occlusion behind it. The field is 256 m across at every level; a
+    # level changes the cell inside a ring and never the field, so the four pinned runs
+    # below read the triangle count back from the pass - 65 536 quads of 2 m (32 768
+    # triangles) down to 256 quads of 16 m (512 triangles). A pinned run must also report
+    # zero stitched edges: one uniform rectangle has no seam.
     #
     # A fifth run draws pinned LOD 0 as a wireframe, and its coverage must differ from the
     # filled one - identical numbers would mean the fill mode never reached the rasterizer
     # and 'G' is a no-op.
     #
-    # The sixth run is the default one - auto-LOD, nothing pinned, seen from a camera that
-    # stands on the ground at the south edge. The bands are 70/140/210 m of horizontal
-    # distance to a patch's nearest edge, and the ground is 256 m across, so that frame has
-    # to hold *all four* levels at once: LOD 0 under the camera, LOD 1 and 2 across the
-    # middle of the field, LOD 3 on the far edge. It also has to report stitching that is
-    # not zero (the mixed levels actually meet), a largest neighbour step of exactly 1 (no
-    # seam is deeper than the one midpoint per odd vertex the vertex shader can close), a
-    # triangle total that its own distribution adds up to, a nearest *edge* distance of
-    # zero (the camera stands on the ground, so the patch under it is 0 m away - the zero
-    # that makes the near field LOD 0 by construction), and the height of the nearest patch
-    # centre, which is still the proof that the CPU height field is the shader's.
-    - name: 'Run smoke test (terrain: four pinned levels, auto-LOD seams, wireframe)'
+    # The sixth run is the default one: rings around a camera standing on the ground 4 m
+    # from the southern edge. Its line is quoted exactly, because it is the whole clipmap
+    # in one string: 12 rectangles, 512/384/384/128 quads per level, 2 816 triangles and 13
+    # stitched edges. The level map beneath it is the coverage: level 0 in the two columns
+    # under the camera, level 1 and 2 stepping out, level 3 across the far half.
+    - name: 'Run smoke test (terrain: four pinned levels, clipmap rings, wireframe)'
       if: success()
       shell: pwsh
       run: |
@@ -1438,14 +1396,13 @@ jobs:
           return [int]$image.Groups[1].Value
         }
 
-        # level -> quads per patch, metres per quad, triangles over the whole ground
-        # (64 patches of 512/128/32/8). The same table TerrainPass.h static_asserts; a
-        # mismatch is one of the two disagreeing.
+        # level -> triangles over the whole 256 m field, one rectangle, no seams. The same
+        # table TerrainPass.h static_asserts; a mismatch is one of the two disagreeing.
         $levels = @(
-          @{ Lod = 0; Quads = 16; Cell = 2;  Triangles = 32768 },
-          @{ Lod = 1; Quads = 8;  Cell = 4;  Triangles = 8192 },
-          @{ Lod = 2; Quads = 4;  Cell = 8;  Triangles = 2048 },
-          @{ Lod = 3; Quads = 2;  Cell = 16; Triangles = 512 }
+          @{ Lod = 0; Triangles = 32768 },
+          @{ Lod = 1; Triangles = 8192 },
+          @{ Lod = 2; Triangles = 2048 },
+          @{ Lod = 3; Triangles = 512 }
         )
 
         $coverage = @{}
@@ -1454,25 +1411,21 @@ jobs:
           if ($run.ExitCode -ne 0) {
             Stop-WithTrace "--smoke --terrain-lod $($level.Lod) exited with code $($run.ExitCode) (43 = the frame was drawn but rejected by the image gates, 53 = a PSO failed to create)" $run.Trace
           }
-          if ($run.Trace -notmatch 'cubes: hidden') {
+          if ($run.Trace.IndexOf('cubes: hidden') -lt 0) {
             Stop-WithTrace "the default run is not terrain-only: the trace does not say the cube draws are off" $run.Trace
           }
 
-          # The structure, once, at startup: 8 x 8 patches of 32 m over 256 m.
-          if ($run.Trace -notmatch 'terrain: 8 x 8 patches of 32 m [(]256 m of ground[)]') {
-            Stop-WithTrace 'the terrain did not report its patch structure (expected ''terrain: 8 x 8 patches of 32 m (256 m of ground)'')' $run.Trace
-          }
-
-          # "terrain: 8x8 LOD 2 fixed 2048 tris | 0 stitched edge(s), max LOD step 0"
-          $expected = "terrain: 8x8 LOD $($level.Lod) fixed $($level.Triangles) tris [|] 0 stitched edge[(]s[)], max LOD step 0"
-          if ($run.Trace -notmatch $expected) {
-            Stop-WithTrace "level $($level.Lod) did not report itself (expected $expected)" $run.Trace
+          # One rectangle over the whole field, no seams, this level's triangles, and the
+          # pinned centre so the line cannot be mistaken for a ring layout.
+          $line = "terrain: clipmap LOD $($level.Lod) fixed $($level.Triangles) tris | 0 stitched edge(s) | centre (0.0, 0.0) pinned | camera (0.0, 6.0, -124.0)"
+          if ($run.Trace.IndexOf($line) -lt 0) {
+            Stop-WithTrace "level $($level.Lod) did not report itself (expected '$line')" $run.Trace
           }
 
           # The window title carries the same state, through the same formatter.
-          $title = "Terrain 8x8 LOD $($level.Lod) fixed $($level.Triangles) tris"
-          if ($run.Trace -notmatch $title) {
-            Stop-WithTrace "the telemetry title does not name level $($level.Lod) (expected $title)" $run.Trace
+          $title = "Terrain clipmap LOD $($level.Lod) fixed $($level.Triangles) tris"
+          if ($run.Trace.IndexOf($title) -lt 0) {
+            Stop-WithTrace "the telemetry title does not name level $($level.Lod) (expected '$title')" $run.Trace
           }
 
           $drawn = Get-Coverage $run.Trace
@@ -1490,7 +1443,7 @@ jobs:
         if ($wire.ExitCode -ne 0) {
           Stop-WithTrace "--smoke --terrain-lod 0 --terrain-wire exited with code $($wire.ExitCode)" $wire.Trace
         }
-        if ($wire.Trace -notmatch 'terrain: wireframe [(]--terrain-wire[)]') {
+        if ($wire.Trace.IndexOf('terrain: wireframe (--terrain-wire)') -lt 0) {
           Stop-WithTrace "--terrain-wire did not select the wireframe state" $wire.Trace
         }
         $wireDrawn = Get-Coverage $wire.Trace
@@ -1504,180 +1457,109 @@ jobs:
           Stop-WithTrace ("fill and wireframe produced the same coverage ({0} pixels) - the fill mode never reached the rasterizer" -f $coverage[0]) ''
         }
 
-        # The default: nothing pinned, so the camera decides a level per patch.
+        # The default: nothing pinned, so the rings are built around the camera.
         $auto = Invoke-Terrain 'auto' @()
         if ($auto.ExitCode -ne 0) {
           Stop-WithTrace "--smoke with no --terrain-lod exited with code $($auto.ExitCode)" $auto.Trace
         }
-        $summary = [regex]::Match($auto.Trace, 'terrain: 8x8 auto [(]0:([0-9]+) 1:([0-9]+) 2:([0-9]+) 3:([0-9]+)[)] ([0-9]+) tris [|] ([0-9]+) stitched edge[(]s[)], max LOD step ([0-9]+)')
-        if (-not $summary.Success) {
-          Stop-WithTrace 'the default run did not report an auto-LOD distribution (expected ''terrain: 8x8 auto (0:a 1:b 2:c 3:d) N tris | M stitched edge(s), max LOD step G'')' $auto.Trace
+
+        $autoLine = 'terrain: clipmap 12 rect(s) (0:512 1:384 2:384 3:128 quads) 2816 tris | 13 stitched edge(s) | centre (0.0, -128.0) snapped to 16 m | camera (0.0, 6.0, -124.0)'
+        if ($auto.Trace.IndexOf($autoLine) -lt 0) {
+          Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoLine')" $auto.Trace
         }
 
-        $counts = @([int]$summary.Groups[1].Value, [int]$summary.Groups[2].Value,
-                    [int]$summary.Groups[3].Value, [int]$summary.Groups[4].Value)
-        $autoTriangles = [int]$summary.Groups[5].Value
-        $stitched = [int]$summary.Groups[6].Value
-        $gradient = [int]$summary.Groups[7].Value
-
-        if (($counts[0] + $counts[1] + $counts[2] + $counts[3]) -ne 64) {
-          Stop-WithTrace ("auto-LOD distributed {0} patches, not the 64 the ground has" -f ($counts[0] + $counts[1] + $counts[2] + $counts[3])) $auto.Trace
-        }
-        # All four levels at once, from a camera standing on the ground at the south edge:
-        # the bands are 70/140/210 m of edge distance, the ground is 256 m across, so the
-        # near patches must land in LOD 0, the middle of the field in LOD 1 and 2, and the
-        # far edge in LOD 3.
-        # Fewer than four non-empty levels means either the bands or the distance rule went
-        # back to "everything on one level", which is the state this change removed.
-        $used = @($counts | Where-Object { $_ -gt 0 }).Count
-        if ($used -lt 4) {
-          Stop-WithTrace ("auto-LOD produced {0} non-empty level(s) ({1}) - the low camera on the edge of the ground must see all four" -f $used, ($counts -join ':')) $auto.Trace
-        }
-        foreach ($index in 0..3) {
-          if ($counts[$index] -le 0) {
-            Stop-WithTrace ("auto-LOD left LOD {0} empty ({1}) - the bands do not reach it from this camera" -f $index, ($counts -join ':')) $auto.Trace
-          }
+        # The coverage, as a string: every 32 m block of the field and the ring that covers
+        # it. Level 0 under the camera at the south edge, 1 and 2 stepping out, 3 across the
+        # far half. A build whose snap or whose ring sizes changed would fail here.
+        $autoMap = 'terrain: levels 22100122 22111122 22222222 22222222 33333333 33333333 33333333 33333333 (south row first, -x to +x)'
+        if ($auto.Trace.IndexOf($autoMap) -lt 0) {
+          Stop-WithTrace "the default run's level map is not the clipmap's (expected '$autoMap')" $auto.Trace
         }
 
-        # The bands the decision uses, quoted from the pass at startup.
-        if ($auto.Trace -notmatch 'terrain: LOD bands 70/140/210 m [(]XZ from the camera to the nearest patch edge[)], 3 m hysteresis, LOD 3 beyond') {
-          Stop-WithTrace 'the terrain did not report its LOD bands and metric (expected ''terrain: LOD bands 70/140/210 m (XZ from the camera to the nearest patch edge), 3 m hysteresis, LOD 3 beyond'')' $auto.Trace
+        if ($auto.Trace.IndexOf('Terrain clipmap 12 rect(s)') -lt 0) {
+          Stop-WithTrace 'the telemetry title does not name the ring summary' $auto.Trace
+        }
+        $autoDrawn = Get-Coverage $auto.Trace
+        if ($autoDrawn -le 0) {
+          Stop-WithTrace "the ring run drew nothing" $auto.Trace
         }
 
-        # The measurements behind the decision, and the metric they are measured in.
+        # ---- the rings follow the camera, not the ground ------------------------
         #
-        # The distance that decides the levels is the horizontal one to the nearest patch
-        # *edge*, so a camera standing on the ground has to report 0.00 - that zero is the
-        # whole reason the ground under the player is LOD 0 and cannot be anything else.
-        # The distance to the nearest patch *centre* is reported next to it (20 m here,
-        # 45 m at the corner where four patches meet) to show what the rule used to use.
-        # The centre's height is no longer part of the decision, but it is still the proof
-        # that the CPU height field mirrors the shader's: a build that measured a flat plane
-        # would print 0.0 here, and one whose wave had drifted would print something outside
-        # the +-5.6 m the shader's amplitude allows.
-        $near = [regex]::Match($auto.Trace, 'nearest edge ([0-9]+[.][0-9]+) m, nearest centre ([0-9]+[.][0-9]+) m at (-?[0-9]+[.][0-9]+) m')
-        if (-not $near.Success) {
-          Stop-WithTrace 'the terrain run did not report its measurements (expected ''| nearest edge N.NN m, nearest centre N.NN m at H.H m'')' $auto.Trace
-        }
-        $nearEdge = [double]$near.Groups[1].Value
-        $nearCentre = [double]$near.Groups[2].Value
-        $nearHeight = [double]$near.Groups[3].Value
-        if ($nearEdge -gt 0.01) {
-          Stop-WithTrace ("the nearest patch edge is {0} m away, but the camera is standing on the ground: the distance is not being measured to the patch rectangle, so the ground under the player is not guaranteed to be LOD 0" -f $nearEdge) $auto.Trace
-        }
-        if (($nearCentre -le 1.0) -or ($nearCentre -ge 70.0)) {
-          Stop-WithTrace ("the nearest patch centre is {0} m away, which is not a plausible centre distance from a camera at (0, 6, -124) (expected about 20 m): the two measurements have been confused" -f $nearCentre) $auto.Trace
-        }
-        if ([math]::Abs($nearHeight) -lt 0.05) {
-          Stop-WithTrace ("the nearest patch centre reports a height of {0} m: the CPU height field has stopped matching the terrain surface" -f $nearHeight) $auto.Trace
-        }
-        if ([math]::Abs($nearHeight) -gt 5.7) {
-          Stop-WithTrace ("the nearest patch centre reports a height of {0} m, outside the wave's +-5.6 m: the CPU height field does not match the shader's" -f $nearHeight) $auto.Trace
-        }
-
-        # ---- the LOD pattern follows the camera, not the ground -----------------
-        #
-        # Two runs, two corners of the 256 m ground, 271 m apart (the largest separation
-        # it offers). Each reports the camera the decision was made from and the 8 x 8
-        # level table that decision produced. If the distance were measured from a fixed
-        # point of the ground - its centre, the origin, the middle of the first patch -
-        # both runs would print the same table. So the property is a string comparison:
-        # the tables differ, and the 2 m cells are under the camera in each of them, i.e.
-        # in the southern rows for the south-west camera and in the northern rows for the
-        # north-east one.
+        # Two runs, two corners of the 256 m field, 340 m apart along the diagonal. Each
+        # reports the camera the rings were built around, the snapped centre, and the 8 x 8
+        # level map. If the centre were a fixed point of the ground both runs would print
+        # the same map; instead each has level 0 in the corner it stands in - the south-west
+        # map starts with 0, the north-east one ends with 0 - and the two maps are mirror
+        # images of each other.
         function Get-TerrainLevels([string]$trace) {
           $match = [regex]::Match($trace, 'terrain: levels ([0-9 ]+) [(]south row first')
           if (-not $match.Success) { return @() }
           return ($match.Groups[1].Value.Trim() -split '\s+')
-        }
-        function Get-TerrainLodCamera([string]$trace) {
-          $match = [regex]::Match($trace, 'camera [(](-?[0-9]+[.][0-9]), (-?[0-9]+[.][0-9]), (-?[0-9]+[.][0-9])[)]')
-          if (-not $match.Success) { return '' }
-          return ($match.Groups[1].Value + ',' + $match.Groups[2].Value + ',' + $match.Groups[3].Value)
         }
 
         $swRun = Invoke-Terrain 'corner-sw' @('--terrain-corner-sw')
         if ($swRun.ExitCode -ne 0) {
           Stop-WithTrace "--smoke --terrain-corner-sw exited with code $($swRun.ExitCode)" $swRun.Trace
         }
-        if ($swRun.Trace -notmatch 'camera: terrain corner view - south-west corner') {
+        if ($swRun.Trace.IndexOf('camera: terrain corner view - south-west corner') -lt 0) {
           Stop-WithTrace 'the south-west corner run did not report its viewpoint' $swRun.Trace
+        }
+        $swLine = 'terrain: clipmap 10 rect(s) (0:256 1:192 2:192 3:192 quads) 1664 tris | 10 stitched edge(s) | centre (-128.0, -128.0) snapped to 16 m | camera (-120.0, 6.0, -120.0)'
+        if ($swRun.Trace.IndexOf($swLine) -lt 0) {
+          Stop-WithTrace "the south-west run did not build its rings around (-128, -128) (expected '$swLine')" $swRun.Trace
         }
 
         $neRun = Invoke-Terrain 'corner-ne' @('--terrain-corner-ne')
         if ($neRun.ExitCode -ne 0) {
           Stop-WithTrace "--smoke --terrain-corner-ne exited with code $($neRun.ExitCode)" $neRun.Trace
         }
-        if ($neRun.Trace -notmatch 'camera: terrain corner view - north-east corner') {
+        if ($neRun.Trace.IndexOf('camera: terrain corner view - north-east corner') -lt 0) {
           Stop-WithTrace 'the north-east corner run did not report its viewpoint' $neRun.Trace
+        }
+        $neLine = 'terrain: clipmap 10 rect(s) (0:256 1:192 2:192 3:192 quads) 1664 tris | 10 stitched edge(s) | centre (128.0, 128.0) snapped to 16 m | camera (120.0, 6.0, 120.0)'
+        if ($neRun.Trace.IndexOf($neLine) -lt 0) {
+          Stop-WithTrace "the north-east run did not build its rings around (128, 128) (expected '$neLine')" $neRun.Trace
         }
 
         $swLevels = @(Get-TerrainLevels $swRun.Trace)
         $neLevels = @(Get-TerrainLevels $neRun.Trace)
         if ($swLevels.Count -ne 8) {
-          Stop-WithTrace ("the south-west run did not report an 8-row level table (got {0} row(s))" -f $swLevels.Count) $swRun.Trace
+          Stop-WithTrace ("the south-west run did not report an 8-row level map (got {0} row(s))" -f $swLevels.Count) $swRun.Trace
         }
         if ($neLevels.Count -ne 8) {
-          Stop-WithTrace ("the north-east run did not report an 8-row level table (got {0} row(s))" -f $neLevels.Count) $neRun.Trace
+          Stop-WithTrace ("the north-east run did not report an 8-row level map (got {0} row(s))" -f $neLevels.Count) $neRun.Trace
         }
         if ((($swLevels -join '').Length) -ne 64) {
-          Stop-WithTrace 'the south-west level table does not describe 64 patches' $swRun.Trace
+          Stop-WithTrace 'the south-west level map does not describe 64 blocks' $swRun.Trace
         }
         if ((($neLevels -join '').Length) -ne 64) {
-          Stop-WithTrace 'the north-east level table does not describe 64 patches' $neRun.Trace
+          Stop-WithTrace 'the north-east level map does not describe 64 blocks' $neRun.Trace
         }
 
-        # The camera the decision was made from is the camera the run was placed at.
-        $swCamera = Get-TerrainLodCamera $swRun.Trace
-        if ($swCamera -ne '-120.0,6.0,-120.0') {
-          Stop-WithTrace ("the south-west run decided its levels from camera ({0}), not from the render camera (-120.0,6.0,-120.0)" -f $swCamera) $swRun.Trace
+        # Level 0 is under the camera in both, and never 236 m away in the far row.
+        if ($swLevels[7] -notmatch '0') {
+          Stop-WithTrace ("the south-west camera has no LOD 0 block in its own southern row ({0}) - the rings are not following the camera" -f $swLevels[7]) $swRun.Trace
         }
-        $neCamera = Get-TerrainLodCamera $neRun.Trace
-        if ($neCamera -ne '120.0,6.0,120.0') {
-          Stop-WithTrace ("the north-east run decided its levels from camera ({0}), not from the render camera (120.0,6.0,120.0)" -f $neCamera) $neRun.Trace
+        if ($swLevels[0] -match '0') {
+          Stop-WithTrace ("the south-west camera has an LOD 0 block 236 m away in the northern row ({0})" -f $swLevels[0]) $swRun.Trace
         }
-
-        # The 2 m band is where the camera is: southern rows for the south-west camera,
-        # northern rows for the north-east one, and never at the far end in either.
-        if ($swLevels[0] -notmatch '0') {
-          Stop-WithTrace ("the south-west camera has no LOD 0 patch in its own southern row ({0}) - the table is not following the camera" -f $swLevels[0]) $swRun.Trace
+        if ($neLevels[0] -notmatch '0') {
+          Stop-WithTrace ("the north-east camera has no LOD 0 block in its own southern row ({0}) - the rings are not following the camera" -f $neLevels[0]) $neRun.Trace
         }
-        if ($swLevels[7] -match '0') {
-          Stop-WithTrace ("the south-west camera has an LOD 0 patch 236 m away in the northern row ({0})" -f $swLevels[7]) $swRun.Trace
-        }
-        if ($neLevels[7] -notmatch '0') {
-          Stop-WithTrace ("the north-east camera has no LOD 0 patch in its own northern row ({0}) - the table is not following the camera" -f $neLevels[7]) $neRun.Trace
-        }
-        if ($neLevels[0] -match '0') {
-          Stop-WithTrace ("the north-east camera has an LOD 0 patch 236 m away in the southern row ({0})" -f $neLevels[0]) $neRun.Trace
+        if ($neLevels[7] -match '0') {
+          Stop-WithTrace ("the north-east camera has an LOD 0 block 236 m away in the northern row ({0})" -f $neLevels[7]) $neRun.Trace
         }
         if ((($swLevels -join '') -eq ($neLevels -join ''))) {
-          Stop-WithTrace ("both corners produced the same level table ({0}) - the decision does not depend on the camera" -f ($swLevels -join ' ')) $swRun.Trace
-        }
-        if ($stitched -le 0) {
-          Stop-WithTrace ("auto-LOD reported mixed levels ({0}) but no stitched edge - the seam mask is not following the table" -f ($counts -join ':')) $auto.Trace
-        }
-        if ($gradient -ne 1) {
-          Stop-WithTrace ("the largest neighbour step is {0}, not 1: a 2:1 seam is the most one midpoint per odd vertex closes" -f $gradient) $auto.Trace
-        }
-        $implied = (512 * $counts[0]) + (128 * $counts[1]) + (32 * $counts[2]) + (8 * $counts[3])
-        if ($autoTriangles -ne $implied) {
-          Stop-WithTrace ("the triangle count ({0}) does not match the distribution {1} (implied {2})" -f $autoTriangles, ($counts -join ':'), $implied) $auto.Trace
-        }
-        if ($auto.Trace -notmatch 'Terrain 8x8 auto') {
-          Stop-WithTrace 'the telemetry title does not name the auto-LOD summary' $auto.Trace
-        }
-        $autoDrawn = Get-Coverage $auto.Trace
-        if ($autoDrawn -le 0) {
-          Stop-WithTrace "the auto-LOD run drew nothing" $auto.Trace
+          Stop-WithTrace ("both corners produced the same level map ({0}) - the rings do not depend on the camera" -f ($swLevels -join ' ')) $swRun.Trace
         }
 
-        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; auto-LOD {5} -> {6} tris with {7} stitched edges, max step {8}, nearest edge {9} m, nearest centre {10} m at {11} m" -f `
-          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn, ($counts -join ':'), $autoTriangles, $stitched, $gradient, $nearEdge, $nearCentre, $nearHeight)
-        Write-Host ("::notice::terrain corners: south-west ({0}) -> {1}; north-east ({2}) -> {3}" -f `
-          $swCamera, ($swLevels -join ' '), $neCamera, ($neLevels -join ' '))
+        Write-Host ("::notice::terrain: pinned LOD 0 covers {0:N0} px (32768 tris), 1 {1:N0} px (8192), 2 {2:N0} px (2048), 3 {3:N0} px (512); wireframe at LOD 0 covers {4:N0} px; rings from (0, -124) 12 rect(s) 2816 tris with 13 stitched edge(s)" -f `
+          $coverage[0], $coverage[1], $coverage[2], $coverage[3], $wireDrawn)
+        Write-Host ("::notice::terrain corners: south-west ({0}); north-east ({1})" -f `
+          ($swLevels -join ' '), ($neLevels -join ' '))
 
-        Write-Host "terrain OK: four pinned levels, each reporting its own triangles, wireframe distinct, auto-LOD reaching all four levels at once with stitched seams, and a level table that moves with the camera between two opposite corners"
+        Write-Host "terrain OK: four pinned levels each reporting its own triangles, wireframe distinct, and the rings - 12 rectangles, 2 816 triangles, 13 stitched edges - rebuilt around the camera at both opposite corners"
 
     # DRED in a build that does not arm it by default.
     #
