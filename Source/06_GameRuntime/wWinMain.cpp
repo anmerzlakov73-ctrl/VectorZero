@@ -328,26 +328,50 @@ namespace
         AppendUnsigned(buffer, capacity, length, fraction);
     }
 
-    // "terrain: 8x8 auto (0:14 1:50 2:0 3:0) 13568 tris | 10 stitched edge(s), max LOD
-    // step 1" - the launch view, where the near row of patches is at 2 m and the rest at
-    // 4 m. The distribution and the stitch count are what auto-LOD *did*: the line is
-    // built by the renderer (TerrainSummary) so the trace and the window title cannot
-    // describe two different decisions for the same frame, and the trailing pair is what
-    // proves the seam rule's precondition - a 2:1 step is the most that one midpoint per
-    // odd vertex can close, so anything above 1 here would be a T-junction left open.
+    // "3.1" or "-3.1": one decimal place with a sign, for a height above or below y = 0.
+    void AppendFixed1Signed(wchar_t* buffer, VZ::u32 capacity, VZ::u32& length, VZ::f32 value) noexcept
+    {
+        const bool negative = (value < 0.0f);
+        if (negative) value = -value;
+        if (value > 9999.0f) value = 9999.0f;
+
+        const VZ::u32 scaled = static_cast<VZ::u32>((value * 10.0f) + 0.5f);
+        if (negative && (scaled != 0u)) AppendText(buffer, capacity, length, L"-");
+        AppendUnsigned(buffer, capacity, length, scaled / 10u);
+        AppendText(buffer, capacity, length, L".");
+        AppendUnsigned(buffer, capacity, length, scaled % 10u);
+    }
+
+    // "terrain: 8x8 auto (0:2 1:11 2:21 3:30) 3344 tris | 28 stitched edge(s), max LOD
+    // step 1 | nearest 20.5 m to a 1.5 m centre" - the launch view, where the near
+    // patches are at 2 m cells, the middle of the field at 8 m and the far edge at 16 m.
+    //
+    // The distribution and the stitch count are what auto-LOD *did*: the line is built by
+    // the renderer (TerrainSummary) so the trace and the window title cannot describe two
+    // different decisions for the same frame. `max LOD step` proves the seam rule's
+    // precondition - a 2:1 step is the most one midpoint per odd vertex can close, so
+    // anything above 1 would be a T-junction left open. The trailing pair is the
+    // measurement itself: the distance to the nearest patch centre and that centre's
+    // height above y = 0, which is non-zero because the rule measures to the ground the
+    // shader draws - a build that measured to a flat plane would print 0.0 here.
     void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
     {
         wchar_t summary[160] = {};
         (void)renderer.TerrainSummary(summary, 160);
 
-        wchar_t line[224] = {};
+        wchar_t line[256] = {};
         VZ::u32 length = 0;
-        AppendText(line, 224, length, L"terrain: ");
-        AppendText(line, 224, length, summary);
-        AppendText(line, 224, length, L" | ");
-        AppendUnsigned(line, 224, length, renderer.TerrainStitchedEdgeCount());
-        AppendText(line, 224, length, L" stitched edge(s), max LOD step ");
-        AppendUnsigned(line, 224, length, renderer.TerrainMaxNeighbourGradient());
+        AppendText(line, 256, length, L"terrain: ");
+        AppendText(line, 256, length, summary);
+        AppendText(line, 256, length, L" | ");
+        AppendUnsigned(line, 256, length, renderer.TerrainStitchedEdgeCount());
+        AppendText(line, 256, length, L" stitched edge(s), max LOD step ");
+        AppendUnsigned(line, 256, length, renderer.TerrainMaxNeighbourGradient());
+        AppendText(line, 256, length, L" | nearest ");
+        AppendFixed2(line, 256, length, renderer.TerrainNearestPatchDistance());
+        AppendText(line, 256, length, L" m to a ");
+        AppendFixed1Signed(line, 256, length, renderer.TerrainNearestPatchCentreHeight());
+        AppendText(line, 256, length, L" m centre");
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
     }
@@ -927,11 +951,14 @@ int WINAPI wWinMain(
     // the Hi-Z test is measured at. Every culling gate in CI compares against the
     // numbers that view produces, so it must not move.
     //
-    // Without cubes - the default - the camera frames the terrain patch: 300 m south of
-    // the origin and 90 m up, pitched so the patch's centre sits on the view axis
-    // (-atan(90/300) = -0.2915 rad). The whole 256 m square is inside the frustum with
-    // room around it, which is what makes the grid, the four levels of detail and the
-    // wireframe readable at launch instead of the thin band they were from 900 m.
+    // Without cubes - the default - the camera stands just inside the south edge of the
+    // ground: 124 m south of the origin, 6 m up, looking north along it. Standing on the
+    // ground and not framing it from above is the point: the LOD bands are 45/90/150 m of
+    // distance to a patch centre, all shorter than the ground is wide, so from down here
+    // the near patches are at 2 m cells, the middle of the field at 8 m and the far edge
+    // at 16 m - every level at once, in one frame, with the seams between them in view.
+    // A camera 300 m up would be past the last band everywhere and the picture would be
+    // one level from edge to edge, which is the thing the bands were changed to avoid.
     VZ::RenderCameraDesc cameraDesc;
     if (options.WithCubes)
     {
@@ -941,9 +968,10 @@ int WINAPI wWinMain(
     }
     else
     {
-        cameraDesc.WorldPosition = VZ::Vec3d(0.0, 90.0, -300.0);
-        cameraDesc.Pitch = -0.2915f;            // -atan(90/300): the patch centre on the axis
-        VZ::StartupTrace::Write(L"camera: terrain view - 300 m south of the origin, 90 m up\n");
+        cameraDesc.WorldPosition = VZ::Vec3d(0.0, 6.0, -124.0);
+        cameraDesc.Pitch = -0.12f;              // 7 degrees down: the ground fills the frame
+        VZ::StartupTrace::Write(L"camera: terrain view - 124 m south of the origin, 6 m up, "
+                                L"looking north along the ground\n");
     }
     cameraDesc.MoveSpeed = 60.0f;               // metres per second
     cameraDesc.FastMultiplier = 15.0f;          // Shift: 900 m/s, a chunk every 0.28 s
