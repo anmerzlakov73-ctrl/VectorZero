@@ -1312,6 +1312,10 @@ jobs:
           Write-Host "::error::the patch at the opposite corner is not reported as LOD 3. trace: $trace"
           exit 1
         }
+        if ($trace -notmatch 'patch 45 under the camera is LOD 0') {
+          Write-Host "::error::the viewpoint standing exactly on a patch corner does not report its patch as LOD 0. trace: $trace"
+          exit 1
+        }
         if ($trace -notmatch '9 patch[(]es[)] around it, worst is patch [0-9]+ at LOD 0') {
           Write-Host "::error::the 3 x 3 block around the in-field camera is not all LOD 0. trace: $trace"
           exit 1

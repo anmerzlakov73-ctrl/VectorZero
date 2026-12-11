@@ -574,7 +574,7 @@ namespace
             AppendUnsigned(line, 224, length, opposite);
             AppendText(line, 224, length, L" at the far corner is LOD ");
             AppendUnsigned(line, 224, length, lod);
-            AppendText(line, 224, length, (lod == viewpoint.OppositeLod) ? L"\n" : L" - FAILED, it must be coarser\n");
+            AppendText(line, 224, length, (lod == viewpoint.OppositeLod) ? L"\n" : L" - FAILED, that is the wrong level\n");
             VZ::StartupTrace::Write(line);
             if (lod != viewpoint.OppositeLod) ++failures;
         }
@@ -1258,9 +1258,24 @@ int WINAPI wWinMain(
     // checked in full and not only in its clipped corner form.
     if (options.TerrainLodTest)
     {
+        // Three viewpoints, each earning its place:
+        //   (100, 100) - low, far from the centre, next to the north-east corner: the
+        //                report's case, and only four patches of the block exist.
+        //   (16, 16)   - inside the field, where all nine patches of the 3 x 3 block
+        //                exist, so the "camera and eight neighbours" promise is checked
+        //                in full. From the middle of the field the farthest patch centre
+        //                (patch 0, at (-112, -112)) is 181 m away, so its level is 2 and
+        //                not 3: the band table is not "far away means coarsest", and the
+        //                test says the level the distance predicts.
+        //   (32, 32)   - exactly on a patch corner, which is the worst case behind the
+        //                70 m first band: the diagonal patch of the block, patch 54 at
+        //                (80, 80), has its centre 67.9 m away horizontally. With a 64 m
+        //                band that one patch alone would drop to LOD 1 under the camera's
+        //                elbow, and this is the viewpoint that would show it.
         const LodViewpoint viewpoints[] = {
             { L"north-east corner", 100.0f, 100.0f, false, -100.0f, -100.0f, 3u },
-            { L"inside the field", 16.0f, 16.0f, true, -100.0f, -100.0f, 3u },
+            { L"inside the field", 16.0f, 16.0f, true, -100.0f, -100.0f, 2u },
+            { L"on a patch corner", 32.0f, 32.0f, true, -100.0f, -100.0f, 2u },
         };
 
         VZ::u32 failures = 0u;
@@ -1280,8 +1295,9 @@ int WINAPI wWinMain(
             return 65;
         }
 
-        VZ::StartupTrace::Write(L"terrain-lod-test: passed - the patch under the camera and the block around it are LOD 0, "
-                                L"the far corner is LOD 3, and the seam gradient is 1\n");
+        VZ::StartupTrace::Write(L"terrain-lod-test: passed - under every camera the patch and the block around it are "
+                                L"LOD 0, the far corner got the level its distance predicts, and the seam gradient "
+                                L"stays within one level\n");
         return 0;
     }
 
