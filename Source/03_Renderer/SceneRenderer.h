@@ -478,7 +478,8 @@ namespace VZ
         // ---- terrain levels of detail (see TerrainPass.h) -----------------------
         //
         // Auto is the default: every frame the CPU picks a level per patch from the
-        // distance between the camera and the patch centre and stitches the seams.
+        // horizontal distance between the camera and that patch's nearest edge, with three
+        // metres of hysteresis, and stitches the seams.
         // '1'..'4' pin one level over the whole ground, 'L' goes back to auto. Neither a
         // level nor a mode rebuilds a PSO or touches a resource: the patch table is CPU
         // state and the per-patch draw reads it.
@@ -489,7 +490,8 @@ namespace VZ
         u32 TerrainPatchCountAtLod(u32 lod) const noexcept { return m_Terrain.PatchCountAtLod(lod); }
         u32 TerrainStitchedEdgeCount() const noexcept { return m_Terrain.StitchedEdgeCount(); }
         u32 TerrainMaxNeighbourGradient() const noexcept { return m_Terrain.MaxNeighbourGradient(); }
-        f32 TerrainNearestPatchDistance() const noexcept { return m_Terrain.NearestPatchDistance(); }
+        f32 TerrainNearestPatchEdgeDistance() const noexcept { return m_Terrain.NearestPatchEdgeDistance(); }
+        f32 TerrainNearestPatchCentreDistance() const noexcept { return m_Terrain.NearestPatchCentreDistance(); }
         f32 TerrainNearestPatchCentreHeight() const noexcept { return m_Terrain.NearestPatchCentreHeight(); }
 
         // The camera the last frame's levels were computed from (RenderCamera::WorldPosition
@@ -505,7 +507,7 @@ namespace VZ
         // opinion about a screenshot.
         u32 TerrainLevelGrid(wchar_t* buffer, u32 capacity) const noexcept;
 
-        // The far end of a level's band, in metres (45/90/150). Static: it is a property
+        // The far end of a level's band, in metres (70/140/210). Static: it is a property
         // of the rule, not of this frame, and the trace quotes it as such.
         static constexpr f32 TerrainLodBandMetres(u32 lod) noexcept { return TerrainPass::LodDistanceMetres(lod); }
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }

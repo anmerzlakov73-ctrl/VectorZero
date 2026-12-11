@@ -75,6 +75,10 @@ namespace
         // --terrain-lod-test: the LOD rule as a hard check, CPU only - no device, no window,
         // no frame. It exists because "the ground under the camera is coarse" is not a
         // thing a picture proves: the table is arithmetic, so the test reads the table.
+        // What it reads: the metric (standing on a patch measures 0 m from its edge), the
+        // index mapping both ways, three viewpoints, a 497-step walk over the whole ground
+        // (the near field stays LOD 0 and nothing jumps a level), and a camera pacing +-1 m
+        // across a band, which the distance-only rule flips and the hysteresis does not.
         bool TerrainLodTest = false;
         // --terrain-lod N: start at level N (0..3). '1'..'4' do the same interactively;
         // this exists so a headless run can measure all four grids.
@@ -358,10 +362,10 @@ namespace
         AppendUnsigned(buffer, capacity, length, scaled % 10u);
     }
 
-    // "terrain: 8x8 auto (0:8 1:22 2:22 3:12) 7712 tris | 28 stitched edge(s), max LOD
-    // step 1 | nearest 20.50 m to a 1.5 m centre | camera (0.0, 6.0, -124.0)", followed by
-    // the 8 x 8 level table itself - the launch view, where the near patches are at 2 m
-    // cells, the middle of the field at 8 m and the far edge at 16 m.
+    // "terrain: 8x8 auto (0:16 1:22 2:16 3:10) 11600 tris | 32 stitched edge(s), max LOD
+    // step 1 | nearest edge 0.00 m, nearest centre 20.00 m at -1.6 m | camera (0.0, 6.0,
+    // -124.0)", followed by the 8 x 8 level table itself - the launch view, where the near
+    // patches are at 2 m cells, the middle of the field at 8 m and the far edge at 16 m.
     //
     // The camera in the line is the one the levels were computed from, read back out of the
     // pass: it is RenderCamera::WorldPosition() of the frame just recorded, so "the LOD
@@ -372,10 +376,15 @@ namespace
     // the renderer (TerrainSummary) so the trace and the window title cannot describe two
     // different decisions for the same frame. `max LOD step` proves the seam rule's
     // precondition - a 2:1 step is the most one midpoint per odd vertex can close, so
-    // anything above 1 would be a T-junction left open. The trailing pair is the
-    // measurement itself: the distance to the nearest patch centre and that centre's
-    // height above y = 0, which is non-zero because the rule measures to the ground the
-    // shader draws - a build that measured to a flat plane would print 0.0 here.
+    // anything above 1 would be a T-junction left open. The trailing numbers are the
+    // measurements themselves, and there are three of them because the rule changed: the
+    // horizontal distance to the nearest patch *edge* (the number the levels are chosen
+    // from - 0.00 whenever the camera stands over the ground, which is what keeps the
+    // ground under the player at LOD 0), the horizontal distance to the nearest patch
+    // *centre* (what the rule used to be built on, and 45 m at the corner between four
+    // patches), and that centre's height above y = 0, which is non-zero because the CPU
+    // height field mirrors the shader's - a build that measured to a flat plane would
+    // print 0.0 here.
     void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
     {
         wchar_t summary[160] = {};
@@ -389,11 +398,13 @@ namespace
         AppendUnsigned(line, 256, length, renderer.TerrainStitchedEdgeCount());
         AppendText(line, 256, length, L" stitched edge(s), max LOD step ");
         AppendUnsigned(line, 256, length, renderer.TerrainMaxNeighbourGradient());
-        AppendText(line, 256, length, L" | nearest ");
-        AppendFixed2(line, 256, length, renderer.TerrainNearestPatchDistance());
-        AppendText(line, 256, length, L" m to a ");
+        AppendText(line, 256, length, L" | nearest edge ");
+        AppendFixed2(line, 256, length, renderer.TerrainNearestPatchEdgeDistance());
+        AppendText(line, 256, length, L" m, nearest centre ");
+        AppendFixed2(line, 256, length, renderer.TerrainNearestPatchCentreDistance());
+        AppendText(line, 256, length, L" m at ");
         AppendFixed1Signed(line, 256, length, renderer.TerrainNearestPatchCentreHeight());
-        AppendText(line, 256, length, L" m centre | camera (");
+        AppendText(line, 256, length, L" m | camera (");
         AppendFixed1Signed(line, 256, length, renderer.TerrainLodCameraX());
         AppendText(line, 256, length, L", ");
         AppendFixed1Signed(line, 256, length, renderer.TerrainLodCameraY());
@@ -441,11 +452,26 @@ namespace
         return (rowIndex * perSide) + columnIndex;
     }
 
+    // The level the distance rule asks for, with no history and no neighbours: the number
+    // the table would hold if nothing remembered the previous frame. The hysteresis test
+    // below needs it to show what it is that the deadband removes.
+    VZ::u32 DesiredLodFor(VZ::u32 patch, VZ::f32 x, VZ::f32 z) noexcept
+    {
+        const VZ::f32 distance = VZ::TerrainPass::PatchDistanceXZ(patch, x, z);
+        VZ::u32 lod = 0u;
+        while ((lod + 1u) < VZ::TerrainPass::kLodCount)
+        {
+            if (distance < VZ::TerrainPass::LodDistanceMetres(lod)) break;
+            ++lod;
+        }
+        return lod;
+    }
+
     // One viewpoint of the terrain LOD regression (--terrain-lod-test): build a pass, hand
-    // it a camera at ground level, read the table back and check the three properties the
-    // picture depends on. Returns the number of failed checks and prints one line per
-    // check, naming the patch and the level it got, so a failure is a sentence rather than
-    // a picture someone has to interpret.
+    // it a camera at ground level, read the table back and check the properties the picture
+    // depends on. Returns the number of failed checks and prints one line per check, naming
+    // the patch and the level it got, so a failure is a sentence rather than a picture
+    // someone has to interpret.
     struct LodViewpoint
     {
         const wchar_t* Name;
@@ -500,8 +526,13 @@ namespace
         const VZ::u32 underCamera = PatchIndexAt(viewpoint.X, viewpoint.Z);
         const VZ::u32 underLod = terrain.PatchLod(underCamera);
 
-        // (1) the patch under the camera is LOD 0.
+        // (1) the patch under the camera is LOD 0, and the reason it cannot be anything
+        //     else: the metric is the distance to that patch's own *edge*, in the XZ plane,
+        //     so standing anywhere on a patch - hill, dip, 2 m up or 200 m up - measures
+        //     0 m. A metric that measured to the centre or in 3D would print a non-zero
+        //     number here and the level would be a matter of tuning again.
         {
+            const VZ::f32 ownEdge = VZ::TerrainPass::PatchDistanceXZ(underCamera, viewpoint.X, viewpoint.Z);
             wchar_t line[192] = {};
             VZ::u32 length = 0;
             AppendText(line, 192, length, L"terrain-lod-test:   patch ");
@@ -511,11 +542,19 @@ namespace
             AppendText(line, 192, length, (underLod == 0u) ? L"\n" : L" - FAILED, it must be 0\n");
             VZ::StartupTrace::Write(line);
             if (underLod != 0u) ++failures;
+
+            wchar_t metric[192] = {};
+            VZ::u32 metricLength = 0;
+            AppendText(metric, 192, metricLength, L"terrain-lod-test:   the camera is ");
+            AppendFixed2(metric, 192, metricLength, ownEdge);
+            AppendText(metric, 192, metricLength, L" m from that patch's own edge, in XZ");
+            AppendText(metric, 192, metricLength, (ownEdge == 0.0f) ? L"\n" : L" - FAILED, standing on it is zero\n");
+            VZ::StartupTrace::Write(metric);
+            if (ownEdge != 0.0f) ++failures;
         }
 
-        // (2) the block around it is LOD 0 too. TerrainPass::kNearFieldGuaranteeMetres is
-        //     the arithmetic behind that promise: the worst-case distance from the camera to
-        //     a neighbour's centre is 68.8 m, and the first band is wider than that.
+        // (2) the block around it is LOD 0 too: with the edge metric the whole 3 x 3 block
+        //     is at most sqrt(2) * 32 m = 45.3 m away, and the first band is 70 m.
         {
             const VZ::u32 perSide = VZ::TerrainPass::kPatchesPerSide;
             const VZ::i32 column = static_cast<VZ::i32>(underCamera % perSide);
@@ -562,8 +601,8 @@ namespace
             if (!ok) ++failures;
         }
 
-        // (3) the far side is coarse: a distance measured from the ground's centre (or from
-        //     a camera-relative origin) would get this one backwards.
+        // (3) the far side is coarse: a distance measured from the ground's centre, in 3D,
+        //     or to the wrong patch would get this one backwards.
         {
             const VZ::u32 opposite = PatchIndexAt(viewpoint.OppositeX, viewpoint.OppositeZ);
             const VZ::u32 lod = terrain.PatchLod(opposite);
@@ -585,6 +624,224 @@ namespace
         return failures;
     }
 
+    // The index -> patch mapping, both ways, for all 64 patches.
+    //
+    // The level of patch i is decided from (PatchOriginX(i), PatchOriginZ(i)) and the draw
+    // of patch i is placed at the same two numbers, so the decision and the picture can
+    // only disagree about *which* patch is which if the index arithmetic disagrees with
+    // itself - a row/column swap would mirror the fine band about the diagonal, which is
+    // invisible on a symmetric table and wrong on every other one. Three properties, 64
+    // times: column -> X and row -> Z from -128 upwards; the world point at the centre of
+    // patch i falls back into patch i; and patch i measures 0 m from its own interior and
+    // from its own boundary.
+    VZ::u32 RunTerrainLodIndexMap() noexcept
+    {
+        VZ::u32 failures = 0u;
+        const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
+        const VZ::f32 patchMetres = VZ::TerrainPass::kPatchMetres;
+        const VZ::u32 perSide = VZ::TerrainPass::kPatchesPerSide;
+
+        for (VZ::u32 index = 0; index < VZ::TerrainPass::kPatchCount; ++index)
+        {
+            const VZ::f32 column = static_cast<VZ::f32>(index % perSide);
+            const VZ::f32 row = static_cast<VZ::f32>(index / perSide);
+            const VZ::f32 originX = VZ::TerrainDetail::PatchOriginX(index);
+            const VZ::f32 originZ = VZ::TerrainDetail::PatchOriginZ(index);
+
+            if ((originX != (-extent + (column * patchMetres))) ||
+                (originZ != (-extent + (row * patchMetres))))
+            {
+                ++failures;
+            }
+            if (PatchIndexAt(originX + (patchMetres * 0.5f), originZ + (patchMetres * 0.5f)) != index)
+            {
+                ++failures;
+            }
+            if (VZ::TerrainPass::PatchDistanceXZ(index, originX + 0.5f, originZ + (patchMetres - 0.5f)) != 0.0f)
+            {
+                ++failures;
+            }
+            if (VZ::TerrainPass::PatchDistanceXZ(index, originX, originZ + (patchMetres * 0.5f)) != 0.0f)
+            {
+                ++failures;
+            }
+        }
+
+        {
+            wchar_t line[224] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 224, length, L"terrain-lod-test: index map - ");
+            AppendUnsigned(line, 224, length, VZ::TerrainPass::kPatchCount);
+            AppendText(line, 224, length,
+                      (failures == 0u)
+                          ? L" patches, column -> X and row -> Z, centre -> index, edge distance 0\n"
+                          : L" patches - FAILED, the index mapping is not invertible\n");
+            VZ::StartupTrace::Write(line);
+        }
+        return failures;
+    }
+
+    // Walking the whole ground.
+    //
+    // 497 steps of 0.5 m along the diagonal from (-124, -124) to (124, 124), the camera
+    // 2 m above the surface, the table recomputed and compared step by step. Three
+    // properties, each of which the user can see: the patch under the camera is LOD 0 at
+    // every step, the eight around it are LOD 0 at every step, and no patch ever changes
+    // by more than one level between two consecutive steps - which is what "the ground
+    // does not jump while I walk" means in numbers.
+    VZ::u32 RunTerrainLodWalk() noexcept
+    {
+        const VZ::f32 step = 0.5f;
+        const VZ::u32 stepCount = 496u;              // (-124 .. 124) / 0.5 = 496 intervals, 497 frames
+        const VZ::u32 perSide = VZ::TerrainPass::kPatchesPerSide;
+
+        VZ::TerrainPass terrain;
+        VZ::u8 previous[VZ::TerrainPass::kPatchCount] = {};
+        bool havePrevious = false;
+        VZ::u32 underCameraNotFinest = 0u;
+        VZ::u32 blockNotFinest = 0u;
+        VZ::u32 jumps = 0u;
+        VZ::u32 worstStep = 0u;
+
+        for (VZ::u32 index = 0; index <= stepCount; ++index)
+        {
+            const VZ::f32 x = -124.0f + (static_cast<VZ::f32>(index) * step);
+            const VZ::f32 z = x;
+            const VZ::f32 camera[3] = { x, VZ::TerrainPass::TerrainHeightAt(x, z) + 2.0f, z };
+            terrain.UpdateLods(camera);
+
+            const VZ::u32 under = PatchIndexAt(x, z);
+            if (terrain.PatchLod(under) != 0u) ++underCameraNotFinest;
+
+            const VZ::i32 column = static_cast<VZ::i32>(under % perSide);
+            const VZ::i32 row = static_cast<VZ::i32>(under / perSide);
+            bool blockOk = true;
+            for (VZ::i32 dz = -1; dz <= 1; ++dz)
+            {
+                for (VZ::i32 dx = -1; dx <= 1; ++dx)
+                {
+                    const VZ::i32 c = column + dx;
+                    const VZ::i32 r = row + dz;
+                    if ((c < 0) || (r < 0) || (c >= static_cast<VZ::i32>(perSide)) ||
+                        (r >= static_cast<VZ::i32>(perSide)))
+                    {
+                        continue;
+                    }
+                    const VZ::u32 patch = (static_cast<VZ::u32>(r) * perSide) + static_cast<VZ::u32>(c);
+                    if (terrain.PatchLod(patch) != 0u) blockOk = false;
+                }
+            }
+            if (!blockOk) ++blockNotFinest;
+
+            if (havePrevious)
+            {
+                for (VZ::u32 patch = 0; patch < VZ::TerrainPass::kPatchCount; ++patch)
+                {
+                    const VZ::u32 now = terrain.PatchLod(patch);
+                    const VZ::u32 before = previous[patch];
+                    const VZ::u32 difference = (now > before) ? (now - before) : (before - now);
+                    if (difference > 1u) ++jumps;
+                    if (difference > worstStep) worstStep = difference;
+                }
+            }
+            for (VZ::u32 patch = 0; patch < VZ::TerrainPass::kPatchCount; ++patch)
+            {
+                previous[patch] = static_cast<VZ::u8>(terrain.PatchLod(patch));
+            }
+            havePrevious = true;
+        }
+
+        VZ::u32 failures = 0u;
+        if (underCameraNotFinest != 0u) ++failures;
+        if (blockNotFinest != 0u) ++failures;
+        if (jumps != 0u) ++failures;
+
+        {
+            wchar_t line[256] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 256, length, L"terrain-lod-test: walk - ");
+            AppendUnsigned(line, 256, length, stepCount + 1u);
+            AppendText(line, 256, length, L" steps of 0.5 m across the whole ground, camera 2 m up: ");
+            AppendUnsigned(line, 256, length, underCameraNotFinest);
+            AppendText(line, 256, length, L" step(s) with the patch under the camera above LOD 0, ");
+            AppendUnsigned(line, 256, length, blockNotFinest);
+            AppendText(line, 256, length, L" with its block above LOD 0, ");
+            AppendUnsigned(line, 256, length, jumps);
+            AppendText(line, 256, length, L" jump(s) larger than one level, worst step ");
+            AppendUnsigned(line, 256, length, worstStep);
+            AppendText(line, 256, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+            VZ::StartupTrace::Write(line);
+        }
+        return failures;
+    }
+
+    // Hysteresis, as a measurement rather than a claim.
+    //
+    // Patch 32's +X edge is the line x = -96, so a camera at (44, 0) is exactly 140 m from
+    // it - on the band between LOD 1 and LOD 2. Pacing +-1 m across that line is the
+    // cheapest possible version of "walking along a threshold": the distance-only rule
+    // flips the patch on every step, and the rule with a 3 m deadband does not flip at all.
+    // Both numbers are printed, because either one alone is winnable by a broken build -
+    // no hysteresis fails the first, a frozen table fails the second.
+    VZ::u32 RunTerrainLodHysteresis() noexcept
+    {
+        const VZ::u32 patch = 32u;                                  // row 4, column 0
+        const VZ::f32 band = VZ::TerrainPass::LodDistanceMetres(1u);
+        const VZ::f32 z = 0.0f;
+        const VZ::f32 boundaryX = (-VZ::TerrainPass::kHalfExtent) + VZ::TerrainPass::kPatchMetres + band;
+        const VZ::u32 pacingSteps = 30u;
+
+        VZ::TerrainPass terrain;
+        VZ::u32 distanceOnlyFlips = 0u;
+        VZ::u32 withHysteresisChanges = 0u;
+        VZ::u32 previousDesired = 0u;
+        VZ::u32 previousLevel = 0u;
+        VZ::u32 finestSeen = VZ::TerrainPass::kLodCount;
+        VZ::u32 coarsestSeen = 0u;
+
+        for (VZ::u32 step = 0; step < pacingSteps; ++step)
+        {
+            const VZ::f32 x = boundaryX + (((step % 2u) == 0u) ? -1.0f : 1.0f);
+            const VZ::u32 desired = DesiredLodFor(patch, x, z);
+            if ((step > 0u) && (desired != previousDesired)) ++distanceOnlyFlips;
+            previousDesired = desired;
+
+            const VZ::f32 camera[3] = { x, VZ::TerrainPass::TerrainHeightAt(x, z) + 2.0f, z };
+            terrain.UpdateLods(camera);
+
+            const VZ::u32 level = terrain.PatchLod(patch);
+            if ((step > 0u) && (level != previousLevel)) ++withHysteresisChanges;
+            previousLevel = level;
+            if (level < finestSeen) finestSeen = level;
+            if (level > coarsestSeen) coarsestSeen = level;
+        }
+
+        VZ::u32 failures = 0u;
+        // The scenario has to straddle the band, or it proves nothing about hysteresis.
+        if (distanceOnlyFlips < (pacingSteps - 2u)) ++failures;
+        if (withHysteresisChanges != 0u) ++failures;
+        // Inside a 3 m deadband the patch must be drawn at the finer of the two levels, not
+        // at the coarser one: refining is never delayed.
+        if ((finestSeen != 1u) || (coarsestSeen != 1u)) ++failures;
+
+        {
+            wchar_t line[256] = {};
+            VZ::u32 length = 0;
+            AppendText(line, 256, length, L"terrain-lod-test: hysteresis - patch ");
+            AppendUnsigned(line, 256, length, patch);
+            AppendText(line, 256, length, L" paced +-1 m across the ");
+            AppendUnsigned(line, 256, length, static_cast<VZ::u32>(band));
+            AppendText(line, 256, length, L" m band: distance alone would flip it ");
+            AppendUnsigned(line, 256, length, distanceOnlyFlips);
+            AppendText(line, 256, length, L" time(s), the table changed ");
+            AppendUnsigned(line, 256, length, withHysteresisChanges);
+            AppendText(line, 256, length, L" time(s) and stayed at LOD ");
+            AppendUnsigned(line, 256, length, finestSeen);
+            AppendText(line, 256, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+            VZ::StartupTrace::Write(line);
+        }
+        return failures;
+    }
     // The window title is the telemetry channel: a /SUBSYSTEM:WINDOWS process has
     // no console, so the frame budget has to be readable in the one place a user
     // always has - the title bar.
@@ -1162,8 +1419,8 @@ int WINAPI wWinMain(
     //
     // Without cubes - the default - the camera stands just inside the south edge of the
     // ground: 124 m south of the origin, 6 m up, looking north along it. Standing on the
-    // ground and not framing it from above is the point: the LOD bands are 45/90/150 m of
-    // distance to a patch centre, all shorter than the ground is wide, so from down here
+    // ground and not framing it from above is the point: the LOD bands are 70/140/210 m of
+    // horizontal distance to a patch edge, all shorter than the ground is wide, so from here
     // the near patches are at 2 m cells, the middle of the field at 8 m and the far edge
     // at 16 m - every level at once, in one frame, with the seams between them in view.
     // A camera 300 m up would be past the last band everywhere and the picture would be
@@ -1263,15 +1520,12 @@ int WINAPI wWinMain(
         //                report's case, and only four patches of the block exist.
         //   (16, 16)   - inside the field, where all nine patches of the 3 x 3 block
         //                exist, so the "camera and eight neighbours" promise is checked
-        //                in full. From the middle of the field the farthest patch centre
-        //                (patch 0, at (-112, -112)) is 181 m away, so its level is 2 and
-        //                not 3: the band table is not "far away means coarsest", and the
-        //                test says the level the distance predicts.
-        //   (32, 32)   - exactly on a patch corner, which is the worst case behind the
-        //                70 m first band: the diagonal patch of the block, patch 54 at
-        //                (80, 80), has its centre 67.9 m away horizontally. With a 64 m
-        //                band that one patch alone would drop to LOD 1 under the camera's
-        //                elbow, and this is the viewpoint that would show it.
+        //                in full. From the middle of the field the farthest patch edge is
+        //                158 m away, so patch 0's level is 2 and not 3: the band table is
+        //                not "far away means coarsest", and the test asks for the level the
+        //                distance predicts.
+        //   (32, 32)   - exactly on the corner where four patches meet, i.e. on the
+        //                boundary of all four: every one of them must measure 0 from it.
         const LodViewpoint viewpoints[] = {
             { L"north-east corner", 100.0f, 100.0f, false, -100.0f, -100.0f, 3u },
             { L"inside the field", 16.0f, 16.0f, true, -100.0f, -100.0f, 2u },
@@ -1279,10 +1533,17 @@ int WINAPI wWinMain(
         };
 
         VZ::u32 failures = 0u;
+
+        // The mapping both ways, then the three viewpoints, then the two properties that
+        // are about motion rather than a still frame: a walk over the whole ground, and a
+        // pace back and forth across a band.
+        failures += RunTerrainLodIndexMap();
         for (const LodViewpoint& viewpoint : viewpoints)
         {
             failures += RunTerrainLodViewpoint(viewpoint);
         }
+        failures += RunTerrainLodWalk();
+        failures += RunTerrainLodHysteresis();
 
         if (failures != 0u)
         {
@@ -1296,8 +1557,9 @@ int WINAPI wWinMain(
         }
 
         VZ::StartupTrace::Write(L"terrain-lod-test: passed - under every camera the patch and the block around it are "
-                                L"LOD 0, the far corner got the level its distance predicts, and the seam gradient "
-                                L"stays within one level\n");
+                                L"LOD 0 and measure 0 m from their own edges, the far corner got the level its "
+                                L"distance predicts, a walk across the ground never left the near field coarse or "
+                                L"jumped a level, and a band cannot be paced into flicker\n");
         return 0;
     }
 

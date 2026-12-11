@@ -133,7 +133,8 @@ namespace VZ
         VZ::u32 TerrainPatchCountAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainPatchCountAtLod(lod); }
         VZ::u32 TerrainStitchedEdgeCount() const noexcept { return m_Scene.TerrainStitchedEdgeCount(); }
         VZ::u32 TerrainMaxNeighbourGradient() const noexcept { return m_Scene.TerrainMaxNeighbourGradient(); }
-        VZ::f32 TerrainNearestPatchDistance() const noexcept { return m_Scene.TerrainNearestPatchDistance(); }
+        VZ::f32 TerrainNearestPatchEdgeDistance() const noexcept { return m_Scene.TerrainNearestPatchEdgeDistance(); }
+        VZ::f32 TerrainNearestPatchCentreDistance() const noexcept { return m_Scene.TerrainNearestPatchCentreDistance(); }
         VZ::f32 TerrainNearestPatchCentreHeight() const noexcept { return m_Scene.TerrainNearestPatchCentreHeight(); }
         VZ::f32 TerrainLodCameraX() const noexcept { return m_Scene.TerrainLodCameraX(); }
         VZ::f32 TerrainLodCameraY() const noexcept { return m_Scene.TerrainLodCameraY(); }
