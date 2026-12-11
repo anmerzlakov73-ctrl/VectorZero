@@ -881,15 +881,17 @@ namespace VZ
             return WriteDiagnostic("triangle stream capacity is not a whole number of triangles",
                                    nullptr);
         }
-        if (Rhi::UploadRingBuffer::kFramesInFlight != Rhi::RhiSwapChain::kBufferCount)
-        {
-            // The upload window, the command allocator and the per-slot fence are
-            // addressed by one index. If these two ever disagree, the ring writes into a
-            // window the swap chain has not retired - the one failure mode that is
-            // invisible at 60 Hz with vsync and immediate at 500 fps without it.
-            return WriteDiagnostic("upload ring windows and swap chain back buffers disagree",
-                                   nullptr);
-        }
+        // The upload window, the command allocator, the back buffer and the per-slot
+        // fence are addressed by one index. If these two ever disagree, the ring writes
+        // into a window the swap chain has not retired - the one failure mode that is
+        // invisible at 60 Hz with vsync and immediate at 500 fps without it. Both are
+        // compile-time constants, so this is a compile error, not a started run that
+        // misbehaves three seconds in (and not an `if` on a constant, which /W4 rejects
+        // as C4127 precisely because it can never be anything else).
+        static_assert(Rhi::UploadRingBuffer::kFramesInFlight == Rhi::RhiSwapChain::kBufferCount,
+                      "the upload ring and the swap chain must agree on the number of frame "
+                      "contexts: the window index is the command allocator, back buffer and "
+                      "fence slot index");
 
         if (!m_ClusterList1.Initialize(d3dDevice, clusterBytes, D3D12_RESOURCE_STATE_COMMON,
                                        L"VectorZero Cluster List (phase 1)", true) ||
