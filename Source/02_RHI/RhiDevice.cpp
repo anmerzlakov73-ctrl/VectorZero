@@ -9,6 +9,8 @@
 #include <wrl/client.h>
 #endif
 
+#include "01_Core/Diagnostics/StartupTrace.h"   // DRED findings go into the trace
+
 // System libraries are pulled in by the compiler driver instead of the project
 // file, so any consumer that links 02_RHI.lib gets them transitively.
 #pragma comment(lib, "d3d12.lib")
@@ -62,6 +64,7 @@ namespace VZ
 
             bool debugLayer = false;
             bool gpuValidationEnabled = false;
+            bool dredEnabled = false;
             UINT factoryFlags = 0;
 
 #if defined(_DEBUG)
@@ -95,6 +98,29 @@ namespace VZ
             }
 #else
             (void)gpuValidation;         // the debug layer does not exist in a release build
+#endif
+
+            // DRED has to be armed *before* the device is created: the breadcrumbs are
+            // recorded by the runtime into the command lists, and a device made before
+            // the setting was applied never records them. It is independent of the debug
+            // layer itself - a session without "Graphics Tools" can still get
+            // breadcrumbs - so it is not nested in the block above.
+#if defined(_DEBUG)
+            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
+            {
+                dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dredEnabled = true;
+
+                // Breadcrumb context names the pass a command belongs to rather than just
+                // its type, on runtimes that have it (Settings1, Windows 10 2004+).
+                Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dredSettings1;
+                if (SUCCEEDED(dredSettings.As(&dredSettings1)))
+                {
+                    dredSettings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
+            }
 #endif
 
             Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
@@ -166,6 +192,7 @@ namespace VZ
             m_IsWarp = isWarp;
             m_DebugLayer = debugLayer;
             m_GpuValidation = gpuValidationEnabled;
+            m_DredEnabled = dredEnabled;
 
             if (haveAdapterDesc)
             {
@@ -180,6 +207,163 @@ namespace VZ
             // takes (see DemoRenderer), so they are queried once, here.
             QueryCapabilities();
             return true;
+        }
+
+        namespace
+        {
+            // D3D12_AUTO_BREADCRUMB_OP is an enum of command *types*. The names matter:
+            // "stopped on Dispatch #3 of 41" plus the allocation whose page faulted is
+            // the whole diagnosis, and "op 12" is not.
+            const char* BreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) noexcept
+            {
+                switch (op)
+                {
+                case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
+                case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
+                case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
+                case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
+                case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
+                case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
+                case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
+                case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
+                case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
+                case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
+                case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
+                case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
+                case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
+                case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
+                case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
+                case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "ExecuteBundle";
+                case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "Present";
+                case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
+                case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DispatchMesh";
+                default: return "an unlisted operation";
+                }
+            }
+
+            void WriteDecimal(u32 value) noexcept
+            {
+                wchar_t digits[12] = {};
+                int at = 11;
+                digits[at] = L'\0';
+                do
+                {
+                    digits[--at] = static_cast<wchar_t>(L'0' + static_cast<wchar_t>(value % 10u));
+                    value /= 10u;
+                } while (value != 0u);
+                VZ::StartupTrace::Write(&digits[at]);
+            }
+
+            // One node = one command list, and inside it the command it stopped on.
+            void WriteBreadcrumbNode(const D3D12_AUTO_BREADCRUMB_NODE* node) noexcept
+            {
+                if (node == nullptr) return;
+
+                VZ::StartupTrace::WriteAscii("  DRED: command list \"");
+                VZ::StartupTrace::WriteAscii((node->pCommandListDebugNameA != nullptr)
+                                                 ? node->pCommandListDebugNameA
+                                                 : "(unnamed)");
+                VZ::StartupTrace::WriteAscii("\"");
+
+                // pLastBreadcrumbValue is a *count* of commands the list reached, so the
+                // command it stopped on is that index minus one.
+                if ((node->pCommandHistory != nullptr) && (node->pLastBreadcrumbValue != nullptr) &&
+                    (node->BreadcrumbCount != 0u) && (*node->pLastBreadcrumbValue != 0u))
+                {
+                    UINT32 last = *node->pLastBreadcrumbValue;
+                    if (last > node->BreadcrumbCount) last = node->BreadcrumbCount;
+
+                    VZ::StartupTrace::WriteAscii(" stopped on ");
+                    VZ::StartupTrace::WriteAscii(BreadcrumbOpName(node->pCommandHistory[last - 1u]));
+                    VZ::StartupTrace::Write(L" #");
+                    WriteDecimal(static_cast<u32>(last));
+                    VZ::StartupTrace::Write(L" of ");
+                    WriteDecimal(static_cast<u32>(node->BreadcrumbCount));
+                }
+                else
+                {
+                    VZ::StartupTrace::WriteAscii(" (no breadcrumbs recorded)");
+                }
+
+                VZ::StartupTrace::Write(L"\n");
+            }
+        }
+
+        bool RhiDevice::ReportDeviceRemoval(const wchar_t* stage) noexcept
+        {
+            if (m_Device == nullptr) return false;
+            if (SUCCEEDED(m_Device->GetDeviceRemovedReason())) return false;   // nothing to explain
+
+            VZ::StartupTrace::Write(L"DRED: reading the removal record after ");
+            VZ::StartupTrace::Write((stage != nullptr) ? stage : L"the loop");
+            VZ::StartupTrace::Write(L"\n");
+
+            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+            if (FAILED(m_Device->QueryInterface(IID_PPV_ARGS(&dred))) || (dred == nullptr))
+            {
+                VZ::StartupTrace::Write(L"  DRED: not available on this device or runtime\n");
+                return false;
+            }
+
+            bool wrote = false;
+
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)))
+            {
+                UINT32 nodes = 0;
+                for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode;
+                     (node != nullptr) && (nodes < 8u); node = node->pNext, ++nodes)
+                {
+                    WriteBreadcrumbNode(node);
+                    wrote = true;
+                }
+            }
+            if (!wrote) VZ::StartupTrace::Write(L"  DRED: no auto-breadcrumbs were recorded\n");
+
+            D3D12_DRED_PAGE_FAULT_OUTPUT pageFault{};
+            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pageFault)) &&
+                (pageFault.PageFaultVA != 0ull))
+            {
+                // Printed in two halves: WriteHex takes what a long holds, and a GPU
+                // virtual address is 64 bits wide.
+                const unsigned long high = static_cast<unsigned long>(pageFault.PageFaultVA >> 32u);
+                const unsigned long low = static_cast<unsigned long>(pageFault.PageFaultVA & 0xFFFFFFFFull);
+                VZ::StartupTrace::Write(L"  DRED: page fault at virtual address 0x");
+                char highText[16] = {};
+                char lowText[16] = {};
+                for (u32 i = 0; i < 8u; ++i)
+                {
+                    const u32 shift = (7u - i) * 4u;
+                    const u32 nibble = (high >> shift) & 0xFu;
+                    highText[i] = static_cast<char>((nibble < 10u) ? ('0' + nibble) : ('a' + (nibble - 10u)));
+                    const u32 lowNibble = (low >> shift) & 0xFu;
+                    lowText[i] = static_cast<char>((lowNibble < 10u) ? ('0' + lowNibble)
+                                                                     : ('a' + (lowNibble - 10u)));
+                }
+                VZ::StartupTrace::WriteAscii(highText);
+                VZ::StartupTrace::WriteAscii(lowText);
+                VZ::StartupTrace::Write(L"\n");
+
+                for (const D3D12_DRED_ALLOCATION_NODE* node = pageFault.pHeadExistingAllocationNode;
+                     (node != nullptr); node = node->pNext)
+                {
+                    VZ::StartupTrace::Write(L"  DRED: allocation still resident: ");
+                    VZ::StartupTrace::Write((node->ObjectNameW != nullptr) ? node->ObjectNameW
+                                                                           : L"(unnamed)");
+                    VZ::StartupTrace::Write(L"\n");
+                }
+                for (const D3D12_DRED_ALLOCATION_NODE* node = pageFault.pHeadRecentFreedAllocationNode;
+                     (node != nullptr); node = node->pNext)
+                {
+                    VZ::StartupTrace::Write(L"  DRED: allocation freed just before the fault: ");
+                    VZ::StartupTrace::Write((node->ObjectNameW != nullptr) ? node->ObjectNameW
+                                                                           : L"(unnamed)");
+                    VZ::StartupTrace::Write(L"\n");
+                }
+                wrote = true;
+            }
+
+            return wrote;
         }
 
         void RhiDevice::QueryCapabilities() noexcept
@@ -278,6 +462,8 @@ namespace VZ
 
             m_IsWarp = false;
             m_DebugLayer = false;
+            m_GpuValidation = false;
+            m_DredEnabled = false;
             m_AdapterName[0] = L'\0';
         }
 

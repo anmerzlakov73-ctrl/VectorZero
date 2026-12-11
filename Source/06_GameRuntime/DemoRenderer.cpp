@@ -54,6 +54,11 @@ namespace VZ
         }
     }
 
+    u32 DemoRenderer::SwapChainFenceBlocks() const noexcept
+    {
+        return (m_SwapChain != nullptr) ? m_SwapChain->FenceBlockCount() : 0u;
+    }
+
     bool DemoRenderer::Initialize(Rhi::RhiDevice& device,
                                   Rhi::RhiSwapChain& swapChain,
                                   bool forceDescriptorTable) noexcept
@@ -302,10 +307,14 @@ namespace VZ
         if (commandList == nullptr)
         {
             // Not a present failure: no frame was started at all, so say so instead
-            // of letting the caller blame Present (exit 43).
+            // of letting the caller blame Present (exit 43). The third case is the one
+            // that matters on hardware: the slot's own fence did not retire inside the
+            // TDR budget, i.e. the device is already gone, and the swap chain refused to
+            // reset that slot's allocator rather than rewrite a list the GPU is reading.
             (void)AppendText(m_Diagnostic, m_Diagnostic + kDiagnosticCapacity - 1,
                              "BeginFrame returned no command list "
-                             "(already recording, or the swap chain is invalid)");
+                             "(already recording, invalid swap chain, or the frame's "
+                             "own fence did not retire)");
             VZ::StartupTrace::WriteAscii("  BeginFrame returned nullptr\n");
             return false;
         }
@@ -354,6 +363,12 @@ namespace VZ
                 out = AppendText(out, end, ", device removed reason=");
                 out = AppendHex(out, end, static_cast<unsigned long>(removedReason));
                 m_DeviceRemoved = true;
+
+                // The HRESULT says the GPU is gone; DRED says where. Read it once, here,
+                // while the removal record is still fresh - it names the command list,
+                // the dispatch or draw it stopped on, and the allocation whose page
+                // faulted (see RhiDevice::ReportDeviceRemoval).
+                if (m_Device != nullptr) (void)m_Device->ReportDeviceRemoval(L"Present");
             }
             if (m_SwapChain->PresentFellBack())
             {

@@ -190,6 +190,14 @@ namespace VZ
         Rhi::RootSignature::BindingMode Binding() const noexcept { return m_Scene.Binding(); }
         bool UsingDescriptorTable() const noexcept { return m_Scene.UsingDescriptorTable(); }
         u64 UploadRingCapacity() const noexcept { return m_Scene.UploadRingCapacity(); }
+        u32 UploadRingWindowWaits() const noexcept { return m_Scene.UploadRingWindowWaits(); }
+        u32 UploadRingWindowRejects() const noexcept { return m_Scene.UploadRingWindowRejects(); }
+        // Waits that actually blocked on a slot's fence. Together with the ring's own
+        // count this is the measurement of "was the CPU ahead of the GPU": the ring's
+        // number is usually zero because the swap chain's identical wait for the same
+        // slot gets there first, and the ring then finds the value already retired.
+        // Defined in the .cpp: RhiSwapChain is only forward-declared here.
+        u32 SwapChainFenceBlocks() const noexcept;
 
     private:
         bool CaptureBackBuffer(ID3D12GraphicsCommandList* commandList, const f32 clearColor[4]) noexcept;

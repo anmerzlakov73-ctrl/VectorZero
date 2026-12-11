@@ -273,6 +273,12 @@ namespace VZ
                          f32 aspect,
                          u64 completedFenceValue) noexcept;
 
+        // The upload ring's fence wait, as a plain function pointer: the ring belongs to
+        // the RHI, the fence belongs to the swap chain, and the renderer is the only
+        // place that knows both. A member of this class rather than a lambda so the ring
+        // can keep its header free of any dependency on the renderer.
+        static bool WaitForUploadWindow(void* context, u64 fenceValue) noexcept;
+
         // Called once EndFrame() signalled: tells the ring which segment is live.
         void EndFrame(u64 fenceValueForCurrentFrame) noexcept;
 
@@ -452,6 +458,15 @@ namespace VZ
         // obvious in the log instead of in a bug report.
         u64 UploadRingFrameWindowBytes() const noexcept { return m_UploadRing.FrameWindowBytes(); }
         u64 UploadRingFrameUsedBytes() const noexcept { return m_UploadRing.FrameUsedBytes(); }
+
+        // How often the ring had to block on a window's own fence, and how often it
+        // refused a frame because it could not prove the window was free. The first is
+        // the measurement that the guarantee engaged (a run without vsync, where the
+        // CPU is ahead of the GPU, must not report zero); the second is a bug if it is
+        // ever non-zero, because a refused frame means the device outlived its own
+        // bookkeeping by exactly one frame.
+        u32 UploadRingWindowWaits() const noexcept { return m_UploadRing.WindowWaits(); }
+        u32 UploadRingWindowRejects() const noexcept { return m_UploadRing.WindowRejects(); }
         const ShaderCache& Shaders() const noexcept { return m_Shaders; }
         const GpuScene& Scene() const noexcept { return m_Scene; }
 

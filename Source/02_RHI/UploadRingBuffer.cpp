@@ -78,7 +78,6 @@ namespace VZ
             m_SlotBase = 0;
             m_SlotUsed = 0;
             m_FrameOverflowed = false;
-            m_ReusedInFlight = false;
             m_ActiveWindow = 0;
             for (u32 i = 0; i < kFramesInFlight; ++i) m_Windows[i] = Window{};
             return true;
@@ -99,30 +98,52 @@ namespace VZ
             m_SlotBase = 0;
             m_SlotUsed = 0;
             m_FrameOverflowed = false;
-            m_ReusedInFlight = false;
+            m_WindowWaits = 0;
+            m_WindowRejects = 0;
             m_ActiveWindow = 0;
             for (u32 i = 0; i < kFramesInFlight; ++i) m_Windows[i] = Window{};
         }
 
-        void UploadRingBuffer::BeginFrame(u64 completedFenceValue) noexcept
+        bool UploadRingBuffer::BeginFrame(u32 frameSlot,
+                                         u64 completedFenceValue,
+                                         FenceWaiter waiter,
+                                         void* waiterContext) noexcept
         {
-            if (m_Mapped == nullptr) return;
+            if (m_Mapped == nullptr) return false;
 
-            // One window per back buffer, rotating in lockstep with the swap chain:
-            // the window we are about to write is the one the same back buffer used
-            // kFramesInFlight frames ago, so its GPU work is done exactly when the
-            // swap chain's own wait says so.
-            m_ActiveWindow = (m_ActiveWindow + 1u) % kFramesInFlight;
+            // The window is the frame context's slot, not a counter of our own: the same
+            // index selects the command allocator, the back buffer and the fence value
+            // the GPU will signal for this frame. Rotating independently is how a ring
+            // drifts from the swap chain and starts writing over a live window.
+            m_ActiveWindow = frameSlot % kFramesInFlight;
             m_SlotBase = static_cast<u64>(m_ActiveWindow) * m_WindowBytes;
             m_SlotUsed = 0;
             m_FrameOverflowed = false;
 
             Window& window = m_Windows[m_ActiveWindow];
-            m_ReusedInFlight = window.Live && (window.FenceValue != 0ull) &&
-                               (completedFenceValue < window.FenceValue);
 
-            window.FenceValue = 0;      // EndFrame() tags it with this frame's value
-            window.Live = true;
+            // Its own fence decides, and it decides *before* a single byte is written.
+            if (UploadRingWindow::NeedsWait(window.FenceValue, completedFenceValue))
+            {
+                // No waiter means the caller cannot prove the window is free. Refusing is
+                // the only honest answer: writing would corrupt a frame that is still in
+                // the GPU's queue, and the failure surfaces far away - a device removal
+                // at Present, which is exactly the bug this exists to prevent.
+                const bool freed = (waiter != nullptr) && waiter(waiterContext, window.FenceValue);
+                if (freed) ++m_WindowWaits;
+                if (!freed)
+                {
+                    ++m_WindowRejects;
+                    return false;
+                }
+            }
+
+            // Cleared *after* the window was proven free, never before: from here on the
+            // window is only unsafe again once EndFrame() tags it with this frame's
+            // fence value, and an untagged window is one whose work has not been
+            // submitted yet.
+            window.FenceValue = 0;
+            return true;
         }
 
         UploadRingBuffer::Allocation UploadRingBuffer::Allocate(u64 sizeBytes, u64 alignment) noexcept

@@ -57,6 +57,18 @@ namespace VZ
                 return (raw / alignment) * alignment;
             }
 
+            // May this window be written now? `windowFenceValue` is the fence the frame
+            // that last used it signalled (0 when nothing was ever tagged), and
+            // `completedFenceValue` is what the GPU has retired. A window whose frame
+            // is still in flight is the one thing this ring must never hand out: the
+            // CPU would overwrite constants and instance arrays that a recorded command
+            // list is about to read, and the GPU would then execute a frame built from
+            // someone else's numbers.
+            static constexpr bool NeedsWait(u64 windowFenceValue, u64 completedFenceValue) noexcept
+            {
+                return (windowFenceValue != 0ull) && (completedFenceValue < windowFenceValue);
+            }
+
             // Offset inside the window for a new allocation of `sizeBytes`, or
             // kInvalidOffset when this frame no longer fits.
             static constexpr u64 Reserve(u64 windowBytes,
