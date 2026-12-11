@@ -32,6 +32,11 @@ namespace
         bool ForceDescriptorTable = false;  // --descriptor-table: portable bindless path
         bool ForceWarp = false;             // --warp: software rasterizer (driver triage)
         bool GpuValidation = false;         // --gpu-validation: debug layer's GPU validation
+        // --dred: arm Device Removed Extended Data in a build that does not arm it by
+        // itself. Auto-breadcrumbs and page-fault reporting are the only mechanism that
+        // says *where* the GPU stopped; they are runtime settings, available in a
+        // release build, and the 0x887A0006 only happens there.
+        bool Dred = false;
         bool StreamTest = false;            // --stream-test: headless streaming determinism run
         bool Turn = false;                  // --turn: yaw the camera each frame (phase-2 test)
         bool Fly = false;                   // --fly: move the camera every frame (freeze test)
@@ -133,6 +138,11 @@ namespace
         // of uninitialised memory and barrier hazards *before* they become a hang, and
         // it is why the CI smoke run is not just a "did it draw" test.
         options.GpuValidation = HasArgument(commandLine, L"--gpu-validation");
+        // --dred arms DRED breadcrumbs in any configuration. A debug build arms them
+        // unconditionally because it is the build that gets stepped through; a release
+        // build arms them on request, because breadcrumbs cost 2-5% of a frame and that
+        // is enough to shift a race that only shows at a few hundred frames a second.
+        options.Dred = HasArgument(commandLine, L"--dred");
         // --stream-test: no window and no device. It streams the world across a grid
         // walk, returns to the starting chunk and compares checksums, so the
         // determinism promise is verified by the shipped code on every CI run.
@@ -987,7 +997,30 @@ int WINAPI wWinMain(
     VZ::StartupTrace::Write(L"VectorZero: creating the D3D12 device\n");
     Rhi::RhiDevice rhiDevice;
     if (options.ForceWarp) VZ::StartupTrace::Write(L"VectorZero: --warp, software rasterizer\n");
-    if (!rhiDevice.Initialize(options.ForceWarp, options.GpuValidation))  // hardware GPU, else WARP
+
+    // DRED has to be armed before the device exists, so the decision is made here and
+    // not after the first Present fails. Debug builds keep their historic default; a
+    // release build arms it when the command line asked, because 0x887A0006 is a
+    // release-only visitor in this engine.
+#if defined(_DEBUG)
+    constexpr bool kDredByDefault = true;
+#else
+    constexpr bool kDredByDefault = false;
+#endif
+    const bool armDred = options.Dred || kDredByDefault;
+
+    // The two cases read differently in the trace, and the choice between them is
+    // compile-time: /W4 rejects an `if` on a constant, so the split is #if, not &&.
+    if (options.Dred)
+    {
+#if defined(_DEBUG)
+        VZ::StartupTrace::Write(L"VectorZero: --dred, this build arms DRED by default anyway\n");
+#else
+        VZ::StartupTrace::Write(L"VectorZero: --dred, arming DRED in a build that does not arm it by default\n");
+#endif
+    }
+
+    if (!rhiDevice.Initialize(options.ForceWarp, options.GpuValidation, armDred))  // hardware GPU, else WARP
     {
         ReportFatal(L"Direct3D 12 device creation", 41, interactive);
         window.AttachInput(nullptr);
@@ -1033,6 +1066,16 @@ int WINAPI wWinMain(
                                           ? L" | DRED armed"
                                           : L" | DRED off");
         VZ::StartupTrace::Write(line);
+
+        // --dred that did not take effect is a fact about the run, not a detail: a
+        // device removal from it would arrive with no breadcrumbs and look like a
+        // silent hang.
+        if (options.Dred && !rhiDevice.DeviceRemovedExtendedDataEnabled())
+        {
+            VZ::StartupTrace::Write(L"VectorZero: --dred was requested but the Direct3D 12 runtime "
+                                    L"refused the DRED settings; a device removal will have no "
+                                    L"breadcrumbs\n");
+        }
         VZ::StartupTrace::Write(L"\n");
 
         if (!caps.WaveOps)

@@ -237,6 +237,18 @@ namespace VZ
         bool Initialize(Rhi::RhiDevice& device,
                         Rhi::RhiSwapChain& swapChain,
                         bool forceDescriptorTable = false) noexcept;
+        // Every frame in flight needs its own object-table descriptor: the loop is the
+        // bound, so a change to kFramesInFlight cannot leave a slot out (or read one
+        // past the array).
+        bool ObjectSlotsValid() const noexcept
+        {
+            for (u32 slotIndex = 0; slotIndex < Rhi::UploadRingBuffer::kFramesInFlight; ++slotIndex)
+            {
+                if (m_ObjectSlots[slotIndex] == Rhi::BindlessHeap::kInvalidSlot) return false;
+            }
+            return true;
+        }
+
         void Shutdown() noexcept;
 
         bool IsValid() const noexcept
@@ -248,7 +260,7 @@ namespace VZ
             // has run by the time the renderer reports itself ready.
             return (m_VertexSlot != Rhi::BindlessHeap::kInvalidSlot) &&
                    (m_VisibleSlot != Rhi::BindlessHeap::kInvalidSlot) &&
-                   (m_ObjectSlot != Rhi::BindlessHeap::kInvalidSlot) &&
+                   ObjectSlotsValid() &&
                    (m_TriangleStreamSlot1 != Rhi::BindlessHeap::kInvalidSlot) &&
                    (m_TriangleStreamSlot2 != Rhi::BindlessHeap::kInvalidSlot) &&
                    m_PipelineState.IsValid() && m_CullPipeline.IsValid() &&
@@ -521,6 +533,7 @@ namespace VZ
         void RecordDraw(ID3D12GraphicsCommandList* commandList,
                         ID3D12Resource* arguments,
                         u32 visibleSlot,
+                        u32 objectSlot,
                         D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept;
 
         // The triangle-stream variant: same command, but the draw reads the compact
@@ -531,6 +544,7 @@ namespace VZ
         void RecordTriangleDraw(ID3D12GraphicsCommandList* commandList,
                                 ID3D12Resource* arguments,
                                 u32 triangleSlot,
+                                u32 objectSlot,
                                 D3D12_GPU_VIRTUAL_ADDRESS frameConstants) noexcept;
 
         // Runs the three dispatches of one phase (phaseNumber is 1 or 2: which pair of
@@ -604,7 +618,20 @@ namespace VZ
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;          // phase 1
         u32 m_VisiblePhase2Slot = Rhi::BindlessHeap::kInvalidSlot;    // phase 2
-        u32 m_ObjectSlot = Rhi::BindlessHeap::kInvalidSlot;
+        // One object-table SRV per frame in flight, not one in total. A descriptor
+        // write is a CPU write into memory the GPU reads when it *executes* a recorded
+        // command list, so a single slot rewritten every frame is a data race with the
+        // frames still in flight: at 60 Hz with vsync the GPU is idle when the CPU gets
+        // there, and at 500 fps without it the CPU is two frames ahead and rewrites the
+        // descriptor while the driver is reading it for the frame being drawn. A torn
+        // read of a 64-bit buffer address is not a wrong pixel - it is a read at an
+        // address nobody allocated, which is 0x887A0006.
+        //
+        // Indexed by frame slot, so the descriptor written this frame belongs to the
+        // slot the swap chain has *proven* retired (see UploadRingBuffer::BeginFrame).
+        u32 m_ObjectSlots[Rhi::UploadRingBuffer::kFramesInFlight] = {
+            Rhi::BindlessHeap::kInvalidSlot, Rhi::BindlessHeap::kInvalidSlot,
+            Rhi::BindlessHeap::kInvalidSlot };
         u32 m_CounterUavSlot = Rhi::BindlessHeap::kInvalidSlot;
         // The same view, in the CPU-only heap: what ClearUnorderedAccessViewUint takes
         // as its ViewCPUHandle (see BindlessHeap::CreateClearUav).

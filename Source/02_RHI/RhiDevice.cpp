@@ -58,7 +58,7 @@ namespace VZ
             }
         }
 
-        bool RhiDevice::Initialize(bool forceWarp, bool gpuValidation) noexcept
+        bool RhiDevice::Initialize(bool forceWarp, bool gpuValidation, bool armDred) noexcept
         {
             Shutdown();
 
@@ -105,23 +105,31 @@ namespace VZ
             // the setting was applied never records them. It is independent of the debug
             // layer itself - a session without "Graphics Tools" can still get
             // breadcrumbs - so it is not nested in the block above.
-#if defined(_DEBUG)
-            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
-            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
+            //
+            // `armDred` is a runtime flag, not a compile-time one: a release build has
+            // always been able to arm DRED (the settings interface is part of the
+            // shipped runtime, not of the debug layer), and the interesting crashes
+            // happen in Release. It stays opt-in there because breadcrumbs cost 2-5%,
+            // which is exactly the kind of overhead that changes whether a
+            // high-frame-rate bug reproduces at all.
+            if (armDred)
             {
-                dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                dredEnabled = true;
-
-                // Breadcrumb context names the pass a command belongs to rather than just
-                // its type, on runtimes that have it (Settings1, Windows 10 2004+).
-                Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dredSettings1;
-                if (SUCCEEDED(dredSettings.As(&dredSettings1)))
+                Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
+                if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
                 {
-                    dredSettings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    dredEnabled = true;
+
+                    // Breadcrumb context names the pass a command belongs to rather than just
+                    // its type, on runtimes that have it (Settings1, Windows 10 2004+).
+                    Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dredSettings1;
+                    if (SUCCEEDED(dredSettings.As(&dredSettings1)))
+                    {
+                        dredSettings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                    }
                 }
             }
-#endif
 
             Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
             if (FAILED(CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(&factory))))
