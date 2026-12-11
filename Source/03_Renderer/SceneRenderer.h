@@ -459,6 +459,13 @@ namespace VZ
         void SetTerrainWireframe(bool wireframe) noexcept { m_Terrain.SetWireframe(wireframe); }
         bool TerrainWireframe() const noexcept { return m_Terrain.Wireframe(); }
         bool TerrainEnabled() const noexcept { return m_Terrain.Enabled(); }
+        // --terrain-only: skip the two cube draws, keep everything else (the culling
+        // dispatches still run). It exists so a run can prove the patch reaches the
+        // screen on its own: over the streamed world a 256 m patch 900 m away is a thin
+        // band that the cube field covers, which makes "did it draw anything" a
+        // question a pixel count over the full scene cannot answer.
+        void SetTerrainOnly(bool only) noexcept { m_TerrainOnly = only; }
+        bool TerrainOnly() const noexcept { return m_TerrainOnly; }
         void SetTerrainEnabled(bool enabled) noexcept { m_Terrain.SetEnabled(enabled); }
         u32 TerrainVertexCount() const noexcept { return m_Terrain.VertexCount(); }
 
@@ -732,6 +739,7 @@ namespace VZ
         u32 m_TrianglesEmitted = 0;
         u32 m_TrianglesDrawn = 0;
         bool m_TriangleCullingEnabled = true;
+        bool m_TerrainOnly = false;
         // True when the last recorded frame actually ran the triangle pass (it is
         // skipped while the culling is frozen, and when it is switched off).
         bool m_TriangleCullingActive = false;

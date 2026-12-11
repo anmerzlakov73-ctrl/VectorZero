@@ -1814,7 +1814,11 @@ namespace VZ
             }
         }
 
-        if (m_TriangleCullingEnabled)
+        // --terrain-only: the cube draws are skipped so the patch can be looked at on
+        // its own. It is a diagnostic, not a mode: the culling dispatches above still
+        // run, so the statistics and the whole compute chain are the same ones the
+        // normal frame produces.
+        if (m_TriangleCullingEnabled && !m_TerrainOnly)
         {
             // The vertex shader pulls the stream; the draw command reads the arguments.
             TransitionTo(commandList, m_TriangleStream1.Resource(), m_Stream1State,
@@ -1826,7 +1830,7 @@ namespace VZ
             RecordTriangleDraw(commandList, m_TriangleArguments1.Resource(), m_TriangleStreamSlot1,
                                objectSlot, constants.Gpu);
         }
-        else
+        else if (!m_TerrainOnly)
         {
             TransitionTo(commandList, m_ArgumentsPhase1.Resource(), m_Arguments1State,
                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -2004,13 +2008,13 @@ namespace VZ
         // draw needs transitioned travel as one call.
         m_Barriers.Uav(nullptr);
 
-        if (m_TriangleCullingEnabled)
+        if (m_TriangleCullingEnabled && !m_TerrainOnly)
         {
             FlushBarriers();
             RecordTriangleDraw(commandList, m_TriangleArguments2.Resource(), m_TriangleStreamSlot2,
                                objectSlot, constants.Gpu);
         }
-        else
+        else if (!m_TerrainOnly)
         {
             TransitionTo(commandList, m_VisiblePhase2.Resource(), m_Visible2State,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

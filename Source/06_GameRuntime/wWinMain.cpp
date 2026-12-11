@@ -51,6 +51,12 @@ namespace
         // interactively; this exists so a headless run can prove the *wireframe* PSO
         // draws too (the solid one is what every other step exercises).
         bool TerrainWire = false;
+        // --terrain-only: skip the two cube draws and keep everything else, so the
+        // patch is drawn against the clear colour instead of against the streamed
+        // world. Over the world a 256 m patch 900 m from the demo camera lands in the
+        // densest band of the frame, where a coverage count cannot tell "drawn and
+        // hidden" from "not drawn at all"; this flag makes that answerable.
+        bool TerrainOnly = false;
         // --no-vsync: present with SyncInterval 0 in a *visible* window. The default
         // is the playable one (vsync on); this is the acceptance mode for the device
         // removal, because the bug only appears when the CPU runs ahead of the GPU -
@@ -165,6 +171,7 @@ namespace
         options.Freeze = HasArgument(commandLine, L"--freeze");
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
         options.TerrainWire = HasArgument(commandLine, L"--terrain-wire");
+        options.TerrainOnly = HasArgument(commandLine, L"--terrain-only");
         options.NoVsync = HasArgument(commandLine, L"--no-vsync");
 
         // --frames N: present N frames instead of one and exit. This exists because
@@ -1188,6 +1195,11 @@ int WINAPI wWinMain(
     {
         renderer->SetTerrainWireframe(true);
         VZ::StartupTrace::Write(L"terrain: wireframe (--terrain-wire)\n");
+    }
+    if (options.TerrainOnly)
+    {
+        renderer->SetTerrainOnly(true);
+        VZ::StartupTrace::Write(L"terrain: only the patch is drawn (--terrain-only)\n");
     }
 
     // The A/B switch of the geometry pass, before the first frame is recorded.

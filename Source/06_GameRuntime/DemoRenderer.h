@@ -123,6 +123,7 @@ namespace VZ
         void SetTerrainWireframe(bool wireframe) noexcept { m_Scene.SetTerrainWireframe(wireframe); }
         bool TerrainWireframe() const noexcept { return m_Scene.TerrainWireframe(); }
         u32 TerrainVertexCount() const noexcept { return m_Scene.TerrainVertexCount(); }
+        void SetTerrainOnly(bool only) noexcept { m_Scene.SetTerrainOnly(only); }
         bool OcclusionEnabled() const noexcept { return m_Scene.OcclusionEnabled(); }
         void SetCullFrozen(bool frozen) noexcept { m_Scene.SetCullFrozen(frozen); }
         void FreezeCullingHere(const Vec3d& worldPosition) noexcept

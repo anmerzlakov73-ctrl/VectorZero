@@ -1255,6 +1255,75 @@ jobs:
         }
         Write-Host "terrain OK: the wireframe PSO drew a frame, exit 0"
 
+    # The terrain MVP on its own.
+    #
+    # The patch is 256 m across and the demo camera starts 900 m south of it, 110 m up:
+    # in a full frame the patch is a two-degree band inside the densest part of the
+    # streamed world, so a coverage count over the whole picture cannot tell "the patch
+    # drew and the world covers it" from "the patch drew nothing at all" - both read as
+    # the same number. --terrain-only skips the two cube draws (the culling dispatches
+    # still run) and draws the patch against the clear colour, which makes the count an
+    # answer to exactly that question.
+    - name: Run smoke test (--smoke --terrain-only, the patch against the clear colour)
+      if: success()
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
+        $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-only-${{ matrix.configuration }}-trace.log"
+        $env:VZ_TRACE_FILE = $traceFile
+
+        $process = Start-Process -FilePath $exe -ArgumentList '--smoke','--terrain-only' -PassThru `
+          -RedirectStandardOutput "terrain-only-${{ matrix.configuration }}-stdout.txt" `
+          -RedirectStandardError "terrain-only-${{ matrix.configuration }}-stderr.txt"
+
+        if (-not $process.WaitForExit(180000)) {
+          $process.Kill()
+          $process.WaitForExit()
+          $partial = ''
+          if (Test-Path $traceFile) {
+            $partial = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          }
+          Write-Host "::error::--smoke --terrain-only did not finish within 180 s. trace: $partial"
+          exit 1
+        }
+
+        $trace = ''
+        if (Test-Path $traceFile) {
+          $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
+          Get-Content $traceFile | ForEach-Object { Write-Host $_ }
+        }
+
+        if ($process.ExitCode -ne 0) {
+          Write-Host "::error::--smoke --terrain-only exited with code $($process.ExitCode). trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'terrain: only the patch is drawn [(]--terrain-only[)]') {
+          Write-Host "::error::--terrain-only did not reach the renderer. trace: $trace"
+          exit 1
+        }
+        if ($trace -notmatch 'terrain: 128 x 128 quads of 2 m [(]98304 vertices[)]') {
+          Write-Host "::error::the terrain pass did not report its grid. trace: $trace"
+          exit 1
+        }
+        # A frame with no cube draws and a patch in the frustum must be covered by the
+        # patch. Zero here means the vertex shader produced nothing visible - degenerate
+        # geometry, a constant block that never arrived - and the run would have exited
+        # 49 anyway ("nothing was drawn"), which is why this is a hard gate.
+        if ($trace -notmatch 'image: ([0-9]+) of ([0-9]+) pixels drawn [(]([0-9]+)%[)]') {
+          Write-Host "::error::the terrain-only run did not report what it drew. trace: $trace"
+          exit 1
+        }
+        $drawnPixels = [int]$Matches[1]
+        $totalPixels = [int]$Matches[2]
+        $percent = [int]$Matches[3]
+        if ($drawnPixels -le 0) {
+          Write-Host "::error::the terrain patch drew nothing: 0 of $totalPixels pixels. trace: $trace"
+          exit 1
+        }
+        Write-Host "::notice::terrain-only: the patch covers $drawnPixels of $totalPixels pixels ($percent%) with no cube draws in the frame"
+
+        Write-Host "terrain-only OK: the patch reached the screen on its own, exit 0"
+
     # DRED in a build that does not arm it by default.
     #
     # Device Removed Extended Data is what turns "the device was removed" into "the
