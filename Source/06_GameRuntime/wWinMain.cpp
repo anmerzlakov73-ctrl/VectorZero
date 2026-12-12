@@ -855,8 +855,12 @@ namespace
 
         for (VZ::u32 index = 0; index <= steps; ++index)
         {
-            const VZ::f32 t = static_cast<VZ::f32>(index) / static_cast<VZ::f32>(steps);
-            const VZ::f32 x = start + ((finish - start) * t);
+            // Exact metres, not a lerp: index / steps is not representable, so a lerp puts the
+            // camera a hair off every whole metre, and whether that hair lands above or below
+            // a half-cell decides a tie in the snap - which is how the 8 m ring counted 475
+            // moves in Release and 476 in Debug for the same walk. start + step * index is
+            // exact in f32 for these numbers, so both configurations ask the same question.
+            const VZ::f32 x = start + (step * static_cast<VZ::f32>(index));
             const VZ::f32 z = x;
             const VZ::f32 camera[3] = { x, VZ::TerrainPass::SampleHeight(x, z) + 2.0f, z };
             terrain.UpdateLods(camera);
