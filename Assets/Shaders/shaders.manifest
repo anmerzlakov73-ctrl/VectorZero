@@ -41,12 +41,18 @@ TriangleCull.hlsl  BuildTriangleArguments cs_6_0  TriangleArgs.cs.dxil
 # The terrain clipmap: rings of cells generated from SV_VertexID, so there is no vertex
 # buffer and no index buffer to get wrong - which is exactly why it is the smallest
 # possible smoke test of the draw path. Its one input is the world height field, a
-# 512 x 512 R32_FLOAT texture reached through a *root descriptor table* at t1 plus a
+# 2048 x 2048 R32_FLOAT texture reached through a *root descriptor table* at t1 plus a
 # static linear CLAMP sampler at s0 (root parameter [2], the same index in both binding
 # modes), not through ResourceDescriptorHeap[] - which is why this is still vs_6_0 and
 # why one blob serves the direct-heap path and the portable table path alike.
 Terrain.vs.hlsl  VSMain         vs_6_0  Terrain.vs.dxil
 Terrain.ps.hlsl  PSMain         ps_6_0  Terrain.ps.dxil
+
+# The scale references on 'B': one box (or a trunk and a crown) per landmark, generated
+# from SV_VertexID and the same b0 the terrain rectangles use - the root signature is
+# already the right shape, so these are two entry points and no new state.
+TerrainLandmarks.hlsl  LandmarkVS  vs_6_0  TerrainLandmark.vs.dxil
+TerrainLandmarks.hlsl  LandmarkPS  ps_6_0  TerrainLandmark.ps.dxil
 
 # The hierarchical depth pyramid: mip 0 copies the depth buffer, every further mip
 # is the max of a 2x2 block of the one below.

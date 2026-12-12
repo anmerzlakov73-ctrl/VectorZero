@@ -59,6 +59,10 @@ namespace
         // interactively; this exists so a headless run can prove the *wireframe* PSO
         // draws too (the solid one is what every other step exercises).
         bool TerrainWire = false;
+        // --terrain-landmarks: start with the scale references standing. The 'B' key
+        // toggles the same state; the flag exists so a headless run can print the line
+        // CI checks without a keyboard.
+        bool TerrainLandmarks = false;
         // --with-cubes: draw the two cube passes. They are OFF by default - the frame
         // is the clipmap, which is what makes the rings, the seams and the wireframe the
         // subject of the picture instead of a sliver behind the streamed world. Every
@@ -76,7 +80,7 @@ namespace
         // --terrain-lod-test: the clipmap as a hard check, CPU only - no device, no window,
         // no frame. It exists because "the ground under the camera went coarse" is not a
         // thing a picture proves: the rectangle list is arithmetic, so the test reads the
-        // list. What it reads: the snap (16 m grid, within half a cell of the camera), the
+        // list. What it reads: the snap (2 * the base cell, within half of it of the camera), the
         // block under it, exact-once coverage of the 4 km field at 315 844 probe points per
         // camera, seams only on ring boundaries, a 3 801-step walk from corner to corner,
         // the four pinned base levels and the altitude bias over them.
@@ -230,6 +234,7 @@ namespace
         options.Freeze = HasArgument(commandLine, L"--freeze");
         options.NoTriangleCull = HasArgument(commandLine, L"--no-triangle-cull");
         options.TerrainWire = HasArgument(commandLine, L"--terrain-wire");
+        options.TerrainLandmarks = HasArgument(commandLine, L"--terrain-landmarks");
         options.WithCubes = HasArgument(commandLine, L"--with-cubes");
         // Two viewpoints 250+ m apart, for the check that the LOD pattern follows the
         // camera instead of some fixed point of the ground.
@@ -365,17 +370,18 @@ namespace
         AppendUnsigned(buffer, capacity, length, scaled % 10u);
     }
 
-    // "terrain: clipmap 50 rect(s) (0:1024 1:768 ... 7:16 quads) 11200 tris | 67 stitched
-    // edge(s) | centre (0.0, -368.0) snapped to 16 m | camera (0.0, 6.3, -360.0)", followed
-    // by the two level maps - the launch view, where the fine block is under the camera on
-    // the south beach and the ground coarsens all the way to the 4 km border.
+    // "terrain: clipmap 58 rect(s) (0:4096 1:3072 ... 8:96 quads) 50752 tris | 79 stitched
+    // edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)", followed
+    // by the two level maps - the launch view, where the half-metre block is under the camera
+    // on the south beach and the ground coarsens all the way to the 4 km border.
     //
     // The camera in the line is the one the rings were computed from, read back out of the
     // pass: it is RenderCamera::WorldPosition() of the frame just recorded, so "the rings
     // follow the player" is a thing the trace states and not a thing the code is assumed to
-    // do. The centre next to it is the camera snapped to the 16 m grid - the value the
-    // geometry is actually built around, printed so a block that moved when it should not
-    // have is visible in the trace.
+    // do. The centre next to it is the camera snapped to 2 * the base level's cell - 1 m on
+    // the ground, and coarser only when the altitude bias has moved the whole stack up - the
+    // value the geometry is actually built around, printed so a block that moved when it
+    // should not have is visible in the trace.
     //
     // The per-level quad counts and the stitch count are what the clipmap *did*: the line
     // is built by the renderer (TerrainSummary) so the trace and the window title cannot
@@ -385,32 +391,35 @@ namespace
     // stitched an internal edge draws a dent, and both would show up here.
     void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
     {
-        // 256 for the summary and 320 for the whole line: eight rings of histogram is
-        // "0:1024 1:768 ... 7:16", eleven when the altitude bias has moved the base up.
-        wchar_t summary[256] = {};
-        (void)renderer.TerrainSummary(summary, 256);
+        // 320 for the summary and 512 for the whole line: nine rings of histogram is
+        // "0:4096 1:3072 ... 8:96", twelve when the altitude bias has moved the base up.
+        wchar_t summary[320] = {};
+        (void)renderer.TerrainSummary(summary, 320);
 
-        wchar_t line[320] = {};
+        wchar_t line[512] = {};
         VZ::u32 length = 0;
-        AppendText(line, 320, length, L"terrain: ");
-        AppendText(line, 320, length, summary);
-        AppendText(line, 320, length, L" | ");
-        AppendUnsigned(line, 320, length, renderer.TerrainStitchedEdgeCount());
-        AppendText(line, 320, length, L" stitched edge(s) | centre (");
-        AppendFixed1Signed(line, 320, length, renderer.TerrainCentreX());
-        AppendText(line, 320, length, L", ");
-        AppendFixed1Signed(line, 320, length, renderer.TerrainCentreZ());
-        // Snapped in both modes now: a pinned base level moves the levels, not the centre,
-        // so the grid under the camera is the 16 m snap whether the base came from the
-        // altitude or from a key press.
-        AppendText(line, 320, length, L") snapped to 16 m");
-        AppendText(line, 320, length, L" | camera (");
-        AppendFixed1Signed(line, 320, length, renderer.TerrainLodCameraX());
-        AppendText(line, 320, length, L", ");
-        AppendFixed1Signed(line, 320, length, renderer.TerrainLodCameraY());
-        AppendText(line, 320, length, L", ");
-        AppendFixed1Signed(line, 320, length, renderer.TerrainLodCameraZ());
-        AppendText(line, 320, length, L")");
+        AppendText(line, 512, length, L"terrain: ");
+        AppendText(line, 512, length, summary);
+        AppendText(line, 512, length, L" | ");
+        AppendUnsigned(line, 512, length, renderer.TerrainStitchedEdgeCount());
+        AppendText(line, 512, length, L" stitched edge(s) | centre (");
+        AppendFixed1Signed(line, 512, length, renderer.TerrainCentreX());
+        AppendText(line, 512, length, L", ");
+        AppendFixed1Signed(line, 512, length, renderer.TerrainCentreZ());
+        // The snap is 2 * the base level's cell, so it travels with the base: 1 m on the
+        // ground, 2/4/8 m at the three altitude bases. Printed from the base in force for
+        // the same reason the ladder below is: pinning moves the grid as well as the cells.
+        AppendText(line, 512, length, L") snapped to ");
+        AppendFixed1Signed(line, 512, length,
+                           2.0f * VZ::TerrainDetail::LodCellMetres(renderer.TerrainBaseLodOffset()));
+        AppendText(line, 512, length, L" m");
+        AppendText(line, 512, length, L" | camera (");
+        AppendFixed1Signed(line, 512, length, renderer.TerrainLodCameraX());
+        AppendText(line, 512, length, L", ");
+        AppendFixed1Signed(line, 512, length, renderer.TerrainLodCameraY());
+        AppendText(line, 512, length, L", ");
+        AppendFixed1Signed(line, 512, length, renderer.TerrainLodCameraZ());
+        AppendText(line, 512, length, L")");
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
 
@@ -420,33 +429,36 @@ namespace
         // bias (camera on the ground, pinned level, height field missing and the base field
         // standing in) says so here, in the same place the other frames report the bias.
         {
-            wchar_t altitudeLine[288] = {};
+            wchar_t altitudeLine[384] = {};
             VZ::u32 altitudeLength = 0;
             const bool autoLod = renderer.TerrainAutoLod();
-            AppendText(altitudeLine, 288, altitudeLength, L"terrain: base LOD ");
-            AppendUnsigned(altitudeLine, 288, altitudeLength, renderer.TerrainBaseLodOffset());
-            AppendText(altitudeLine, 288, altitudeLength, autoLod ? L" - camera " : L" (pinned) - camera ");
-            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainAltitudeMetres());
-            AppendText(altitudeLine, 288, altitudeLength, L" m above a ");
-            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainGroundMetres());
-            AppendText(altitudeLine, 288, altitudeLength, L" m ground at (");
-            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainLodCameraX());
-            AppendText(altitudeLine, 288, altitudeLength, L", ");
-            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainLodCameraZ());
+            AppendText(altitudeLine, 384, altitudeLength, L"terrain: base LOD ");
+            AppendUnsigned(altitudeLine, 384, altitudeLength, renderer.TerrainBaseLodOffset());
+            AppendText(altitudeLine, 384, altitudeLength, autoLod ? L" - camera " : L" (pinned) - camera ");
+            AppendFixed1Signed(altitudeLine, 384, altitudeLength, renderer.TerrainAltitudeMetres());
+            AppendText(altitudeLine, 384, altitudeLength, L" m above a ");
+            AppendFixed1Signed(altitudeLine, 384, altitudeLength, renderer.TerrainGroundMetres());
+            AppendText(altitudeLine, 384, altitudeLength, L" m ground at (");
+            AppendFixed1Signed(altitudeLine, 384, altitudeLength, renderer.TerrainLodCameraX());
+            AppendText(altitudeLine, 384, altitudeLength, L", ");
+            AppendFixed1Signed(altitudeLine, 384, altitudeLength, renderer.TerrainLodCameraZ());
             // The ring ladder in force, which is the same ladder in both modes - the base
-            // moves, the eight rings do not - so it is printed from the base either way
-            // instead of being two different sentences about two different stacks.
-            AppendText(altitudeLine, 288, altitudeLength, L") - cells ");
+            // moves, the nine rings do not - so it is printed from the base either way
+            // instead of being two different sentences about two different stacks. In
+            // centimetres: the finest ring is half a metre, and a ladder that printed
+            // "0 m" for the ring the player stands on would be wrong at the one rung that
+            // matters most.
+            AppendText(altitudeLine, 384, altitudeLength, L") - cells ");
             for (VZ::u32 ring = 0u; ring < VZ::TerrainPass::kLodCount; ++ring)
             {
-                if (ring != 0u) AppendText(altitudeLine, 288, altitudeLength, L"/");
-                AppendUnsigned(altitudeLine, 288, altitudeLength,
+                if (ring != 0u) AppendText(altitudeLine, 384, altitudeLength, L"/");
+                AppendUnsigned(altitudeLine, 384, altitudeLength,
                                static_cast<VZ::u32>(VZ::TerrainDetail::LodCellMetres(
-                                   renderer.TerrainBaseLodOffset() + ring)));
+                                   renderer.TerrainBaseLodOffset() + ring) * 100.0f));
             }
-            AppendText(altitudeLine, 288, altitudeLength, L" m, ");
-            AppendUnsigned(altitudeLine, 288, altitudeLength, renderer.TerrainTriangleCount());
-            AppendText(altitudeLine, 288, altitudeLength, L" tris");
+            AppendText(altitudeLine, 384, altitudeLength, L" cm, ");
+            AppendUnsigned(altitudeLine, 384, altitudeLength, renderer.TerrainTriangleCount());
+            AppendText(altitudeLine, 384, altitudeLength, L" tris");
             VZ::StartupTrace::Write(altitudeLine);
             VZ::StartupTrace::Write(L"\n");
         }
@@ -466,10 +478,10 @@ namespace
         VZ::StartupTrace::Write(gridLine);
         VZ::StartupTrace::Write(L"\n");
 
-        // ...and the same question asked over the camera's own 224 m window in 32 m blocks,
-        // because "the finest ring is under the player" is the property a 512 m block cannot
-        // show. Together the two lines are the whole claim: the stack is fine where the eye is
-        // and coarse where it is not, and it follows the eye.
+        // ...and the same question asked over the camera's own 256 m window in 32 m blocks,
+        // because "the half-metre ring is under the player" is the property a 512 m block
+        // cannot show. Together the two lines are the whole claim: the stack is fine where
+        // the eye is and coarse where it is not, and it follows the eye.
         // Not `near`: windows.h still defines `near` and `far` as empty macros for the sake
         // of 16-bit source, so a local called near is a local with no name at all.
         wchar_t nearGrid[128] = {};
@@ -495,9 +507,10 @@ namespace
     //
     // What is proven, and why each one is worth a test rather than a comment:
     //
-    //   snapping   the centre is a multiple of 16 m and within 8 m of the camera, so a
-    //              moving camera cannot make the grid slide by less than a cell; and the
-    //              LOD 0 block covers the camera, which is the one thing the player would
+    //   snapping   the centre is a multiple of 2 * the base cell and within one of those
+    //              cells of the camera, so a moving camera cannot make the grid slide by
+    //              less than a cell; and the LOD 0 block covers the camera, which is the
+    //              one thing the player would
     //              notice (the ground under them coarsening is a visible pop).
     //   coverage   the rectangles tile the field exactly once: 4 000+ probe points, each in
     //              exactly one rectangle, and that rectangle's level equals LevelAt's
@@ -582,8 +595,11 @@ namespace
         const VZ::f32 dz = terrain.LodCameraZ() - camera[2];
         if (((dx * dx) + (dy * dy) + (dz * dz)) > 1.0e-6f) ++failures;
 
-        // (1) the centre is on the 16 m grid and clamped inside the field.
-        const VZ::f32 snap = VZ::TerrainPass::kSnapMetres;
+        // (1) the centre is on the base level's snap grid and clamped inside the field.
+        //     The grid is 2 * the base cell - 1 m on the ground, 2/4/8 m when the altitude
+        //     bias has lifted the stack - so it is read from the base, not from kSnapMetres:
+        //     a frame at 200 m that snapped to 1 m would pass a test of the wrong grid.
+        const VZ::f32 snap = VZ::TerrainDetail::SnapMetres(terrain.BaseLodOffset());
         const VZ::f32 cellsX = terrain.CentreX() / snap;
         const VZ::f32 cellsZ = terrain.CentreZ() / snap;
         bool onGrid = (cellsX == static_cast<VZ::f32>(static_cast<int>(cellsX))) &&
@@ -642,11 +658,11 @@ namespace
         terrain.UpdateLods(camera);
 
         // Probes on a 7.3 m lattice pushed 0.37 m off the axes, so no probe sits on a
-        // rectangle edge by accident and every cell size (2, 4, 8, 16, 32, 64, 128, 256) is
-        // hit inside as well as across. ~315 000 points over 50 rectangles: a hole or an
-        // overlap of one cell would be found by dozens of them. 7.3 is coprime with every
-        // cell size in the stack, which is what stops the lattice from tiling the rectangles
-        // it is meant to find the edges of.
+        // rectangle edge by accident and every cell size (0.5, 1, 2, 4, 8, 16, 32, 64, 128)
+        // is hit inside as well as across. ~315 000 points over up to 65 rectangles: a hole
+        // or an overlap of one cell would be found by dozens of them. 7.3 is coprime with
+        // every cell size in the stack, which is what stops the lattice from tiling the
+        // rectangles it is meant to find the edges of.
         const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
         const VZ::f32 step = 7.3f;
         const VZ::f32 bias = 0.37f;
@@ -757,12 +773,12 @@ namespace
     }
 
     // A walk from the south-west corner to the north-east one, a metre per step, is the
-    // cheap version of the flight the user is asked to do by hand: it crosses all seven ring
-    // boundaries twice per axis and every snap line in the field - 238 of them per axis - and
-    // it is where a snapping mistake would show up as the block leaving the camera behind.
-    // A metre rather than half a metre because the field is sixteen times the areas it was:
-    // 3 800 steps still land on both sides of every 16 m snap line, which is what the walk
-    // is for, and it keeps --terrain-lod-test under a second.
+    // cheap version of the flight the user is asked to do by hand: it crosses all eight ring
+    // boundaries twice per axis and every snap line in the field - 3 800 of them per axis
+    // now that the ground snaps to a metre - and it is where a snapping mistake would show
+    // up as the block leaving the camera behind. One metre per step is exactly the snap, so
+    // every step is a step across a grid line: the harshest case the clipmap has, and the
+    // one the geomorph exists for.
     VZ::u32 RunTerrainLodWalk() noexcept
     {
         VZ::TerrainPass terrain;
@@ -771,7 +787,6 @@ namespace
         const VZ::f32 finish = 1900.0f;
         const VZ::f32 step = 1.0f;
         const VZ::u32 steps = static_cast<VZ::u32>(((finish - start) / step) + 0.5f);
-        const VZ::f32 snap = VZ::TerrainPass::kSnapMetres;
         const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
 
         VZ::u32 leftBlock = 0u;
@@ -803,6 +818,10 @@ namespace
             if (!terrain.CameraOverCentreBlock()) ++leftBlock;
             if (terrain.LevelAt(x, z) != 0u) ++wrongLevel;
 
+            // The walk never leaves the ground band, so the snap here is the ground's 1 m
+            // grid - read from the pass rather than assumed, because a walk that crossed
+            // 40 m of altitude would be walking a different grid.
+            const VZ::f32 snap = VZ::TerrainDetail::SnapMetres(terrain.BaseLodOffset());
             const VZ::f32 cellsX = terrain.CentreX() / snap;
             const VZ::f32 cellsZ = terrain.CentreZ() / snap;
             if ((cellsX != static_cast<VZ::f32>(static_cast<int>(cellsX))) ||
@@ -853,7 +872,9 @@ namespace
         AppendUnsigned(line, 320, length, coverageMisses);
         AppendText(line, 320, length, L" coverage miss(es), ");
         AppendUnsigned(line, 320, length, centreMoves);
-        AppendText(line, 320, length, L" centre move(s) of at most one 16 m cell");
+        AppendText(line, 320, length, L" centre move(s) of at most one ");
+        AppendFixed1Signed(line, 320, length, VZ::TerrainDetail::SnapMetres(0u));
+        AppendText(line, 320, length, L" m cell");
         AppendText(line, 320, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
@@ -1010,7 +1031,7 @@ namespace
 
         // 200 m: the block alone is 512 m across at 16 m cells, and the stack above it loses
         // exactly the fine rings it no longer needs - so for once a coarser frame is a
-        // *cheaper* one. Eight rings cost what eight rings cost on the ground minus the three
+        // *cheaper* one. Nine rings cost what nine rings cost on the ground minus the three
         // finest, i.e. about a third fewer triangles, and fewer rectangles.
         if (rects[3] >= rects[0]) ++failures;
         if ((tris[3] * 4u) > (tris[0] * 3u)) ++failures;   // at most 75% of the ground stack
@@ -1047,7 +1068,92 @@ namespace
             if (band != 0u) AppendText(line, 512, length, L"/");
             AppendUnsigned(line, 512, length, rects[band]);
         }
-        AppendText(line, 512, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the 8 rings of the ground");
+        AppendText(line, 512, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground");
+        AppendText(line, 512, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+        VZ::StartupTrace::Write(line);
+        return failures;
+    }
+
+    // ---- the scale references ('B') ------------------------------------------------
+    //
+    // The trees and blocks exist so a human can tell whether a cliff is 20 m or 200 m, so
+    // the test is about the *rule*, not the picture: every reference stands on land above
+    // 2 m, on ground flat enough to stand it on, with a trunk of 12..18 m and a crown or a
+    // block of 4 m. The placement is a pure function of the height field, so this test and
+    // the renderer cannot disagree about where the references are - there is no data to
+    // drift, only one function called twice.
+    VZ::u32 RunTerrainLandmarks() noexcept
+    {
+        static VZ::TerrainPass::Landmark landmarks[VZ::TerrainPass::kLandmarkMax] = {};
+        const VZ::u32 count = VZ::TerrainPass::CollectLandmarks(landmarks, VZ::TerrainPass::kLandmarkMax);
+
+        VZ::u32 failures = 0u;
+        VZ::u32 trees = 0u;
+        VZ::u32 blocks = 0u;
+        VZ::f32 lowestTrunk = 1.0e9f;
+        VZ::f32 highestTrunk = -1.0e9f;
+        VZ::f32 steepest = 0.0f;
+
+        if (count == 0u) ++failures;
+        if (count > VZ::TerrainPass::kLandmarkMax) ++failures;
+
+        for (VZ::u32 index = 0u; index < count; ++index)
+        {
+            const VZ::TerrainPass::Landmark& landmark = landmarks[index];
+
+            // On the field, on land, on a site: the three rules the feature is.
+            if ((landmark.X <= -VZ::TerrainPass::kHalfExtent) ||
+                (landmark.X >= VZ::TerrainPass::kHalfExtent) ||
+                (landmark.Z <= -VZ::TerrainPass::kHalfExtent) ||
+                (landmark.Z >= VZ::TerrainPass::kHalfExtent)) ++failures;
+
+            const VZ::f32 ground = VZ::TerrainPass::SampleHeight(landmark.X, landmark.Z);
+            if (ground != landmark.GroundY) ++failures;
+            if (!(ground > VZ::TerrainPass::kLandmarkMinGroundMetres)) ++failures;
+
+            const VZ::f32 slope = VZ::TerrainPass::SlopeAt(landmark.X, landmark.Z);
+            if (slope > VZ::TerrainPass::kLandmarkMaxSlope) ++failures;
+            if (slope > steepest) steepest = slope;
+
+            if (landmark.Kind == 0u)
+            {
+                ++trees;
+                if (landmark.TrunkHeight < VZ::TerrainPass::kLandmarkMinTrunkMetres) ++failures;
+                if (landmark.TrunkHeight > VZ::TerrainPass::kLandmarkMaxTrunkMetres) ++failures;
+                if ((landmark.CrownRadius * 2.0f) != VZ::TerrainPass::kLandmarkCrownMetres) ++failures;
+                if (landmark.TrunkHeight < lowestTrunk) lowestTrunk = landmark.TrunkHeight;
+                if (landmark.TrunkHeight > highestTrunk) highestTrunk = landmark.TrunkHeight;
+            }
+            else
+            {
+                ++blocks;
+                if ((landmark.BlockSide * 2.0f) != VZ::TerrainPass::kLandmarkBlockMetres) ++failures;
+                if (landmark.TrunkHeight != VZ::TerrainPass::kLandmarkBlockMetres) ++failures;
+            }
+        }
+
+        // Both kinds have to be in the field: a toggle that only ever drew trees would make
+        // the square reference useless.
+        if ((trees == 0u) || (blocks == 0u)) ++failures;
+        // And the trunks have to span the band, not sit on one height, or "12..18 m" would
+        // be a comment rather than a measurement.
+        if ((count != 0u) && (lowestTrunk == highestTrunk)) ++failures;
+
+        wchar_t line[512] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 512, length, L"terrain-lod-test: landmarks - ");
+        AppendUnsigned(line, 512, length, count);
+        AppendText(line, 512, length, L" scale reference(s) on land above 2 m and under a 0.34 slope: ");
+        AppendUnsigned(line, 512, length, trees);
+        AppendText(line, 512, length, L" tree(s) of ");
+        AppendFixed1Signed(line, 512, length, lowestTrunk);
+        AppendText(line, 512, length, L"..");
+        AppendFixed1Signed(line, 512, length, highestTrunk);
+        AppendText(line, 512, length, L" m with 4 m crowns and ");
+        AppendUnsigned(line, 512, length, blocks);
+        AppendText(line, 512, length, L" block(s) of 4 m, the steepest site ");
+        AppendFixed1Signed(line, 512, length, steepest);
+        AppendText(line, 512, length, L", and B toggles them");
         AppendText(line, 512, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
@@ -1069,13 +1175,11 @@ namespace
             AppendUnsigned(line, 320, length, VZ::TerrainDetail::kRingCellsPerSide);
             AppendText(line, 320, length, L" cells around a ");
             AppendUnsigned(line, 320, length, static_cast<VZ::u32>(VZ::TerrainPass::kCentreSquareMetres));
-            AppendText(line, 320, length, L" m block, cells 2..");
+            AppendText(line, 320, length, L" m block, cells 50 cm..");
             AppendUnsigned(line, 320, length,
                            static_cast<VZ::u32>(VZ::TerrainDetail::LodCellMetres(
                                VZ::TerrainPass::kLodCount - 1u)));
-            AppendText(line, 320, length, L" m doubling per ring, base level 0..3 by altitude, snapped to ");
-            AppendUnsigned(line, 320, length, static_cast<VZ::u32>(VZ::TerrainPass::kSnapMetres));
-            AppendText(line, 320, length, L" m, clipped to +-");
+            AppendText(line, 320, length, L" m doubling per ring, base level 0..3 by altitude, snapped to 2 * the base cell, clipped to +-");
             AppendUnsigned(line, 320, length, static_cast<VZ::u32>(VZ::TerrainPass::kHalfExtent));
             AppendText(line, 320, length, L" m\n");
             VZ::StartupTrace::Write(line);
@@ -1103,6 +1207,7 @@ namespace
         failures += RunTerrainLodWalk();
         failures += RunTerrainLodPinned();
         failures += RunTerrainAltitudeBias();
+        failures += RunTerrainLandmarks();
 
         // The level map is the one artifact both the trace and CI compare as a string, so it
         // is checked here too: from opposite corners the maps must differ (the fine block
@@ -2224,7 +2329,7 @@ int WINAPI wWinMain(
                                 ? L"cubes: drawn (--with-cubes)\n"
                                 : L"cubes: hidden (the default; --with-cubes draws them)\n");
 
-    // The LOD mode. Auto is the default - eight rings around the camera, rebuilt from it
+    // The LOD mode. Auto is the default - nine rings around the camera, rebuilt from it
     // every frame, starting at the level the altitude bias asks for - and --terrain-lod N
     // pins that starting level, which is what the CI sweep uses to measure each stack on
     // its own. A level that does not exist is named rather than silently clamped.
@@ -2232,6 +2337,17 @@ int WINAPI wWinMain(
     // The ring layout is printed on the first frame, not here: before a frame has been
     // recorded no camera has been applied, and a line at this point would be describing
     // state nobody chose.
+    if (options.TerrainLandmarks)
+    {
+        renderer->SetTerrainLandmarks(true);
+        wchar_t line[224] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 224, length, L"terrain: scale references on (--terrain-landmarks) - ");
+        AppendUnsigned(line, 224, length, renderer->TerrainLandmarkCount());
+        AppendText(line, 224, length, L" of them, on land above 2 m\n");
+        VZ::StartupTrace::Write(line);
+    }
+
     if (options.TerrainLod != kNoTerrainLod)
     {
         if (renderer->SetTerrainLod(options.TerrainLod))
@@ -2539,6 +2655,28 @@ int WINAPI wWinMain(
                 VZ::StartupTrace::Write(L"terrain: base level pinned\n");
             }
         }
+        // 'B' drops the scale references - the 12..18 m trees and the 4 m blocks - or
+        // takes them away again. They are collected once (they do not move), so this is a
+        // flag and, on the first press, one pass over a 16 x 16 lattice of height-field
+        // samples: no resource is created, nothing is uploaded, no frame stalls.
+        if (input.WasPressed(VZ::Key::B))
+        {
+            const bool landmarks = renderer->ToggleTerrainLandmarks();
+            if (landmarks)
+            {
+                wchar_t line[224] = {};
+                VZ::u32 length = 0;
+                AppendText(line, 224, length, L"terrain: scale references on (B) - ");
+                AppendUnsigned(line, 224, length, renderer->TerrainLandmarkCount());
+                AppendText(line, 224, length, L" of them, on land above 2 m\n");
+                VZ::StartupTrace::Write(line);
+            }
+            else
+            {
+                VZ::StartupTrace::Write(L"terrain: scale references off (B)\n");
+            }
+        }
+
         if (input.WasPressed(VZ::Key::L))
         {
             renderer->SetTerrainAutoLod(true);
@@ -3067,7 +3205,7 @@ int WINAPI wWinMain(
                 // are the numbers a person looking at the window wants. All of them come from the pass (through
                 // TerrainSummary), not from a table here, so the title cannot describe a
                 // decision the draw did not make.
-                // 256: eight rings of histogram, eleven numbers once the altitude bias has
+                // 256: nine rings of histogram, twelve numbers once the altitude bias has
                 // moved the base up. A 160-char buffer would truncate the coarsest ring out
                 // of the line silently, which is exactly the ring it is there to report.
                 wchar_t terrain[256] = {};

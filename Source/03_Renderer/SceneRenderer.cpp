@@ -464,7 +464,7 @@ namespace VZ
         // Both fills are built now, not on the first 'G' - a PSO that only exists
         // after a key press is a PSO no automated run ever validates.
         failedStage = InitStage::PipelineState;
-        VZ::StartupTrace::Write(L"  stage 53: terrain pipeline state (solid + wireframe)\n");
+        VZ::StartupTrace::Write(L"  stage 53: terrain pipeline state (solid, wireframe + landmarks)\n");
 
         // The world height field the terrain's vertex shader samples: the cooked blob next
         // to the shaders. A missing or malformed one is not a launch failure - the pass
@@ -485,7 +485,7 @@ namespace VZ
             char detail[kDiagnosticCapacity] = {};
             char* out = detail;
             char* end = detail + kDiagnosticCapacity - 1;
-            out = AppendText(out, end, "terrain pipeline (solid + wireframe): hresult=");
+            out = AppendText(out, end, "terrain pipeline (solid, wireframe + landmarks): hresult=");
             out = AppendNumber(out, end, static_cast<u32>(m_Terrain.LastResult()));
             (void)out;
             return WriteDiagnostic("", detail);
@@ -496,18 +496,22 @@ namespace VZ
             // static ones (how the ground is split, what a ring is); which rectangle is
             // where is decided per frame from the camera, and the first frame prints that
             // from the runtime, where the camera exists.
-            wchar_t line[224] = {};
+            wchar_t line[512] = {};
             wchar_t* out = line;
-            wchar_t* end = line + 223;
+            wchar_t* end = line + 511;
             out = AppendWideText(out, end, L"  terrain: ");
             out = AppendWideNumber(out, end, TerrainPass::kLodCount);
             out = AppendWideText(out, end, L" concentric rings around a ");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kCentreSquareMetres));
-            out = AppendWideText(out, end, L" m block, centre snapped to ");
+            out = AppendWideText(out, end, L" m block of ");
+            out = AppendWideText(out, end,
+                                 (TerrainPass::kFinestCellMetres < 1.0f) ? L"50 cm cells" : L"cells");
+            out = AppendWideText(out, end, L", centre snapped to 2 * the base cell (");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kSnapMetres));
             out = AppendWideText(out, end,
-                                 L" m; solid and wireframe PSOs ready (G toggles, 1..4 pin the base level, "
-                                 L"L returns it to the altitude)\n");
+                                 L" m on the ground), the outer quarter of every ring morphed; solid, "
+                                 L"wireframe and landmark PSOs ready (G toggles, 1..4 pin the base level, "
+                                 L"L returns it to the altitude, B drops scale references)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -575,14 +579,27 @@ namespace VZ
                 if (lod != 0u) out = AppendWideText(out, end, L", ");
                 out = AppendWideNumber(out, end, lod);
                 out = AppendWideText(out, end, L" = ");
-                out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::LodCellMetres(lod)));
-                out = AppendWideText(out, end, L" m cells in ");
+                // The finest ring is half a metre, so a whole-metre cell would print "0 m"
+                // here and the ladder would be a lie at exactly the level it matters most.
+                const f32 cellMetres = TerrainPass::LodCellMetres(lod);
+                if (cellMetres < 1.0f)
+                {
+                    out = AppendWideNumber(out, end, static_cast<u64>(cellMetres * 100.0f));
+                    out = AppendWideText(out, end, L" cm cells in ");
+                }
+                else
+                {
+                    out = AppendWideNumber(out, end, static_cast<u64>(cellMetres));
+                    out = AppendWideText(out, end, L" m cells in ");
+                }
                 out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::RingHalfMetres(lod) * 2.0f));
                 out = AppendWideText(out, end, L" m");
             }
             out = AppendWideText(out, end, L", clipped to +-");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kHalfExtent));
-            out = AppendWideText(out, end, L" m, one level per ring, the stack shifted by the altitude bias\n");
+            out = AppendWideText(out, end,
+                                 L" m, one level per ring, the stack shifted by the altitude bias, "
+                                 L"morphed over the outer quarter of every ring\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -2205,9 +2222,10 @@ namespace VZ
             const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
                                             static_cast<f32>(eye.z) };
             // The rings are built here, once per frame, before the draws are recorded:
-            // snap the camera to the 16 m grid, append the block and the seven rings at
-            // level (ring + base), clip each rectangle to the field. It reads only the
-            // camera, which is why it cannot disagree with the picture it is about to make.
+            // snap the camera to 2 * the base level's cell (1 m on the ground), append the
+            // block and the eight rings at level (ring + base), clip each rectangle to the
+            // field. It reads only the camera, which is why it cannot disagree with the
+            // picture it is about to make.
             m_Terrain.UpdateLods(cameraPosition);
             TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
 
@@ -2360,10 +2378,11 @@ namespace VZ
         if ((buffer == nullptr) || (capacity == 0u)) return 0u;
 
         // The same map again, asked over the neighbourhood instead of the world: 8 x 8 blocks
-        // of 32 m centred on the snapped centre, so the digits are 0..2 on the ground and the
-        // one under the camera's block is the finest ring's. Two maps rather than one because
-        // a single grid cannot be both 512 m wide enough to hold a 4 km world and 32 m fine
-        // enough to show the block under the player.
+        // of one LOD 0 block each (32 m) centred on the snapped centre, so the window is the
+        // 256 m the rings start from, the digits are 0..3 on the ground, and the one under the
+        // camera's own block is the finest ring's. Two maps rather than one because a single
+        // grid cannot be both 512 m wide enough to hold a 4 km world and 32 m fine enough to
+        // show the half-metre block under the player.
         //
         // It is anchored to the *snapped* centre and not to the raw camera position: the map
         // must not flicker with sub-cell motion, or the trace line would differ between two
@@ -2374,7 +2393,9 @@ namespace VZ
         wchar_t* out = buffer;
         const wchar_t* end = buffer + capacity - 1;
         const u32 perSide = 8u;
-        const f32 blockMetres = 2.0f * TerrainDetail::kSnapMetres;
+        // One map cell per block: the finest ring is as wide as this map is fine, so the
+        // digits count the rings out from the camera rather than resampling one of them.
+        const f32 blockMetres = TerrainPass::kCentreSquareMetres;
         const f32 halfBlocks = static_cast<f32>(perSide) * 0.5f;
         const f32 originX = m_Terrain.CentreX();
         const f32 originZ = m_Terrain.CentreZ();
@@ -2410,10 +2431,10 @@ namespace VZ
             // The distribution is the point of the rings: if every rectangle were at the
             // same level, the camera would not be deciding anything. The numbers are quads
             // per level *after* the clip, i.e. the cells this frame actually drew.
-            // Levels 0..(base + 7): with the altitude bias the rings carry the *levels*
-            // above the base, so a histogram that stopped at 7 would leave the coarsest rings
+            // Levels 0..(base + 8): with the altitude bias the rings carry the *levels*
+            // above the base, so a histogram that stopped at 8 would leave the coarsest rings
             // out of the tally it is meant to explain. On the ground the base is 0 and this
-            // is 0..7, eight numbers because there are eight rings.
+            // is 0..8, nine numbers because there are nine rings.
             out = AppendWideText(out, end, L"clipmap ");
             out = AppendWideNumber(out, end, m_Terrain.RectCount());
             out = AppendWideText(out, end, L" rect(s) (");

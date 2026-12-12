@@ -1,19 +1,26 @@
 // -----------------------------------------------------------------------------
-// Terrain.ps.hlsl - a technical height ramp, and nothing else.
+// Terrain.ps.hlsl - per-pixel normals, a sun, a sky, and a height/slope grade.
 //
-// The terrain MVP exists to prove the pass, not to look like a holiday brochure: no
-// texture, no normal map, no lighting model, no sky, no water plane. What it does have is
-// one thing the geometry needs in order to be *read* - a monochrome ramp by altitude - so
-// that on a 4 km archipelago the shape of the coasts, the terraced plateaus and the
-// ridged peaks is legible without a sun and without art:
+// What was here before was a monochrome ramp by altitude: enough to read the shape of a
+// coast, and nothing more - no light, so every slope was exactly as bright as the flat
+// ground beside it, which is most of why the archipelago looked like a painted model
+// rather than a place. This shader keeps the ramp as a *material* and lights it:
 //
-//      y < 0 m            the sea floor: near-black, darker the deeper it goes
-//      0 .. 15 m          the shore: light, warm sand, the brightest band on purpose
-//      15 .. 120 m        the plateaus and hills: matte mid grey, the terraces visible as
-//                         bands of one shade, with a soft vertical gradient so a plateau
-//                         edge against a slope still reads
-//      120 .. 150 m       the climb out of the plateau band into rock
-//      y >= 150 m         the volcanic peaks: the lightest rock, almost white
+//   normal      the height field's gradient, per pixel, from four taps half a texel out;
+//               past 200 m the texel is smaller than a pixel, so the gradient stops being
+//               worth four more taps and the normal is left to the geometry.
+//   micro      procedural relief at 0.4 .. 3 m - erosion folds, beach ripple, loose rock -
+//               faded in over the first 200 m and out again, in world space so the same
+//               patch of ground has the same relief whichever ring drew it. This is the
+//               answer to a 2 m height field under half-metre geometry: the silhouette
+//               cannot carry detail finer than its texture, but the *shading* can, and
+//               that is what the eye reads as roughness instead of clay.
+//   sun        one directional light from the frame block: N.L, no specular (the ground is
+//               rough everywhere), plus a hemisphere ambient - sky above, warm bounce
+//               below - and a distance haze that meets the horizon at 37% of the way in.
+//   grade      sand on the shore, grass on the gentle slopes, grey rock where the slope is
+//               steep enough to shed soil, and pale snow/stone on the peaks, blended by
+//               height and by slope so a cliff reads as a cliff from any distance.
 //
 // Both terrain pipelines render through this shader, so the solid fill and the wireframe
 // differ in exactly one place - D3D12_RASTERIZER_DESC.FillMode in the PSO - and the
@@ -22,89 +29,221 @@
 // the frame constants. A picture that changes when 'G' is pressed is a picture of the same
 // geometry either way.
 //
-// Everything is a function of one interpolant, the absolute world height from the vertex
-// shader. No derivatives, no branches on the rectangle, no per-level tint: the same height
-// gets the same colour whichever ring happened to draw it, which is what keeps the seams
-// invisible - a band that followed the *level* would draw a line at every ring boundary.
+// Everything below is a function of world position and the height field. Nothing reads the
+// rectangle, the level or the ring - a band that followed the level would draw a line at
+// every ring boundary, and the whole point of the geomorph is that there are no lines to
+// draw.
 // -----------------------------------------------------------------------------
 
-// b0: the same eight values the vertex shader is handed, in the same order. The pixel
-// shader needs one of them (the fill mode) and reads it at its x86-side offset, so the
-// two structs have to agree or the tint follows the wrong DWORD. Kept field-for-field
-// with TerrainConstants in Terrain.vs.hlsl, which is what TerrainPass::DrawConstants is
-// static_asserted against.
+// b0: the same twelve values the vertex shader is handed, in the same order. The pixel
+// shader needs the fill mode and the cell size; kept field-for-field with TerrainConstants
+// in Terrain.vs.hlsl, which is what TerrainPass::DrawConstants is static_asserted against.
 struct TerrainConstants
 {
-    uint  QuadsX;       // cells along X of this rectangle
-    uint  QuadsZ;       // cells along Z
-    uint  VertexCount;  // 6 * QuadsX * QuadsZ
-    uint  FillMode;     // 0 solid, 1 wireframe
-    float CellSize;     // metres between neighbours
-    float OriginX;      // world metres of the rectangle's minimum corner
+    uint  QuadsX;
+    uint  QuadsZ;
+    uint  VertexCount;
+    uint  FillMode;         // 0 solid, 1 wireframe
+    float CellSize;
+    float OriginX;
     float OriginZ;
-    uint  StitchMask;   // ring seam bits, unused here
+    uint  StitchMask;
+    float CentreX;
+    float CentreZ;
+    float MorphStartMetres;
+    float MorphEndMetres;
 };
 
 struct TerrainFrame
 {
     row_major float4x4 ViewProjection;
     float4 CameraPosition;
-    float4 BaseColor;   // the wireframe's one line colour - and the last field there is: the
-                        // ground's *shape* is a texture at t1 in the vertex shader and its
-                        // *colour* is the height ramp below, so this block is 96 bytes and
-                        // the two shaders agree on it (TerrainPass::FrameConstants
-                        // static_asserts the same size)
+    float4 BaseColor;       // the wireframe's one line colour
+    float4 SunDirection;    // xyz towards the sun, normalised; w = 1
+    float4 SunColour;       // linear rgb of the key light
+    float4 AmbientSky;      // what the sky adds to an up-facing surface
+    float4 AmbientGround;   // ...and what the ground bounces onto a down-facing one
+    float4 HazeColour;      // rgb of the haze; w = density per metre
 };
 
 ConstantBuffer<TerrainConstants> g_Terrain : register(b0);
 ConstantBuffer<TerrainFrame>     g_Frame   : register(b1);
 
+Texture2D<float> g_Heightmap : register(t1);
+SamplerState     g_LinearClamp : register(s0);
+
 struct PsInput
 {
     float4 Position : SV_Position;
-    float  Height   : TEXCOORD0;    // absolute world Y in metres
+    float3 World    : TEXCOORD0;    // absolute world position
 };
+
+// One texel of the field, in metres: 4 096 m over 2 048 texels. Mirrors HeightField.h,
+// like the two constants beside it in Terrain.vs.hlsl.
+static const float kTexelMetres = 2.0f;
+static const float kHalfMetres = 2048.0f;
+static const float kFieldMetres = 4096.0f;
+
+float TerrainHeight(float2 xz)
+{
+    const float2 uv = (xz + float2(kHalfMetres, kHalfMetres)) * (1.0f / kFieldMetres);
+    return g_Heightmap.SampleLevel(g_LinearClamp, uv, 0.0f);
+}
+
+// ---- micro-relief ----------------------------------------------------------------
+//
+// Three octaves of value noise, world-space, no texture: 3 m folds, 1.2 m gravel and
+// 0.45 m ripple. Value noise rather than a gradient noise because the derivative is taken
+// by finite difference anyway, and because four hashes and a smoothstep are all a pixel
+// can afford at 1080p.
+
+float Hash(float2 p)
+{
+    // The usual sin-free integer-ish hash, scaled into 0..1. Deterministic in xz, which is
+    // what makes it stable across rings and across frames.
+    float2 q = frac(p * float2(0.1031f, 0.1030f));
+    q += dot(q, q.yx + 33.33f);
+    return frac((q.x + q.y) * q.x);
+}
+
+float ValueNoise(float2 p)
+{
+    const float2 cell = floor(p);
+    const float2 f = frac(p);
+    const float2 s = f * f * (3.0f - 2.0f * f);          // smoothstep, so the relief is C1
+    const float a = Hash(cell);
+    const float b = Hash(cell + float2(1.0f, 0.0f));
+    const float c = Hash(cell + float2(0.0f, 1.0f));
+    const float d = Hash(cell + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, s.x), lerp(c, d, s.x), s.y);
+}
+
+// Metres of relief at a world position, signed around zero. The amplitudes are small on
+// purpose: this is a *shading* device, not a second height field, and a bump that moved
+// the silhouette would have to be in the vertex shader and in the collision.
+float MicroRelief(float2 xz)
+{
+    float metres = 0.55f * (ValueNoise(xz * (1.0f / 3.0f)) - 0.5f);
+    metres += 0.25f * (ValueNoise(xz * (1.0f / 1.2f)) - 0.5f);
+    metres += 0.10f * (ValueNoise(xz * (1.0f / 0.45f)) - 0.5f);
+    return metres;
+}
+
+// ---- the surface normal ----------------------------------------------------------
+
+// The field's normal at a point: the gradient by central differences half a texel out,
+// which is the finest the data has, and is what turns the terraces and the ridge lines
+// into slopes instead of flat colour. Then the micro-relief's gradient, at its own scale,
+// added in the same plane.
+float3 SurfaceNormal(float2 xz, float distanceMetres)
+{
+    const float e = kTexelMetres;
+
+    const float hl = TerrainHeight(xz - float2(e, 0.0f));
+    const float hr = TerrainHeight(xz + float2(e, 0.0f));
+    const float hb = TerrainHeight(xz - float2(0.0f, e));
+    const float hf = TerrainHeight(xz + float2(0.0f, e));
+
+    float2 gradient = float2(hr - hl, hf - hb) * (1.0f / (2.0f * e));
+
+    // Relief fades with distance: past 200 m a 0.45 m ripple is smaller than a pixel and
+    // the gradient would be pure aliasing. Two bands so the transition is not a ring.
+    // `near` and `far` are reserved words in the older HLSL dialects; DXC 2021 is not
+    // required to accept them, and the C++ side has the same rule for windows.h. One
+    // spelling that cannot collide is cheaper than finding out which compiler cares.
+    const float nearField = saturate(1.0f - (distanceMetres * (1.0f / 200.0f)));
+    if (nearField > 0.0f)
+    {
+        const float m = 0.35f;
+        const float ml = MicroRelief(xz - float2(m, 0.0f));
+        const float mr = MicroRelief(xz + float2(m, 0.0f));
+        const float mb = MicroRelief(xz - float2(0.0f, m));
+        const float mf = MicroRelief(xz + float2(0.0f, m));
+        gradient += float2(mr - ml, mf - mb) * ((1.0f / (2.0f * m)) * nearField);
+    }
+
+    return normalize(float3(-gradient.x, 1.0f, -gradient.y));
+}
+
+// ---- the grade -------------------------------------------------------------------
 
 float3 MixColour(float3 low, float3 high, float t)
 {
     return low + (high - low) * saturate(t);
 }
 
-// The ramp. The stops are the request's bands (0, 15, 120, 150 m) with the water split at
-// -22 and -6 m so the deep straits and the shallow lagoons are different darks, which is
-// what makes the coastline legible from the air.
-float3 HeightColour(float y)
+// Height bands, then slope. The bands are the world's own: deep strait, shelf, lagoon,
+// the shore, the terraced plains, the wet green of the hills, the rock above 150 m. The
+// slope term overrides them where the ground is steeper than about 40 degrees - a cliff
+// face is rock whatever height it is at - and the peaks get snow only where it can lie.
+float3 SurfaceAlbedo(float y, float3 normal, float2 xz)
 {
-    const float3 abyss   = float3(0.045f, 0.055f, 0.075f);   // -36 m and below
-    const float3 shelf   = float3(0.10f, 0.13f, 0.17f);      // -22 .. -6 m
-    const float3 lagoon  = float3(0.17f, 0.24f, 0.28f);      // -6 .. -1 m
-    const float3 sand    = float3(0.62f, 0.58f, 0.44f);      // the shore, 0 .. 15 m
-    const float3 plain   = float3(0.34f, 0.38f, 0.26f);      // terraced plateau, 15 .. 120 m
-    const float3 hills   = float3(0.26f, 0.31f, 0.21f);      // the same band, higher and darker
-    const float3 rock    = float3(0.74f, 0.74f, 0.72f);      // 150 m and up
+    const float3 abyss  = float3(0.035f, 0.050f, 0.070f);   // -36 m and below
+    const float3 shelf  = float3(0.085f, 0.115f, 0.150f);   // -22 .. -6 m
+    const float3 lagoon = float3(0.150f, 0.220f, 0.240f);   // -6 .. -1 m
+    const float3 sand   = float3(0.660f, 0.610f, 0.470f);   // the shore, 0 .. 4 m
+    const float3 grass  = float3(0.300f, 0.395f, 0.205f);   // the terraced plains
+    const float3 forest = float3(0.190f, 0.285f, 0.150f);   // the wet hills above them
+    const float3 rock   = float3(0.430f, 0.410f, 0.375f);   // the volcanic flanks
+    const float3 stone  = float3(0.720f, 0.715f, 0.690f);   // the peaks, above 300 m
+    const float3 snow   = float3(0.880f, 0.900f, 0.930f);   // ...where it can lie
 
     float3 colour = abyss;
-    colour = MixColour(colour, shelf,  (y + 22.0f) * (1.0f / 16.0f));   // -22 .. -6
-    colour = MixColour(colour, lagoon, (y + 6.0f) * (1.0f / 5.0f));      //  -6 .. -1
-    colour = MixColour(colour, sand,   (y + 1.0f) * (1.0f / 4.0f));      //  -1 ..  3
-    colour = MixColour(colour, plain,  (y - 3.0f) * (1.0f / 15.0f));     //   3 .. 18
-    colour = MixColour(colour, hills,  (y - 18.0f) * (1.0f / 102.0f));   //  18 .. 120
-    colour = MixColour(colour, rock,   (y - 120.0f) * (1.0f / 30.0f));   // 120 .. 150
+    colour = MixColour(colour, shelf,  (y + 22.0f) * (1.0f / 16.0f));
+    colour = MixColour(colour, lagoon, (y + 6.0f) * (1.0f / 5.0f));
+    colour = MixColour(colour, sand,   (y + 1.0f) * (1.0f / 5.0f));
+    colour = MixColour(colour, grass,  (y - 4.0f) * (1.0f / 22.0f));
+    colour = MixColour(colour, forest, (y - 26.0f) * (1.0f / 70.0f));
+    colour = MixColour(colour, rock,   (y - 96.0f) * (1.0f / 54.0f));
+    colour = MixColour(colour, stone,  (y - 300.0f) * (1.0f / 60.0f));
 
-    // One per cent per metre of a very slight vertical gradient above the shore, so a
-    // plateau's edge against the slope below it still separates where both are "plain".
-    const float lift = saturate((y - 15.0f) * (1.0f / 400.0f)) * 0.06f;
-    return colour + lift;
+    // Slope: 0 on the flat, 1 on a wall. Rock from about 40 degrees, and it takes the
+    // colour over completely by 60 - soil does not stay on a cliff.
+    const float steep = saturate((1.0f - saturate(normal.y)) * 3.2f);
+    colour = lerp(colour, rock, saturate((steep - 0.35f) * 1.8f));
+
+    // Snow: only high and only where it is not too steep to lie, and only above 260 m.
+    const float high = saturate((y - 260.0f) * (1.0f / 90.0f));
+    colour = lerp(colour, snow, high * saturate(1.0f - (steep * 1.4f)));
+
+    // A slow world-space mottle, so a hectare of grass is not one number. Cheap, and it is
+    // the same mottle in every ring because it is a function of world position.
+    const float mottle = (ValueNoise(xz * (1.0f / 9.0f)) - 0.5f) * 0.10f;
+    return saturate(colour * (1.0f + mottle));
 }
 
 float4 PSMain(PsInput input) : SV_Target
 {
     // The wireframe keeps the one bright line colour: it is drawn to be followed, and a
-    // 2 m cell on a 4 km field is thin enough already.
+    // 0.5 m cell on a 4 km field is thin enough already.
     if (g_Terrain.FillMode != 0u)
     {
         return float4(saturate(g_Frame.BaseColor.rgb * 1.6f), 1.0f);
     }
 
-    return float4(HeightColour(input.Height), 1.0f);
+    const float3 toCamera = g_Frame.CameraPosition.xyz - input.World;
+    const float distanceMetres = length(toCamera);
+
+    const float3 normal = SurfaceNormal(input.World.xz, distanceMetres);
+    const float3 albedo = SurfaceAlbedo(input.World.y, normal, input.World.xz);
+
+    // Direct light, wrapped a little so a slope facing away from the sun is shaded but not
+    // black; ambient from the sky above and the ground below, by the normal's tilt.
+    const float3 sunDirection = normalize(g_Frame.SunDirection.xyz);
+    const float lambert = saturate(dot(normal, sunDirection));
+    const float3 ambient = lerp(g_Frame.AmbientGround.rgb, g_Frame.AmbientSky.rgb,
+                                saturate((normal.y * 0.5f) + 0.5f));
+
+    float3 colour = albedo * ((g_Frame.SunColour.rgb * lambert) + ambient);
+
+    // Haze: what the air does at 200 m and at 4 km. Exponential on distance, linear in the
+    // frame's density, so the far rings fade into one colour and the field's edge is the
+    // horizon rather than a cut.
+    const float haze = saturate(1.0f - exp(-distanceMetres * g_Frame.HazeColour.w));
+    colour = lerp(colour, g_Frame.HazeColour.rgb, haze);
+
+    // A gentle vignette of contrast: the ramp was flat, and a lit surface wants a little
+    // range. Kept near 1 so the grade still means what the numbers say.
+    colour = saturate(colour * 1.06f);
+    return float4(colour, 1.0f);
 }

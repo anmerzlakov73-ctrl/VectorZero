@@ -2,19 +2,19 @@
 // Terrain.vs.hlsl - one clipmap rectangle, generated entirely from SV_VertexID.
 //
 // No vertex buffer, no index buffer, no input layout: one rectangle of the ground is
-// described by four numbers - OriginX/Z, QuadsX/Z and CellSize - and enumerated by the
-// vertex shader. The one input it does read is the world height field (a texture at t1,
-// see below); everything else about the ground is arithmetic. That keeps the terrain the
-// cheapest possible proof of the pull-vertex pipeline - if this draws, the root
+// described by the numbers in b0 - OriginX/Z, QuadsX/Z and CellSize - and enumerated by
+// the vertex shader. The one input it does read is the world height field (a texture at
+// t1, see below); everything else about the ground is arithmetic. That keeps the terrain
+// the cheapest possible proof of the pull-vertex pipeline - if this draws, the root
 // signature, the camera-relative convention and the winding order are all right, with
 // nothing else in the way.
 //
-// One draw per rectangle: the CPU builds seven concentric rings around a solid block under
-// the camera - 57 rectangles at most, 40..50 in practice because the 4 km field clips the
-// outer ones - and writes each one's grid and cell size (2/4/8/16/32/64/128/256 m, shifted
-// up by the altitude bias) into the root constants. Nothing here branches on the level: the
-// same arithmetic places a coarser grid, so all eight levels and both fill modes re-use this
-// one compiled shader and one pipeline state per fill mode.
+// One draw per rectangle: the CPU builds nine concentric rings around a solid block under
+// the camera - 65 rectangles at most, and the 4 km field clips the outer ones - and writes
+// each one's grid and cell size (0.5/1/2/4/8/16/32/64/128 m, shifted up by the altitude
+// bias) into the root constants. Nothing here branches on the level: the same arithmetic
+// places a coarser grid, so all nine levels and both fill modes re-use this one compiled
+// shader and one pipeline state per fill mode.
 //
 // Height: the ground's shape is a texture, not a formula. TerrainHeight() samples the
 // cooked height map - 2048 x 2048 R32_FLOAT over the same 4 096 m the clipmap covers,
@@ -25,24 +25,31 @@
 // does with the same bytes, so the camera the tests place 2 m above the ground and the
 // ground the GPU draws are the same surface.
 //
-// Seams: a ring's outer square is the next ring's inner square, so at every ring boundary
-// this rectangle has twice as many vertices along the shared edge as its coarser
-// neighbour has, and the odd ones are T-junctions - they hang off the neighbour's segment
-// and the height field lifts them off it, which is a crack. StitchMask names the edges where that
-// is true, and for every odd vertex on one the height is replaced by the average of its
-// two even neighbours' heights: the odd vertex keeps its place on the segment (it is
-// exactly the midpoint in x and z) and gets the height that keeps it on the straight
-// line, so both rectangles describe the same edge and nothing is missing. Because the
-// rings are fixed, the mask is a property of the ring, not a search over neighbours.
+// Geomorphing instead of stitching: a ring's outer square is the next ring's inner square,
+// so at every boundary this rectangle has twice as many vertices along the shared edge as
+// its coarser neighbour. The patch used to *snap* the odd ones onto the neighbour's
+// segments - correct, but a step: the ground changed shape along that line as the ring
+// moved, and that step is what popped while walking.
+//
+// Now the step is spread over the outer quarter of the ring. MorphStartMetres and
+// MorphEndMetres (metres of Chebyshev distance from the clipmap centre) bracket the ramp;
+// morphFactor is 0 at the start and 1 at the ring's edge. Every odd vertex in the ramp -
+// odd in x, in z, or both - is blended from its exact height towards the height the
+// coarser grid would give it: the average of its two even neighbours along that axis, or
+// the average of the four diagonal ones when it is odd in both, which is exactly the
+// bilinear value of the parent quad. At the end of the ramp the blend is complete, so the
+// odd vertices sit on the coarse segments to the last bit - the seam is still exact where
+// it matters - and before it the ground is smooth. Nothing else in the mesh is stitched,
+// and the even vertices are never touched, so a ring boundary can no longer be found by
+// looking for a crease.
 //
 //   vertexId -> quad = vertexId / 6, corner = vertexId % 6
 //   quad     -> (cellX, cellZ) = (quad % QuadsX, quad / QuadsX)
 //
 // 6 vertices per quad is what "no index buffer" costs: the four shared corners are
-// submitted twice. A whole frame of rings is ~6 000 quads at most - 36 000 vertices for
-// 4 km of ground, a clipmap being cheaper than the 64-patch grid it replaced - which is a
-// rounding error
-// next to the indirect draws of the streamed world, and it buys ground that cannot be
+// submitted twice. A whole frame of rings is ~28 700 quads at most - 172 000 vertices for
+// 4 km of ground at half-metre cells under the camera - which is still an order of
+// magnitude below the streamed world's indirect draws, and it buys ground that cannot be
 // corrupted by a stale buffer or a wrong stride.
 //
 // Clipping: the CPU has already clipped every rectangle to the field [-2048, +2048], so
@@ -66,18 +73,22 @@
 // -----------------------------------------------------------------------------
 
 // b0: 32-bit root constants, copied while the command list is recorded. Mirrors
-// TerrainPass::DrawConstants; the runtime passes the grid it drew and the shader
-// places the vertices with it, so the two can never disagree about the extent.
+// TerrainPass::DrawConstants field for field; the runtime passes the grid it drew and the
+// shader places the vertices with it, so the two can never disagree about the extent.
 struct TerrainConstants
 {
-    uint  QuadsX;           // cells along X of *this* rectangle: 8, 12, 16, 32 ...
-    uint  QuadsZ;           // cells along Z (not always equal: a ring's middles are 16 x 8)
+    uint  QuadsX;           // cells along X of *this* rectangle: 16 or 32
+    uint  QuadsZ;           // cells along Z (not always equal: a ring's middles are 32 x 16)
     uint  VertexCount;      // 6 * QuadsX * QuadsZ
     uint  FillMode;         // 0 solid, 1 wireframe (the PSO decides; this is the tint)
-    float CellSize;         // metres between neighbours: 2, 4, 8 or 16
+    float CellSize;         // metres between neighbours: 0.5 .. 1024
     float OriginX;          // world metres of the rectangle's minimum corner
     float OriginZ;
     uint  StitchMask;       // 1: +Z coarser, 2: -Z coarser, 4: +X coarser, 8: -X coarser
+    float CentreX;          // the clipmap centre, world metres: the morph ramp's origin
+    float CentreZ;
+    float MorphStartMetres; // Chebyshev distance from the centre where the fade begins
+    float MorphEndMetres;   // ...and where it is complete: this ring's outer half
 };
 
 // Mirrors TerrainDetail in TerrainPass.h. The name is the direction of the neighbour
@@ -87,12 +98,19 @@ static const uint kStitchNegativeZ = 2u;
 static const uint kStitchPositiveX = 4u;
 static const uint kStitchNegativeX = 8u;
 
-// b1: root CBV, written into the upload ring every frame.
+// b1: root CBV, written into the upload ring every frame. Only the matrix and the camera
+// are read here; the light is the pixel shader's business (see Terrain.ps.hlsl), and the
+// block is one struct so both shaders describe the same 176 bytes.
 struct TerrainFrame
 {
     row_major float4x4 ViewProjection;  // camera at the origin, so no rebasing here
     float4 CameraPosition;              // absolute world position, w = 1
-    float4 BaseColor;                   // the patch's one colour, rgb + a
+    float4 BaseColor;                   // the wireframe's line colour
+    float4 SunDirection;                // xyz towards the sun, normalised
+    float4 SunColour;
+    float4 AmbientSky;
+    float4 AmbientGround;
+    float4 HazeColour;                  // rgb, w = density per metre
 };
 
 ConstantBuffer<TerrainConstants> g_Terrain : register(b0);
@@ -109,9 +127,9 @@ ConstantBuffer<TerrainFrame>     g_Frame   : register(b1);
 //
 // Mirrors 01_Core/Math/HeightField.h: one texel per 2 m over 4 096 m centred on the
 // origin, row 0 at z = -2048, x fastest. SampleLevel(.., 0) with an explicit LOD is
-// required in a vertex shader (no gradients), and it keeps the four rings' shared edges
+// required in a vertex shader (no gradients), and it keeps the rings' shared edges
 // sampling identically: two vertices at the same xz get the same bits, which is what
-// makes the stitch below land exactly on the coarse neighbour's segment.
+// makes the morph land exactly on the coarse neighbour's surface.
 Texture2D<float> g_Heightmap : register(t1);
 SamplerState     g_LinearClamp : register(s0);
 
@@ -146,10 +164,10 @@ void CornerOffset(uint corner, out uint dx, out uint dz)
 struct VsOutput
 {
     float4 Position : SV_Position;
-    // Absolute world height, for the pixel shader's height bands. Not the camera-relative
-    // one: the bands are 0 m, 15 m, 120 m and 150 m of *world* Y, which is the one number
-    // that does not change when the camera moves.
-    float  Height   : TEXCOORD0;
+    // Absolute world position. The pixel shader needs xz for the micro-relief (which is
+    // world-space noise, so the same patch of ground looks the same whichever ring drew
+    // it) and the whole point for the distance haze.
+    float3 World    : TEXCOORD0;
 };
 
 VsOutput VSMain(uint vertexId : SV_VertexID)
@@ -174,46 +192,67 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     // Grid space -> world metres. Cell 0 is the rectangle's minimum corner and cell
     // QuadsX/Z its maximum one, whatever the level: CellSize doubles as the ring doubles,
     // so a rectangle keeps the span the CPU clipped for it and only the spacing inside it
-    // changes. The CPU has already clipped to the field, so no clamp is needed here - and
-    // deliberately so, see the header.
-    const float step = g_Terrain.CellSize;
+    // changes. The CPU has already clipped to the field, so no clamp is needed here.
+    const float cellStep = g_Terrain.CellSize;
     const float2 xz = float2(g_Terrain.OriginX, g_Terrain.OriginZ) +
-                      float2((float)cellX, (float)cellZ) * step;
+                      float2((float)cellX, (float)cellZ) * cellStep;
 
     float height = TerrainHeight(xz);
 
-    // ---- the seam -----------------------------------------------------------------
+    // ---- the geomorph ---------------------------------------------------------------
     //
-    // Only the odd vertices of a stitched edge are T-junctions; corners are even (every
-    // level's edge has an even number of cells), so a corner never takes this branch.
-    // The odd vertex is already the midpoint in x and z, so putting its height halfway
-    // between its two even neighbours puts it on the coarser neighbour's segment, in
-    // three dimensions, exactly.
-    const uint  mask = g_Terrain.StitchMask;
-    if (((mask & kStitchPositiveZ) != 0u) && (cellZ == quadsZ) && ((cellX & 1u) != 0u))
+    // Distance from the clipmap centre, in the Chebyshev metric the rings are square in:
+    // the ramp begins at MorphStartMetres and is complete at MorphEndMetres, which for
+    // every ring is its own outer half-extent. A vertex at the outer edge therefore lands
+    // on the coarse neighbour's segment exactly - what the old stitch did in one step - and
+    // a vertex a quarter of the way in is barely moved.
+    //
+    // Only odd vertices are blended. Even ones are the parent grid's vertices as well, so
+    // moving them would push the fine and the coarse rings apart instead of together. The
+    // neighbour heights are sampled from the same field with the same sampler at the same
+    // spacing, so the average *is* the parent's bilinear value and the two rings meet with
+    // no crack - at every level, without a neighbour search and without a second mesh.
+    const float extent = max(abs(xz.x - g_Terrain.CentreX), abs(xz.y - g_Terrain.CentreZ));
+    const float ramp = max(g_Terrain.MorphEndMetres - g_Terrain.MorphStartMetres, 1.0e-4f);
+    const float morph = saturate((extent - g_Terrain.MorphStartMetres) / ramp);
+
+    if (morph > 0.0f)
     {
-        height = 0.5f * (TerrainHeight(xz + float2(-step, 0.0f)) + TerrainHeight(xz + float2(step, 0.0f)));
-    }
-    else if (((mask & kStitchNegativeZ) != 0u) && (cellZ == 0u) && ((cellX & 1u) != 0u))
-    {
-        height = 0.5f * (TerrainHeight(xz + float2(-step, 0.0f)) + TerrainHeight(xz + float2(step, 0.0f)));
-    }
-    else if (((mask & kStitchPositiveX) != 0u) && (cellX == quadsX) && ((cellZ & 1u) != 0u))
-    {
-        height = 0.5f * (TerrainHeight(xz + float2(0.0f, -step)) + TerrainHeight(xz + float2(0.0f, step)));
-    }
-    else if (((mask & kStitchNegativeX) != 0u) && (cellX == 0u) && ((cellZ & 1u) != 0u))
-    {
-        height = 0.5f * (TerrainHeight(xz + float2(0.0f, -step)) + TerrainHeight(xz + float2(0.0f, step)));
+        const bool oddX = ((cellX & 1u) != 0u);
+        const bool oddZ = ((cellZ & 1u) != 0u);
+
+        float coarse = height;
+        if (oddX && oddZ)
+        {
+            // Odd in both: the four diagonal neighbours average to the parent quad's value
+            // at this very point, which is the bilinear surface the coarse ring draws.
+            coarse = 0.25f * (TerrainHeight(xz + float2(-cellStep, -cellStep)) +
+                              TerrainHeight(xz + float2(cellStep, -cellStep)) +
+                              TerrainHeight(xz + float2(-cellStep, cellStep)) +
+                              TerrainHeight(xz + float2(cellStep, cellStep)));
+        }
+        else if (oddX)
+        {
+            coarse = 0.5f * (TerrainHeight(xz + float2(-cellStep, 0.0f)) +
+                             TerrainHeight(xz + float2(cellStep, 0.0f)));
+        }
+        else if (oddZ)
+        {
+            coarse = 0.5f * (TerrainHeight(xz + float2(0.0f, -cellStep)) +
+                             TerrainHeight(xz + float2(0.0f, cellStep)));
+        }
+
+        height = lerp(height, coarse, morph);
     }
 
     // The one line that makes this camera-relative: the rectangle is expressed in
     // world metres, the matrix' eye is the origin, so the camera position is
     // subtracted here (in f32, after the subtraction the numbers are small again).
-    const float3 relative = float3(xz.x, height, xz.y) - g_Frame.CameraPosition.xyz;
+    const float3 world = float3(xz.x, height, xz.y);
+    const float3 relative = world - g_Frame.CameraPosition.xyz;
 
     VsOutput output;
     output.Position = mul(g_Frame.ViewProjection, float4(relative, 1.0f));
-    output.Height = height;
+    output.World = world;
     return output;
 }
