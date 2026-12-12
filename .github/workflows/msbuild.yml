@@ -1638,8 +1638,11 @@ jobs:
         # northern one. On a 4 km field in 512 m blocks the camera's own block is at least
         # 200 m from its centre, so the finest digit is 2 rather than 0 - but which row it is
         # in is still only decided by where the camera is.
-        $swFinest = [char](($swLevels -join '').ToCharArray() | Measure-Object -Minimum).Minimum
-        $neFinest = [char](($neLevels -join '').ToCharArray() | Measure-Object -Minimum).Minimum
+        # The smallest *digit*, not the smallest number: Measure-Object -Minimum on a char[]
+        # hands back the character code as a double ("50" for '2'), and [char] of a double
+        # throws, so sort the characters and take the first one instead.
+        $swFinest = ($swLevels -join '').ToCharArray() | Sort-Object | Select-Object -First 1
+        $neFinest = ($neLevels -join '').ToCharArray() | Sort-Object | Select-Object -First 1
         if ($swLevels[0].IndexOf($swFinest) -lt 0) {
           Stop-WithTrace ("the south-west camera has no level {0} block in its own southern row ({1}) - the rings are not following the camera" -f $swFinest, $swLevels[0]) $swRun.Trace
         }
