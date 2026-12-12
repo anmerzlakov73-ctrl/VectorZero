@@ -1272,6 +1272,7 @@ namespace VZ
         m_HasCullResults = false;
         m_OcclusionEnabled = true;
         m_CullFrozen = false;
+        m_TerrainCullValid = false;
         m_FrozenRecorded = false;
         m_FrozenObjectCount = 0;
         m_CullHistoryDirty = false;
@@ -2235,6 +2236,33 @@ namespace VZ
             // field. It reads only the camera, which is why it cannot disagree with the
             // picture it is about to make.
             m_Terrain.UpdateLods(cameraPosition);
+
+            // ---- the terrain's cull camera ------------------------------------
+            //
+            // The ground culls against the same camera the objects do: the render
+            // camera, every frame, unless 'F' has stopped the cull camera - and then it
+            // is the *frozen* camera, the one whose planes were captured when the freeze
+            // began. That is what makes the debug view mean something: flying around a
+            // frozen decision in wireframe ('G') shows the ground sector that was kept
+            // and the one that was thrown away, exactly as it shows the objects.
+            //
+            // Captured rather than recomputed: a freeze keeps one set of planes for as
+            // long as it lasts, so the ground cannot creep back in as the render camera
+            // turns. On the frame the key is pressed the picture has not moved yet, so
+            // the planes taken *there* are the frame's own - which is why m_CullFrozen
+            // is what is tested here and not the local `frozen` above: a freeze whose
+            // history is still invalid still starts its camera on this frame.
+            if (!m_CullFrozen || !m_TerrainCullValid)
+            {
+                RenderCamera::ExtractFrustumPlanes(viewProjection, m_TerrainCullPlanes);
+                m_TerrainCullEye = camera.WorldPosition();
+                m_TerrainCullValid = true;
+            }
+            const f32 cullEye[3] = { static_cast<f32>(m_TerrainCullEye.x),
+                                     static_cast<f32>(m_TerrainCullEye.y),
+                                     static_cast<f32>(m_TerrainCullEye.z) };
+            m_Terrain.SetCullFrustum(cullEye, m_TerrainCullPlanes);
+
             TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
 
             if (!m_Terrain.Record(commandList, terrainConstants.Gpu))
@@ -2468,6 +2496,24 @@ namespace VZ
 
         out = AppendWideNumber(out, end, m_Terrain.TriangleCount());
         out = AppendWideText(out, end, L" tris");
+
+        // What the frustum test kept, and what it therefore costs. Printed only when the
+        // pass has a frustum - a pass built without a camera (the extracted clipmap tests)
+        // draws its whole list, and saying "58/58 drawn" there would be a sentence about a
+        // decision that was never made. The pair is the point: the clipmap covers 4 km and
+        // the view is a wedge, so the culled half is the pass earning its keep.
+        if (m_Terrain.CullingActive())
+        {
+            out = AppendWideText(out, end, L" | ");
+            out = AppendWideNumber(out, end, m_Terrain.VisibleRectCount());
+            out = AppendWideText(out, end, L"/");
+            out = AppendWideNumber(out, end, m_Terrain.RectCount());
+            out = AppendWideText(out, end, L" rect(s) drawn, culled ");
+            out = AppendWideNumber(out, end, m_Terrain.CulledRectCount());
+            out = AppendWideText(out, end, L" (");
+            out = AppendWideNumber(out, end, m_Terrain.CulledTriangleCount());
+            out = AppendWideText(out, end, L" tris)");
+        }
         return static_cast<u32>(out - buffer);
     }
 

@@ -1,4 +1,5 @@
 #include "03_Renderer/TerrainPass.h"
+#include "01_Core/Math/Math.h"   // IsFinite, the gate on a frustum plane and an eye
 
 #if defined(_MSC_VER)
 #include <windows.h>        // HRESULT/E_FAIL, and the same order PipelineState.cpp uses
@@ -54,6 +55,13 @@ namespace VZ
         f32 s_HeightMax = 0.0f;
         const wchar_t* s_HeightProblem = nullptr;
 
+        // The 32 KiB min/max summary of the field above, built once when the field is
+        // final and read by every rectangle's frustum test. File-scope for the same reason
+        // the field is: it describes the ground, not one pass, and --terrain-lod-test
+        // builds several passes on the stack.
+        TerrainDetail::MinMaxHeightGrid s_MinMaxGrid;
+        bool s_MinMaxReady = false;
+
         void RecomputeHeightRange() noexcept
         {
             f32 minimum = s_Heights[0];
@@ -88,6 +96,7 @@ namespace VZ
             s_HeightsFromFile = false;
             s_HeightsReady = true;
             RecomputeHeightRange();
+            (void)TerrainPass::RebuildMinMaxGrid();
         }
 
 #if defined(_MSC_VER)
@@ -505,6 +514,7 @@ namespace VZ
         s_HeightsFromFile = true;
         s_HeightsReady = true;
         RecomputeHeightRange();
+        (void)TerrainPass::RebuildMinMaxGrid();
         return true;
 #endif
     }
@@ -513,6 +523,28 @@ namespace VZ
     bool TerrainPass::HeightmapFromFile() noexcept { return s_HeightsFromFile; }
     f32 TerrainPass::HeightmapMinMetres() noexcept { return s_HeightMin; }
     f32 TerrainPass::HeightmapMaxMetres() noexcept { return s_HeightMax; }
+
+    bool TerrainPass::RebuildMinMaxGrid() noexcept
+    {
+        // Only from a field that exists: an empty grid would answer 0 m everywhere and
+        // cull every rectangle that is not at sea level, which is the one failure mode of
+        // this whole mechanism. Not ready is the safe state.
+        s_MinMaxReady = false;
+        if (!s_HeightsReady) return false;
+
+        s_MinMaxGrid.Build(s_Heights, kHeightSide);
+        s_MinMaxReady = true;
+        return true;
+    }
+
+    bool TerrainPass::MinMaxGridReady() noexcept { return s_MinMaxReady; }
+
+    bool TerrainPass::QueryMinMaxHeight(f64 minX, f64 minZ, f64 maxX, f64 maxZ,
+                                        f32& outMinY, f32& outMaxY) noexcept
+    {
+        if (!s_MinMaxReady) return false;
+        return s_MinMaxGrid.Query(minX, minZ, maxX, maxZ, outMinY, outMaxY);
+    }
 
     f32 TerrainPass::SampleHeight(f64 x, f64 z) noexcept
     {
@@ -643,6 +675,26 @@ namespace VZ
         rect.Ring = ring;
         rect.CellOffsetX = clipped.FirstCellX;
         rect.CellOffsetZ = clipped.FirstCellZ;
+
+        // The rectangle's vertical extent, for the frustum test. Asked for the XZ box
+        // widened by one of the rectangle's own cells, because that is how far the
+        // shader's geomorph reaches for its coarse sample, plus the metre the bilinear
+        // fetch can reach outside the edge; the grid itself already carries its own
+        // margin in Y. The whole field's range is the fallback - it never culls anything,
+        // so a run that culls before the field is loaded draws everything instead of
+        // punching a hole.
+        const f32 pad = rect.CellSize + TerrainDetail::kCullMarginMetres;
+        const f32 maxX = rect.OriginX + (static_cast<f32>(rect.QuadsX) * rect.CellSize);
+        const f32 maxZ = rect.OriginZ + (static_cast<f32>(rect.QuadsZ) * rect.CellSize);
+        if (!QueryMinMaxHeight(static_cast<f64>(rect.OriginX) - pad, static_cast<f64>(rect.OriginZ) - pad,
+                               static_cast<f64>(maxX) + pad, static_cast<f64>(maxZ) + pad,
+                               rect.MinY, rect.MaxY))
+        {
+            rect.MinY = s_HeightMin;
+            rect.MaxY = s_HeightMax;
+        }
+        rect.Visible = true;
+
         m_Rects[m_RectCount] = rect;
         ++m_RectCount;
     }
@@ -822,6 +874,88 @@ namespace VZ
         m_VerticesDrawn = vertices;
         m_TrianglesDrawn = triangles;
         m_StitchedEdges = stitched;
+
+        // The list is final, so this is where it is culled: one pass, in the same order
+        // as the draws, and the counters a frame reports are the counters of the list it
+        // was drawn from.
+        CullRects();
+    }
+
+    void TerrainPass::SetCullFrustum(const f32 eyeWorldPosition[3], const f32 planes[24]) noexcept
+    {
+        if (eyeWorldPosition == nullptr) { ClearCullFrustum(); return; }
+        if (planes == nullptr) { ClearCullFrustum(); return; }
+
+        // A non-finite plane would compare false against every box and cull the entire
+        // ground, which reads as "the terrain disappeared" rather than "the camera broke".
+        // The frame's matrix is checked for the same reason in SceneRenderer; this is the
+        // last gate before the numbers decide what to draw.
+        for (u32 index = 0u; index < 24u; ++index)
+        {
+            if (!Math::IsFinite(planes[index])) { ClearCullFrustum(); return; }
+        }
+        if (!Math::IsFinite(eyeWorldPosition[0]) || !Math::IsFinite(eyeWorldPosition[1]) ||
+            !Math::IsFinite(eyeWorldPosition[2]))
+        {
+            ClearCullFrustum();
+            return;
+        }
+
+        for (u32 index = 0u; index < 3u; ++index) m_CullEye[index] = eyeWorldPosition[index];
+        for (u32 index = 0u; index < 24u; ++index) m_CullPlanes[index] = planes[index];
+        m_CullActive = true;
+
+        // Re-cull the list that is already built: the caller may set the frustum after
+        // UpdateLods - a test rotating the camera does exactly that - and nothing about
+        // the rectangles themselves depends on the view.
+        CullRects();
+    }
+
+    void TerrainPass::ClearCullFrustum() noexcept
+    {
+        m_CullActive = false;
+        CullRects();
+    }
+
+    void TerrainPass::CullRects() noexcept
+    {
+        m_VisibleRects = 0u;
+        m_CulledRects = 0u;
+        m_VisibleTriangles = 0u;
+        m_CulledTriangles = 0u;
+
+        for (u32 index = 0u; index < m_RectCount; ++index)
+        {
+            Rect& rect = m_Rects[index];
+            const u32 triangles = rect.QuadsX * rect.QuadsZ * TerrainDetail::kTrianglesPerQuad;
+
+            bool visible = true;
+            if (m_CullActive)
+            {
+                // The box in the *cull camera's* space: the planes are camera-relative, the
+                // rectangles are absolute world metres. Exactly one subtraction per
+                // rectangle, and the same 32-bit numbers the draw uses.
+                const f32 boxMin[3] = { rect.OriginX - m_CullEye[0],
+                                        rect.MinY - m_CullEye[1],
+                                        rect.OriginZ - m_CullEye[2] };
+                const f32 boxMax[3] = { rect.OriginX + (static_cast<f32>(rect.QuadsX) * rect.CellSize) - m_CullEye[0],
+                                        rect.MaxY - m_CullEye[1],
+                                        rect.OriginZ + (static_cast<f32>(rect.QuadsZ) * rect.CellSize) - m_CullEye[2] };
+                visible = TerrainDetail::BoxInsideFrustum(m_CullPlanes, boxMin, boxMax);
+            }
+
+            rect.Visible = visible;
+            if (visible)
+            {
+                ++m_VisibleRects;
+                m_VisibleTriangles += triangles;
+            }
+            else
+            {
+                ++m_CulledRects;
+                m_CulledTriangles += triangles;
+            }
+        }
     }
 
     u32 TerrainPass::LevelAt(f32 x, f32 z) const noexcept
@@ -942,6 +1076,11 @@ namespace VZ
         for (u32 index = 0; index < m_RectCount; ++index)
         {
             const Rect& rect = m_Rects[index];
+
+            // Outside the frustum: neither the fourteen root constants nor the draw, which
+            // is the whole saving. The list itself keeps every rectangle, because the trace
+            // and the tests read the list and the frame reads the flags.
+            if (!rect.Visible) continue;
 
             DrawConstants draw{};
             draw.QuadsX = rect.QuadsX;

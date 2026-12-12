@@ -20,20 +20,6 @@ namespace VZ
         constexpr f32 kWheelSpeedStep = 0.2f;        // 20% per wheel notch
         const Vec3  kWorldUp(0.0f, 1.0f, 0.0f);
 
-        // Normalises one plane in place. A degenerate plane (zero normal) is left
-        // as an all-zero plane, which the sphere test reads as "inside": a broken
-        // plane must never cull the whole scene.
-        void NormalizePlane(f32* plane) noexcept
-        {
-            const f32 lengthSquared = (plane[0] * plane[0]) + (plane[1] * plane[1]) + (plane[2] * plane[2]);
-            if (lengthSquared <= 0.0f) return;
-
-            const f32 inverseLength = 1.0f / Math::Sqrt(lengthSquared);
-            plane[0] *= inverseLength;
-            plane[1] *= inverseLength;
-            plane[2] *= inverseLength;
-            plane[3] *= inverseLength;
-        }
     }
 
     void RenderCamera::Initialize(const RenderCameraDesc& desc) noexcept
@@ -156,32 +142,10 @@ namespace VZ
 
     void RenderCamera::ExtractFrustumPlanes(const Mat4& viewProjection, f32* outPlanes) noexcept
     {
-        if (outPlanes == nullptr) return;
-
-        // Gribb/Hartmann: with v' = M*v and clip space (x, y, z, w), a point is
-        // inside when -w <= x <= w (and the same for y), 0 <= z <= w. Each of those
-        // half-spaces is a plane built from a sum of rows, because a row of the
-        // matrix *is* the coefficient vector of one clip coordinate.
-        const f32* m = viewProjection.m;
-
-        // rows: r0 = clip x, r1 = clip y, r2 = clip z, r3 = clip w
-        const f32 left[4]   = { m[0] + m[12], m[1] + m[13], m[2] + m[14], m[3] + m[15] };
-        const f32 right[4]  = { m[12] - m[0], m[13] - m[1], m[14] - m[2], m[15] - m[3] };
-        const f32 bottom[4] = { m[4] + m[12], m[5] + m[13], m[6] + m[14], m[7] + m[15] };
-        const f32 top[4]    = { m[12] - m[4], m[13] - m[5], m[14] - m[6], m[15] - m[7] };
-        const f32 nearPlane[4] = { m[8],  m[9],  m[10],  m[11] };
-        const f32 farPlane[4]  = { m[12] - m[8], m[13] - m[9], m[14] - m[10], m[15] - m[11] };
-
-        const f32* source[6] = { left, right, bottom, top, nearPlane, farPlane };
-        for (u32 plane = 0; plane < 6u; ++plane)
-        {
-            f32* destination = outPlanes + (plane * 4u);
-            for (u32 component = 0; component < 4u; ++component)
-            {
-                destination[component] = source[plane][component];
-            }
-            NormalizePlane(destination);
-        }
+        // The algebra is Mat4::FrustumPlanes - it is a property of the matrix, and the
+        // terrain's culling test needs it without a device or a camera. This stays as the
+        // camera's name for it because the culling dispatches have always called it here.
+        viewProjection.FrustumPlanes(outPlanes);
     }
 
     void RenderCamera::SetMoveSpeed(f32 metresPerSecond) noexcept

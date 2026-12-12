@@ -168,6 +168,63 @@ namespace VZ
             return LookToLH(eye, target - eye, up);
         }
 
+        // ---- Frustum planes ---------------------------------------------------
+
+        // Writes the six planes of this view-projection as (normal.xyz, distance),
+        // normalised, pointing *inwards*: a point is inside when
+        //     dot(normal, point) + distance >= 0
+        // `outPlanes` must hold 24 floats; the order is left, right, bottom, top, near,
+        // far. In the space the matrix maps *from*, so a camera-relative matrix gives
+        // camera-relative planes.
+        //
+        // It lives on Mat4 rather than on RenderCamera because it is pure matrix
+        // algebra - the planes of a matrix, no camera state - and because the terrain's
+        // culling test is compiled and run without a device (see the clipmap harness),
+        // which a RenderCamera method would drag a .cpp into. RenderCamera::ExtractFrustumPlanes
+        // is this function with the camera's name on it.
+        //
+        // Gribb/Hartmann: with v' = M*v and clip space (x, y, z, w), a point is inside
+        // when -w <= x <= w (likewise y) and 0 <= z <= w. Each of those half-spaces is a
+        // plane whose coefficients are a sum of matrix rows, because a row of the matrix
+        // *is* the coefficient vector of one clip coordinate.
+        void FrustumPlanes(f32* outPlanes) const noexcept
+        {
+            if (outPlanes == nullptr) return;
+
+            // rows: r0 = clip x, r1 = clip y, r2 = clip z, r3 = clip w
+            const f32 left[4]      = { m[0] + m[12], m[1] + m[13], m[2] + m[14], m[3] + m[15] };
+            const f32 right[4]     = { m[12] - m[0], m[13] - m[1], m[14] - m[2], m[15] - m[3] };
+            const f32 bottom[4]    = { m[4] + m[12], m[5] + m[13], m[6] + m[14], m[7] + m[15] };
+            const f32 top[4]       = { m[12] - m[4], m[13] - m[5], m[14] - m[6], m[15] - m[7] };
+            const f32 nearPlane[4] = { m[8], m[9], m[10], m[11] };
+            const f32 farPlane[4]  = { m[12] - m[8], m[13] - m[9], m[14] - m[10], m[15] - m[11] };
+
+            const f32* source[6] = { left, right, bottom, top, nearPlane, farPlane };
+            for (u32 plane = 0u; plane < 6u; ++plane)
+            {
+                f32* destination = outPlanes + (plane * 4u);
+                for (u32 component = 0u; component < 4u; ++component)
+                {
+                    destination[component] = source[plane][component];
+                }
+
+                // Normalised so that the distance term is metres: a degenerate plane (a
+                // zero normal) is left as all zeros, which reads as "inside" and so never
+                // culls on a broken matrix.
+                const f32 lengthSquared = (destination[0] * destination[0]) +
+                                          (destination[1] * destination[1]) +
+                                          (destination[2] * destination[2]);
+                if (lengthSquared > 0.0f)
+                {
+                    const f32 inverseLength = 1.0f / Math::Sqrt(lengthSquared);
+                    destination[0] *= inverseLength;
+                    destination[1] *= inverseLength;
+                    destination[2] *= inverseLength;
+                    destination[3] *= inverseLength;
+                }
+            }
+        }
+
         // ---- Arithmetic -------------------------------------------------------
         Mat4 operator*(const Mat4& rhs) const noexcept
         {

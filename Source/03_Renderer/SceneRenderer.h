@@ -772,6 +772,13 @@ namespace VZ
         bool m_HasCullResults = false;               // at least one cull ran: freeze is meaningful
         bool m_OcclusionEnabled = true;
         bool m_CullFrozen = false;
+
+        // The terrain's cull camera: the six planes and the eye they are relative to. Live
+        // frames re-take it from the render camera every frame; a freeze keeps the planes
+        // it caught, so the ground's cut sector stands still while the picture flies.
+        f32 m_TerrainCullPlanes[24] = {};
+        Vec3d m_TerrainCullEye = {};
+        bool m_TerrainCullValid = false;
         // The frame's barrier batch. One member, re-targeted at the command list at
         // the start of every recording, so transitions coalesce without any helper
         // having to carry the batch through its parameters.

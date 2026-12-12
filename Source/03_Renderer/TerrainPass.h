@@ -802,6 +802,147 @@ namespace VZ
         static_assert(SnapRingCentre(300.0f, 8u) == 256.0f, "300 m on ring 8's 256 m grid is 256");
         static_assert(SnapRingCentre(1000.0f, 0u) == 1000.0f, "the block still keeps the camera's metres");
         static_assert(kMaxRectangles == 65u, "65 draws per frame at most: one block and eight rings of eight");
+
+        // ---- the min/max height grid, for culling -------------------------------
+        //
+        // A clipmap rectangle can be thrown away before it is recorded if it lies
+        // outside the frustum, and the only thing that test needs is the rectangle's
+        // vertical extent. The honest extent of the *whole field* - the strait floor to
+        // the highest ridge, about 480 m - would make the test useless: a flat beach
+        // rectangle would become a 480 m tall box and be drawn along with the mountains,
+        // because its box would reach into any view that sees any hill.
+        //
+        // So the field is summarised once, at load, into a 64 x 64 grid of 64 m tiles,
+        // each carrying the lowest and highest height anywhere inside it. A rectangle's
+        // range is the range of the tiles it covers. 64 tiles over 4 096 m is 64 m per
+        // tile, one tile is 32 texels of the 2 m field, and both arrays together are
+        // 32 768 bytes - static storage, no heap, and one linear pass over the 4 M-texel
+        // field to build.
+        //
+        // The pad: every tile's range is widened by kCullMarginMetres, because the
+        // shader never reads the field at exactly the position it is asked about. It
+        // samples bilinearly, so a vertex on a rectangle's edge reads a texel up to a
+        // metre outside the rectangle, and the geomorph samples the field a whole *cell*
+        // away to land on the coarse neighbour's surface. Cell + a metre is what the
+        // query below adds in XZ; the metre is what the tiles carry in Y.
+        constexpr u32 kMinMaxTiles = 64u;
+        constexpr f32 kMinMaxTileMetres = kTerrainMetres / static_cast<f32>(kMinMaxTiles);
+        constexpr f32 kCullMarginMetres = 1.0f;
+
+        struct MinMaxHeightGrid
+        {
+            f32 Min[kMinMaxTiles * kMinMaxTiles] = {};
+            f32 Max[kMinMaxTiles * kMinMaxTiles] = {};
+
+            // `heights` is the field row-major, `side` texels per side (2 048), covering
+            // [-kHalfExtent, +kHalfExtent] on both axes - the same array the vertex
+            // shader samples, so the summary cannot describe other ground than the
+            // ground it draws. Row 0 is z = -kHalfExtent, as in HeightField.
+            void Build(const f32* heights, u32 side) noexcept
+            {
+                if (heights == nullptr) return;
+
+                const u32 texelsPerTile = (side > 0u) ? (side / kMinMaxTiles) : 0u;
+                if (texelsPerTile == 0u) return;
+
+                for (u32 tileZ = 0u; tileZ < kMinMaxTiles; ++tileZ)
+                {
+                    for (u32 tileX = 0u; tileX < kMinMaxTiles; ++tileX)
+                    {
+                        f32 low = 0.0f;
+                        f32 high = 0.0f;
+                        for (u32 row = 0u; row < texelsPerTile; ++row)
+                        {
+                            const f32* line = heights + (((tileZ * texelsPerTile) + row) * side) +
+                                              (tileX * texelsPerTile);
+                            for (u32 column = 0u; column < texelsPerTile; ++column)
+                            {
+                                const f32 value = line[column];
+                                if ((row == 0u) && (column == 0u))
+                                {
+                                    low = value;
+                                    high = value;
+                                    continue;
+                                }
+                                if (value < low) low = value;
+                                if (value > high) high = value;
+                            }
+                        }
+
+                        const u32 index = (tileZ * kMinMaxTiles) + tileX;
+                        Min[index] = low - kCullMarginMetres;
+                        Max[index] = high + kCullMarginMetres;
+                    }
+                }
+            }
+
+            // The vertical range of the tiles covering [minX, maxX] x [minZ, maxZ], in
+            // world XZ metres. Clamped to the field, so a rectangle that hangs over the
+            // border - the clipped outer rings do - asks for the border tile, which is
+            // what the vertex shader's CLAMP sampler does with the same coordinate.
+            bool Query(f64 minX, f64 minZ, f64 maxX, f64 maxZ, f32& outMinY, f32& outMaxY) const noexcept
+            {
+                const u32 firstX = TileOf((minX <= maxX) ? minX : maxX);
+                const u32 lastX = TileOf((minX <= maxX) ? maxX : minX);
+                const u32 firstZ = TileOf((minZ <= maxZ) ? minZ : maxZ);
+                const u32 lastZ = TileOf((minZ <= maxZ) ? maxZ : minZ);
+
+                f32 low = Min[(firstZ * kMinMaxTiles) + firstX];
+                f32 high = Max[(firstZ * kMinMaxTiles) + firstX];
+                for (u32 tileZ = firstZ; tileZ <= lastZ; ++tileZ)
+                {
+                    for (u32 tileX = firstX; tileX <= lastX; ++tileX)
+                    {
+                        const u32 index = (tileZ * kMinMaxTiles) + tileX;
+                        if (Min[index] < low) low = Min[index];
+                        if (Max[index] > high) high = Max[index];
+                    }
+                }
+
+                outMinY = low;
+                outMaxY = high;
+                return true;
+            }
+
+            // The tile a world XZ coordinate falls in, clamped into the grid. Truncation
+            // is the floor here because the clamped value is never negative; a coordinate
+            // exactly on a tile edge lands in the tile outside it, which only ever adds a
+            // tile to a query and so stays on the conservative side.
+            static u32 TileOf(f64 metres) noexcept
+            {
+                const f64 tiles = (metres + static_cast<f64>(kHalfExtent)) /
+                                  static_cast<f64>(kMinMaxTileMetres);
+                if (!(tiles > 0.0)) return 0u;
+                const f64 highest = static_cast<f64>(kMinMaxTiles - 1u);
+                if (tiles > highest) return kMinMaxTiles - 1u;
+                return static_cast<u32>(tiles);
+            }
+        };
+
+        // Conservative box-vs-frustum: reject only when the whole box lies behind one
+        // plane, and test the corner *furthest along* that plane's normal. Testing the
+        // centre, or the nearest corner, culls boxes that straddle a plane - precisely the
+        // ones at the corners of the view - and a terrain that loses a rectangle at the
+        // edge of the screen is a hole in the ground; the box is kept unless it is
+        // provably invisible. Planes point inwards and are normalised (Mat4::FrustumPlanes),
+        // and the box is in the same camera-relative space as they are.
+        constexpr bool BoxInsideFrustum(const f32* planes, const f32 boxMin[3], const f32 boxMax[3]) noexcept
+        {
+            for (u32 plane = 0u; plane < 6u; ++plane)
+            {
+                const f32* p = planes + (plane * 4u);
+                const f32 x = (p[0] >= 0.0f) ? boxMax[0] : boxMin[0];
+                const f32 y = (p[1] >= 0.0f) ? boxMax[1] : boxMin[1];
+                const f32 z = (p[2] >= 0.0f) ? boxMax[2] : boxMin[2];
+                if (((p[0] * x) + (p[1] * y) + (p[2] * z) + p[3]) < 0.0f) return false;
+            }
+            return true;
+        }
+
+        static_assert(kMinMaxTileMetres == 64.0f, "64 tiles over 4 096 m is a tile every 64 m");
+        static_assert((kMinMaxTiles * kMinMaxTiles) == 4096u, "the summary is 64 x 64 tiles");
+        static_assert((kMinMaxTiles * kMinMaxTiles) * 2u * sizeof(f32) == 32768u,
+                      "the whole grid is 32 KiB: static storage, no heap, no allocation per frame");
     }
 
     class TerrainPass
@@ -911,6 +1052,13 @@ namespace VZ
             u32 Ring = 0u;
             i32 CellOffsetX = 0;            // first cell, in cells from that centre
             i32 CellOffsetZ = 0;
+            // The rectangle's world AABB, vertical extent included, and whether the last
+            // cull pass kept it. MinY/MaxY come from the min/max grid (the field's range
+            // is used until the grid exists), so a flat rectangle on the beach is a few
+            // metres tall rather than the whole field's 480.
+            f32 MinY = 0.0f;
+            f32 MaxY = 0.0f;
+            bool Visible = true;
         };
 
         // b1: written into the upload ring by the caller every frame.
@@ -1035,6 +1183,27 @@ namespace VZ
         static f32 HeightmapMinMetres() noexcept;
         static f32 HeightmapMaxMetres() noexcept;
 
+        // ---- the vertical range of a clipmap rectangle --------------------------
+        //
+        // The exact vertical range of any rectangle the clipmap can produce, from the
+        // 64 x 64 min/max summary the field is loaded into. `QueryMinMaxHeight` is what
+        // the frustum test uses, and it answers for the *whole* rectangle, morphed
+        // surface included: the caller asks for the rectangle's XZ box widened by one of
+        // its own cells (so the geomorph's coarse sample is covered) and the grid adds
+        // the tiles' own margin.
+        //
+        // False when no field has been summarised yet (nothing loaded); the caller then
+        // falls back to the whole field's range, which never culls anything - a wrong
+        // answer in the safe direction, never a hole in the ground.
+        static bool QueryMinMaxHeight(f64 minX, f64 minZ, f64 maxX, f64 maxZ,
+                                      f32& outMinY, f32& outMaxY) noexcept;
+
+        // Builds the summary from the field that is in memory *now*. Called once, when
+        // the height field is loaded; exposed because a test that fills the field itself
+        // has to say when the field is final.
+        static bool RebuildMinMaxGrid() noexcept;
+        static bool MinMaxGridReady() noexcept;
+
         TerrainPass() noexcept = default;
         ~TerrainPass() noexcept { Shutdown(); }
 
@@ -1150,6 +1319,26 @@ namespace VZ
         // (LodCameraX/Y/Z) so the trace can print the one that was actually used.
         void UpdateLods(const f32 cameraWorldPosition[3]) noexcept;
 
+        // ---- frustum culling of the rectangles ---------------------------------
+        //
+        // Six planes pointing inwards, normalised, and the world position they are
+        // relative to (Mat4::FrustumPlanes of the frame's camera-relative matrix, and
+        // RenderCamera::WorldPosition()). Every rectangle's AABB is tested against them
+        // after the list is built and before anything is recorded: an invisible rectangle
+        // costs neither its fourteen root constants nor its draw, which is the whole
+        // point - the clipmap covers a 4 km square and the view covers a wedge of it.
+        //
+        // The eye is passed with the planes because they are relative to it and the
+        // rectangles are absolute: the box is moved into the eye's space here.
+        //
+        // While 'F' is held, SceneRenderer hands this the *frozen* planes and eye, i.e.
+        // the cull camera rather than the render camera, so a wireframe fly-around shows
+        // the sector the ground was allowed to draw and nothing else. Without a freeze
+        // the two cameras are the same camera, frame for frame.
+        void SetCullFrustum(const f32 eyeWorldPosition[3], const f32 planes[24]) noexcept;
+        void ClearCullFrustum() noexcept;
+        bool CullingActive() const noexcept { return m_CullActive; }
+
         // ---- what the last update decided ---------------------------------------
         u32 RectCount() const noexcept { return m_RectCount; }
         const Rect& GetRect(u32 index) const noexcept
@@ -1163,6 +1352,18 @@ namespace VZ
         u32 QuadCount() const noexcept { return m_QuadsDrawn; }
         u32 VertexCount() const noexcept { return m_VerticesDrawn; }
         u32 TriangleCount() const noexcept { return m_TrianglesDrawn; }
+
+        // What the cull pass kept and what it threw away. Rectangles are counted
+        // separately from triangles because they are different costs: a rectangle is a
+        // draw and fourteen root constants, a triangle is the geometry inside it.
+        u32 VisibleRectCount() const noexcept { return m_VisibleRects; }
+        u32 CulledRectCount() const noexcept { return m_CulledRects; }
+        u32 VisibleTriangleCount() const noexcept { return m_VisibleTriangles; }
+        u32 CulledTriangleCount() const noexcept { return m_CulledTriangles; }
+        bool RectVisible(u32 index) const noexcept
+        {
+            return (index < m_RectCount) ? m_Rects[index].Visible : false;
+        }
 
         // How many rectangle edges carry a seam bit: the fixed 2:1 seams between a ring and
         // the one outside it. Reported rather than assumed - a ring that forgot its mask
@@ -1230,6 +1431,7 @@ namespace VZ
         // travel into b0 because the shader's morph decides "odd vertex" from them.
         void AppendRect(const TerrainDetail::ClippedRect& clipped, u32 ring, u32 lod) noexcept;
         void RefreshCounters() noexcept;
+        void CullRects() noexcept;
 
         // The world height field on the GPU: an R32_FLOAT texture, and the one-descriptor
         // table (the bindless heap slot) root parameter [2] points at. The sampler is not
@@ -1264,6 +1466,14 @@ namespace VZ
         u32 m_VerticesDrawn = 0;
         u32 m_TrianglesDrawn = 0;
         u32 m_StitchedEdges = 0;
+
+        f32 m_CullEye[3] = { 0.0f, 0.0f, 0.0f };   // world position the planes are relative to
+        f32 m_CullPlanes[24] = {};                 // left, right, bottom, top, near, far
+        bool m_CullActive = false;
+        u32 m_VisibleRects = 0;
+        u32 m_CulledRects = 0;
+        u32 m_VisibleTriangles = 0;
+        u32 m_CulledTriangles = 0;
 
         f32 m_CentreX = 0.0f;                                  // ring 0's centre
         f32 m_CentreZ = 0.0f;

@@ -1406,6 +1406,14 @@ jobs:
           # 4 m blocks. A moved lattice, a dropped rule or a tree that shrank fails here, with
           # no device.
           'terrain-lod-test: landmarks - 64 scale reference(s) on land above 2 m and under a 0.34 slope: 48 tree(s) of 12.0..18.0 m with 4 m crowns and 16 block(s) of 4 m, the steepest site 0.3, and B toggles them',
+          # The frustum cull, from one eye and three views: the launch's own (yaw 0, three
+          # degrees down - 21 of 58 rectangles behind it), the diagonal (yaw 45, seven
+          # degrees down - 35 of 58), and that diagonal turned 180 degrees (36 of 58, the
+          # opposite half: exactly one rectangle is drawn by both wedges, the block the eye
+          # stands on). The three views together test 7 813 points of the ground for holes -
+          # a point inside the frustum that sat in a culled rectangle - and find none,
+          # which is what the min/max height grid and the conservative box test are for.
+          'terrain-lod-test: cull - 58 rect(s), 50624 tris: launch view (yaw 0) culls 21 rect(s) and 13696 tris, drawing 37; diagonal (yaw 45) culls 35 and 24416 tris, and 180 degrees from it 36 and 24992 tris, drawing 23 then 22 rect(s); 1 rect(s) drawn both ways; 0 hole(s) in 7813 visible probe(s)',
           'terrain-lod-test:   36778888 66778888 77778888 77778888 88888888 88888888 88888888 88888888',
           'terrain-lod-test:   88888888 88888888 88888888 88888888 88887777 88887777 88887766 88887763',
           'terrain-lod-test: passed'
@@ -1508,11 +1516,15 @@ jobs:
         # base: what changes is the cell under the camera and therefore how much of the field
         # the block covers - so the count strictly falls, 50 624 -> 32 192, and the seams stay
         # because the rings stayed.
+        # Drawn/Culled are the frustum cull's answer for the same four stacks and the same
+        # camera: 58 -> 50 -> 42 -> 34 rectangles, of which 37 -> 32 -> 27 -> 22 are in the
+        # view, so the culled triangles fall with the rectangles (13 696 -> 7 552) and the
+        # pair is a second, independent statement about which stacks the frame built.
         $levels = @(
-          @{ Lod = 0; Triangles = 50624; Edges = 79; Snap = '1.0' },
-          @{ Lod = 1; Triangles = 44480; Edges = 67; Snap = '2.0' },
-          @{ Lod = 2; Triangles = 38336; Edges = 55; Snap = '4.0' },
-          @{ Lod = 3; Triangles = 32192; Edges = 43; Snap = '8.0' }
+          @{ Lod = 0; Triangles = 50624; Edges = 79; Snap = '1.0'; Drawn = 37; Rects = 58; Culled = 21; CulledTriangles = 13696 },
+          @{ Lod = 1; Triangles = 44480; Edges = 67; Snap = '2.0'; Drawn = 32; Rects = 50; Culled = 18; CulledTriangles = 11648 },
+          @{ Lod = 2; Triangles = 38336; Edges = 55; Snap = '4.0'; Drawn = 27; Rects = 42; Culled = 15; CulledTriangles = 9600 },
+          @{ Lod = 3; Triangles = 32192; Edges = 43; Snap = '8.0'; Drawn = 22; Rects = 34; Culled = 12; CulledTriangles = 7552 }
         )
 
         $coverage = @{}
@@ -1530,13 +1542,13 @@ jobs:
           # levels and not the eye.
           # The snap follows the base: 1/2/4/8 m, so a pinned level reports a coarser grid
           # than the ground run does, and the line says which one it actually used.
-          $line = "terrain: clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
+          $line = "terrain: clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Drawn)/$($level.Rects) rect(s) drawn, culled $($level.Culled) ($($level.CulledTriangles) tris) | $($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
           if ($run.Trace.IndexOf($line) -lt 0) {
             Stop-WithTrace "base $($level.Lod) did not report itself (expected '$line')" $run.Trace
           }
 
           # The window title carries the same state, through the same formatter.
-          $title = "Terrain clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris"
+          $title = "Terrain clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Drawn)/$($level.Rects) rect(s) drawn, culled $($level.Culled) ($($level.CulledTriangles) tris)"
           if ($run.Trace.IndexOf($title) -lt 0) {
             Stop-WithTrace "the telemetry title does not name level $($level.Lod) (expected '$title')" $run.Trace
           }
@@ -1579,7 +1591,7 @@ jobs:
           Stop-WithTrace "--smoke with no --terrain-lod exited with code $($auto.ExitCode)" $auto.Trace
         }
 
-        $autoLine = 'terrain: clipmap 58 rect(s) (0:4096 1:3072 2:3072 3:3072 4:3072 5:3072 6:3072 7:2688 8:96 quads) 50624 tris | 79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
+        $autoLine = 'terrain: clipmap 58 rect(s) (0:4096 1:3072 2:3072 3:3072 4:3072 5:3072 6:3072 7:2688 8:96 quads) 50624 tris | 37/58 rect(s) drawn, culled 21 (13696 tris) | 79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
         if ($auto.Trace.IndexOf($autoLine) -lt 0) {
           Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoLine')" $auto.Trace
         }
@@ -1634,7 +1646,7 @@ jobs:
         if ($swRun.Trace.IndexOf('camera: terrain corner view - south-west corner') -lt 0) {
           Stop-WithTrace 'the south-west corner run did not report its viewpoint' $swRun.Trace
         }
-        $swLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 58 stitched edge(s) | centre (-1904.0, -1904.0) snapped to 1.0 m | camera (-1904.0, -34.0, -1904.0)'
+        $swLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 25/45 rect(s) drawn, culled 20 (11144 tris) | 58 stitched edge(s) | centre (-1904.0, -1904.0) snapped to 1.0 m | camera (-1904.0, -34.0, -1904.0)'
         if ($swRun.Trace.IndexOf($swLine) -lt 0) {
           Stop-WithTrace "the south-west run did not build its rings around (-1904, -1904) (expected '$swLine')" $swRun.Trace
         }
@@ -1646,7 +1658,7 @@ jobs:
         if ($neRun.Trace.IndexOf('camera: terrain corner view - north-east corner') -lt 0) {
           Stop-WithTrace 'the north-east corner run did not report its viewpoint' $neRun.Trace
         }
-        $neLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 58 stitched edge(s) | centre (1904.0, 1904.0) snapped to 1.0 m | camera (1904.0, -34.0, 1904.0)'
+        $neLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 25/45 rect(s) drawn, culled 20 (11144 tris) | 58 stitched edge(s) | centre (1904.0, 1904.0) snapped to 1.0 m | camera (1904.0, -34.0, 1904.0)'
         if ($neRun.Trace.IndexOf($neLine) -lt 0) {
           Stop-WithTrace "the north-east run did not build its rings around (1904, 1904) (expected '$neLine')" $neRun.Trace
         }
