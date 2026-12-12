@@ -226,8 +226,10 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
         // rectangle's own index 0 would be an odd vertex. (The outer neighbour is always an
         // even number of cells away from the ring's centre, so the even vertices of this
         // grid are exactly the vertices the coarser ring also has.)
-        const int ringCellX = static_cast<int>(cellX) + g_Terrain.CellOffsetX;
-        const int ringCellZ = static_cast<int>(cellZ) + g_Terrain.CellOffsetZ;
+        // (int) and not static_cast: HLSL rejects the C++-style cast outright, and the file
+        // above already spells its float casts the C way for the same reason.
+        const int ringCellX = (int)cellX + g_Terrain.CellOffsetX;
+        const int ringCellZ = (int)cellZ + g_Terrain.CellOffsetZ;
         const bool oddX = ((ringCellX & 1) != 0);
         const bool oddZ = ((ringCellZ & 1) != 0);
 
