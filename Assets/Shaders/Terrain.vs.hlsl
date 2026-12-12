@@ -85,10 +85,12 @@ struct TerrainConstants
     float OriginX;          // world metres of the rectangle's minimum corner
     float OriginZ;
     uint  StitchMask;       // 1: +Z coarser, 2: -Z coarser, 4: +X coarser, 8: -X coarser
-    float CentreX;          // the clipmap centre, world metres: the morph ramp's origin
+    float CentreX;          // *this ring's* snapped centre: the morph ramp's origin
     float CentreZ;
-    float MorphStartMetres; // Chebyshev distance from the centre where the fade begins
+    float MorphStartMetres; // Chebyshev distance from that centre where the fade begins
     float MorphEndMetres;   // ...and where it is complete: this ring's outer half
+    int   CellOffsetX;      // where the rectangle's first vertex sits in the ring's grid
+    int   CellOffsetZ;      // (the clip moves it, so it cannot be recovered from the origin)
 };
 
 // Mirrors TerrainDetail in TerrainPass.h. The name is the direction of the neighbour
@@ -201,25 +203,33 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
 
     // ---- the geomorph ---------------------------------------------------------------
     //
-    // Distance from the clipmap centre, in the Chebyshev metric the rings are square in:
+    // Distance from *this ring's* centre, in the Chebyshev metric the rings are square in:
     // the ramp begins at MorphStartMetres and is complete at MorphEndMetres, which for
     // every ring is its own outer half-extent. A vertex at the outer edge therefore lands
     // on the coarse neighbour's segment exactly - what the old stitch did in one step - and
     // a vertex a quarter of the way in is barely moved.
     //
-    // Only odd vertices are blended. Even ones are the parent grid's vertices as well, so
-    // moving them would push the fine and the coarse rings apart instead of together. The
-    // neighbour heights are sampled from the same field with the same sampler at the same
-    // spacing, so the average *is* the parent's bilinear value and the two rings meet with
-    // no crack - at every level, without a neighbour search and without a second mesh.
+    // The centre is the ring's own and not the clipmap's: each ring snaps the camera to two
+    // of *its* cells, so the ramp has to be measured in the same frame the ring moves in -
+    // otherwise a ring that is still standing still would already be fully morphed, and one
+    // about to jump would not be morphed at all.
     const float extent = max(abs(xz.x - g_Terrain.CentreX), abs(xz.y - g_Terrain.CentreZ));
     const float ramp = max(g_Terrain.MorphEndMetres - g_Terrain.MorphStartMetres, 1.0e-4f);
     const float morph = saturate((extent - g_Terrain.MorphStartMetres) / ramp);
 
     if (morph > 0.0f)
     {
-        const bool oddX = ((cellX & 1u) != 0u);
-        const bool oddZ = ((cellZ & 1u) != 0u);
+        // Parity is the *ring's* parity, not the rectangle's: the cell the fade blends away
+        // is every second one of the ring's grid, and the ring's grid starts at its own
+        // centre. CellOffsetX/Z say where this rectangle's first vertex is in that grid - a
+        // hole that follows the parent ring can move a rectangle by one cell, and then the
+        // rectangle's own index 0 would be an odd vertex. (The outer neighbour is always an
+        // even number of cells away from the ring's centre, so the even vertices of this
+        // grid are exactly the vertices the coarser ring also has.)
+        const int ringCellX = static_cast<int>(cellX) + g_Terrain.CellOffsetX;
+        const int ringCellZ = static_cast<int>(cellZ) + g_Terrain.CellOffsetZ;
+        const bool oddX = ((ringCellX & 1) != 0);
+        const bool oddZ = ((ringCellZ & 1) != 0);
 
         float coarse = height;
         if (oddX && oddZ)

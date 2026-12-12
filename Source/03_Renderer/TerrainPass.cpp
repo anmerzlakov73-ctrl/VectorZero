@@ -623,7 +623,8 @@ namespace VZ
 
         // The fade is a property of the ring, so it is computed once per rectangle here
         // rather than per vertex in the shader: two numbers, both in metres of Chebyshev
-        // distance from the clipmap centre.
+        // distance from *this ring's* centre - the centre the ramp is measured from, and the
+        // one the rectangle list was built around.
         const TerrainDetail::MorphRamp ramp = TerrainDetail::RampForRing(ring, lod);
 
         Rect rect{};
@@ -638,6 +639,8 @@ namespace VZ
         rect.StitchMask = clipped.StitchMask;
         rect.Lod = lod;
         rect.Ring = ring;
+        rect.CellOffsetX = clipped.FirstCellX;
+        rect.CellOffsetZ = clipped.FirstCellZ;
         m_Rects[m_RectCount] = rect;
         ++m_RectCount;
     }
@@ -686,35 +689,53 @@ namespace VZ
 
         if (cameraWorldPosition == nullptr)
         {
-            // No camera, no centre: the block under the origin is the honest default - it
-            // is what the ground looks like when nothing has been decided yet. No camera
-            // also means no altitude, so this is always the unbiased stack.
+            // No camera, no centre: every ring sits on the field's origin, which is what the
+            // ground looks like when nothing has been decided yet. No camera also means no
+            // altitude, so this is always the unbiased stack, and every ring's centre is 0 -
+            // which makes every hole offset 0 and the list the plain 65-rectangle one.
             m_CentreX = 0.0f;
             m_CentreZ = 0.0f;
+            for (u32 ring = 0u; ring < kLodCount; ++ring)
+            {
+                m_RingCentreX[ring] = 0.0f;
+                m_RingCentreZ[ring] = 0.0f;
+            }
             m_CameraOverBlock = false;
             m_RectCount = 0u;
-            AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, 0u, 0.0f, 0.0f), 0u, 0u);
+            const TerrainDetail::RectCells block = TerrainDetail::BlockRect();
+            AppendRect(TerrainDetail::ClipRect(block, 0u, 0u, 0.0f, 0.0f), 0u, 0u);
             for (u32 ring = 1u; ring < kLodCount; ++ring)
             {
                 for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
                 {
-                    AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), ring, ring,
-                                                       0.0f, 0.0f),
-                               ring, ring);
+                    const TerrainDetail::RectCells cells = TerrainDetail::RingRect(index, 0, 0);
+                    AppendRect(TerrainDetail::ClipRect(cells, ring, ring, 0.0f, 0.0f), ring, ring);
                 }
             }
             RefreshCounters();
             return;
         }
 
-        // The centre: the camera snapped to 2 * the base level's cell - 1 m on the ground,
-        // 2/4/8 m at the three altitude bases. Only X and Z take part - the ground is a
-        // height field, and the camera's height is the player's, not the terrain's. Two
-        // block cells is the smallest grid on which the block's own vertices stay put while
-        // the camera walks inside one, which is the whole "the ground does not swim"
-        // property; the coarser rings are cut to their own grids by ClipRect.
-        m_CentreX = TerrainDetail::SnapCentre(cameraWorldPosition[0], m_BaseLodOffset);
-        m_CentreZ = TerrainDetail::SnapCentre(cameraWorldPosition[2], m_BaseLodOffset);
+        // ---- one snapped centre per ring ----------------------------------------
+        //
+        // Each ring rounds the camera to its *own* 2 * cell grid: the block to 1 m, ring 1 to
+        // 2 m, ring 8 to 256 m. Only X and Z take part - the ground is a height field, and the
+        // camera's height is the player's, not the terrain's. This is the whole of the fix
+        // for the swimming far mountains: a ring's vertices live on a lattice that the camera
+        // cannot move by less than a lattice step, so between two steps every vertex is at a
+        // world coordinate it already had, and the only thing that changes is the ramp, which
+        // finishes before the step.
+        for (u32 ring = 0u; ring < kLodCount; ++ring)
+        {
+            const u32 lod = ring + m_BaseLodOffset;
+            m_RingCentreX[ring] = TerrainDetail::SnapRingCentre(cameraWorldPosition[0], lod);
+            m_RingCentreZ[ring] = TerrainDetail::SnapRingCentre(cameraWorldPosition[2], lod);
+        }
+
+        // The block's centre is *the* centre: the trace prints it, the level and near maps
+        // are anchored on it, and the snap the trace reports is the block's 2 * base cell.
+        m_CentreX = m_RingCentreX[0];
+        m_CentreZ = m_RingCentreZ[0];
 
         const f32 offsetX = cameraWorldPosition[0] - m_CentreX;
         const f32 offsetZ = cameraWorldPosition[2] - m_CentreZ;
@@ -729,19 +750,35 @@ namespace VZ
 
         // The block, then the rings around it - ring i drawn at level i + base, so the whole
         // stack shifts and adjacent rings stay exactly 2:1. Each rectangle is clipped to the
-        // field before it is kept, so nothing outside [-2048, +2048] is ever drawn and the
-        // shader never has to clamp; the clip is what turns the outer rings into frames
-        // hugging the border instead of squares hanging off it.
+        // field around its own ring's centre, so nothing outside [-2048, +2048] is ever drawn
+        // and the shader never has to clamp.
         const u32 base = m_BaseLodOffset;
-        AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, base, m_CentreX, m_CentreZ),
-                   0u, base);
+        {
+            const TerrainDetail::RectCells block = TerrainDetail::BlockRect();
+            AppendRect(TerrainDetail::ClipRect(block, 0u, base, m_RingCentreX[0], m_RingCentreZ[0]),
+                       0u, base);
+        }
+
         for (u32 ring = 1u; ring < kLodCount; ++ring)
         {
             const u32 lod = ring + base;
+            const f32 cell = TerrainDetail::LodCellMetres(lod);
+
+            // The hole is the ring inside this one, so it is cut around *that* ring's snapped
+            // centre. Between a parent that snaps to one of our cells and our own 2 * cell
+            // grid the two centres are never more than one cell apart, so the hole is this
+            // ring's 32 x 32 square moved by -1, 0 or +1 cell on each axis.
+            const i32 holeX = TerrainDetail::HoleOffsetCells(m_RingCentreX[ring - 1u],
+                                                             m_RingCentreX[ring], cell);
+            const i32 holeZ = TerrainDetail::HoleOffsetCells(m_RingCentreZ[ring - 1u],
+                                                             m_RingCentreZ[ring], cell);
+
             for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
             {
-                AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), ring, lod,
-                                                   m_CentreX, m_CentreZ),
+                const TerrainDetail::RectCells cells =
+                    TerrainDetail::RingRect(index, holeX, holeZ);
+                AppendRect(TerrainDetail::ClipRect(cells, ring, lod, m_RingCentreX[ring],
+                                                   m_RingCentreZ[ring]),
                            ring, lod);
             }
         }
@@ -791,7 +828,12 @@ namespace VZ
         // altitude at 40 m the block under the camera is ring 0 drawn at level 1, and the
         // map has to say 1 - it is the level the draw uses, not the ring's index. Pinned
         // mode is the same question with a different base, so there is one rule, not two.
-        return TerrainDetail::LevelCovering(x, z, m_CentreX, m_CentreZ, m_BaseLodOffset) +
+        //
+        // The rings are asked in order, each around its own snapped centre: the squares
+        // nest even though they are no longer concentric, because ring r - 1's square *is*
+        // ring r's hole. So the first square that contains the point is the ring that draws
+        // it, and the answer matches the rectangle list the frame was built from.
+        return TerrainDetail::LevelCovering(x, z, m_RingCentreX, m_RingCentreZ, m_BaseLodOffset) +
                m_BaseLodOffset;
     }
 
@@ -879,11 +921,12 @@ namespace VZ
         // state is a pass that breaks when the other one changes.
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        // A rectangle is exactly its root constants: origin, grid, cell size and stitch
-        // mask. The CPU has already clipped it to the field, so the shader places the
-        // cells it is told and nothing else.
+        // A rectangle is exactly its root constants: origin, grid, cell size, stitch mask,
+        // its ring's centre and where its first cell sits in that ring's grid. The CPU has
+        // already clipped it to the field, so the shader places the cells it is told and
+        // nothing else.
         //
-        // b1 once, then one draw per rectangle with its own twelve root constants. The
+        // b1 once, then one draw per rectangle with its own fourteen root constants. The
         // frame block (matrices, camera, colour, the light, the haze) is shared by all of
         // them, so it is bound outside the loop; everything that differs between rectangles
         // is in b0. Sixty-five draws is the most a frame can have: the block and eight rings -
@@ -907,10 +950,14 @@ namespace VZ
             draw.OriginX = rect.OriginX;
             draw.OriginZ = rect.OriginZ;
             draw.StitchMask = rect.StitchMask;
-            draw.CentreX = m_CentreX;
-            draw.CentreZ = m_CentreZ;
+            // This rectangle's own ring centre: the ramp is measured from it, and the ring
+            // will only ever jump by a whole 2 * cell of its own grid around that point.
+            draw.CentreX = m_RingCentreX[rect.Ring];
+            draw.CentreZ = m_RingCentreZ[rect.Ring];
             draw.MorphStartMetres = rect.MorphStartMetres;
             draw.MorphEndMetres = rect.MorphEndMetres;
+            draw.CellOffsetX = rect.CellOffsetX;
+            draw.CellOffsetZ = rect.CellOffsetZ;
 
             commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
             commandList->DrawInstanced(draw.VertexCount, 1u, 0u, 0u);
@@ -919,7 +966,7 @@ namespace VZ
         // ---- the scale references ('B') --------------------------------------------
         //
         // The same root signature, the same b1, the same t1: only the pipeline state and
-        // the twelve DWORDs change meaning. One draw per landmark - a tree is two boxes
+        // the fourteen DWORDs change meaning. One draw per landmark - a tree is two boxes
         // (trunk and crown) in one 72-vertex draw, a block is one 36-vertex box - because
         // the field yields 64 of them and a buffer would be more machinery than the thing
         // it draws.

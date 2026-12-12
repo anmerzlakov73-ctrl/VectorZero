@@ -501,17 +501,23 @@ namespace VZ
             wchar_t* end = line + 511;
             out = AppendWideText(out, end, L"  terrain: ");
             out = AppendWideNumber(out, end, TerrainPass::kLodCount);
-            out = AppendWideText(out, end, L" concentric rings around a ");
+            out = AppendWideText(out, end, L" rings around a ");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kCentreSquareMetres));
             out = AppendWideText(out, end, L" m block of ");
             out = AppendWideText(out, end,
                                  (TerrainPass::kFinestCellMetres < 1.0f) ? L"50 cm cells" : L"cells");
-            out = AppendWideText(out, end, L", centre snapped to 2 * the base cell (");
+            out = AppendWideText(out, end, L", each ring snapped to 2 of its own cells (");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kSnapMetres));
             out = AppendWideText(out, end,
-                                 L" m on the ground), the outer quarter of every ring morphed; solid, "
-                                 L"wireframe and landmark PSOs ready (G toggles, 1..4 pin the base level, "
-                                 L"L returns it to the altitude, B drops scale references)\n");
+                                 L" m for the block on the ground, up to ");
+            out = AppendWideNumber(out, end,
+                                   static_cast<u64>(TerrainDetail::RingSnapMetres(
+                                       TerrainPass::kLodCount - 1u)));
+            out = AppendWideText(out, end,
+                                 L" m for the outermost), every hole cut around the ring inside it, the "
+                                 L"outer quarter of every ring morphed; solid, wireframe and landmark PSOs "
+                                 L"ready (G toggles, 1..4 pin the base level, L returns it to the "
+                                 L"altitude, B drops scale references)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -598,8 +604,9 @@ namespace VZ
             out = AppendWideText(out, end, L", clipped to +-");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kHalfExtent));
             out = AppendWideText(out, end,
-                                 L" m, one level per ring, the stack shifted by the altitude bias, "
-                                 L"morphed over the outer quarter of every ring\n");
+                                 L" m, one level and one snap grid per ring, every hole cut around the "
+                                 L"ring inside it, the stack shifted by the altitude bias, morphed over "
+                                 L"the outer quarter of every ring\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }

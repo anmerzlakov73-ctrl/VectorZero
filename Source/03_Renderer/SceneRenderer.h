@@ -482,8 +482,8 @@ namespace VZ
 
         // ---- the clipmap rings (see TerrainPass.h) ------------------------------
         //
-        // Auto is the default and it is the rings: four concentric squares around the
-        // camera, snapped to 2 * the base level's cell, rebuilt from one centre every frame.
+        // Auto is the default and it is the rings: nine nested squares around the camera,
+        // each snapped to 2 of its own cells, rebuilt from one centre per ring every frame.
         // '1'..'4' pin one level over the whole field (one rectangle, no seams), 'L' goes
         // back to the rings. Neither a level nor a mode rebuilds a PSO or touches a
         // resource: the rectangle list is CPU state and the draws read it.
@@ -540,8 +540,8 @@ namespace VZ
 
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
 
-        // "clipmap 58 rect(s) (0:4096 1:3072 ... 8:96 quads) 50752 tris" or
-        // "clipmap LOD 2 base fixed, rings kept 38464 tris" - one formatter for the title and for the
+        // "clipmap 58 rect(s) (0:4096 1:3072 ... 8:96 quads) 50624 tris" or
+        // "clipmap LOD 2 base fixed, rings kept 38336 tris" - one formatter for the title and for the
         // trace, so the two cannot describe different decisions for the same frame.
         // Returns the length written.
         u32 TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept;

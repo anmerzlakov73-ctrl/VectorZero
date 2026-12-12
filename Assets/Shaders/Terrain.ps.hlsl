@@ -84,6 +84,17 @@ static const float kTexelMetres = 2.0f;
 static const float kHalfMetres = 2048.0f;
 static const float kFieldMetres = 4096.0f;
 
+// The radius the field's gradient is read at: half a texel, so the two samples either side
+// of a pixel straddle exactly one texel centre and the difference *is* the slope of the
+// surface the bilinear filter draws between them. A radius that changed with the ring, or
+// with the distance, would shade the same hill two ways either side of a ring boundary -
+// the one thing this pass cannot afford now that nine rings draw the same ground.
+//
+// Nothing in this file reads the ring, the level, the camera or the frame time except the
+// haze and the relief fade, both of which are functions of the world position (the camera's
+// is a frame constant, so every ring computes the same value for the same pixel).
+static const float kNormalRadiusMetres = kTexelMetres * 0.5f;
+
 float TerrainHeight(float2 xz)
 {
     const float2 uv = (xz + float2(kHalfMetres, kHalfMetres)) * (1.0f / kFieldMetres);
@@ -137,7 +148,7 @@ float MicroRelief(float2 xz)
 // added in the same plane.
 float3 SurfaceNormal(float2 xz, float distanceMetres)
 {
-    const float e = kTexelMetres;
+    const float e = kNormalRadiusMetres;
 
     const float hl = TerrainHeight(xz - float2(e, 0.0f));
     const float hr = TerrainHeight(xz + float2(e, 0.0f));
