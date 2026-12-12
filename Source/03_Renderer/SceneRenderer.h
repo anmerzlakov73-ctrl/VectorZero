@@ -517,16 +517,24 @@ namespace VZ
         f32 TerrainLodCameraZ() const noexcept { return m_Terrain.LodCameraZ(); }
 
         // The level of the ground as eight rows of eight digits, south row first
-        // ("21100112 ..."): each digit is the ring that covers the centre of that 32 m
-        // block, i.e. the coverage the rectangles tile. It is the frame's whole decision in
-        // 71 characters, and the only form in which "the high-detail block sits under the
-        // camera" is a string comparison rather than an opinion about a screenshot.
+        // ("66666666 ..."): each digit is the level that covers the centre of that block,
+        // i.e. the coverage the rectangles tile. Two maps, because one grid cannot be both
+        // wide enough for a 4 km field and fine enough to show the block under the player:
+        //
+        //   TerrainLevelGrid  64 blocks of 512 m over the whole field - where the coarse
+        //                     rings are, and that they moved with the camera;
+        //   TerrainNearGrid   64 blocks of 32 m over the camera's own window - the finest
+        //                     ring sitting under it.
+        //
+        // 71 characters each, and the only form in which "the high-detail block sits under
+        // the camera" is a string comparison rather than an opinion about a screenshot.
         u32 TerrainLevelGrid(wchar_t* buffer, u32 capacity) const noexcept;
+        u32 TerrainNearGrid(wchar_t* buffer, u32 capacity) const noexcept;
 
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
 
-        // "4 rings (0:1024 1:768 2:768 3:768 quads) 6656 tris" or
-        // "clipmap LOD 2 fixed 2048 tris" - one formatter for the title and for the
+        // "clipmap 50 rect(s) (0:1024 1:768 ... 7:16 quads) 11200 tris" or
+        // "clipmap LOD 2 base fixed, rings kept 11200 tris" - one formatter for the title and for the
         // trace, so the two cannot describe different decisions for the same frame.
         // Returns the length written.
         u32 TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept;

@@ -506,7 +506,8 @@ namespace VZ
             out = AppendWideText(out, end, L" m block, centre snapped to ");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kSnapMetres));
             out = AppendWideText(out, end,
-                                 L" m; solid and wireframe PSOs ready (G toggles, 1..4 pin a level, L returns to the rings)\n");
+                                 L" m; solid and wireframe PSOs ready (G toggles, 1..4 pin the base level, "
+                                 L"L returns it to the altitude)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -514,7 +515,7 @@ namespace VZ
         {
             // The height field, quoted from the pass: the grid, where it came from, the
             // relief it actually contains, and how the vertex shader reaches it. This line
-            // is what separates "the ground is flat" (the base field, or a file that did
+            // is what separates "the ground is flat" (the generator, or a file that did
             // not load) from "the ground is flat because someone cooked a flat file".
             wchar_t line[512] = {};
             wchar_t* out = line;
@@ -524,7 +525,11 @@ namespace VZ
             out = AppendWideText(out, end, L"x");
             out = AppendWideNumber(out, end, HeightField::kSide);
             out = AppendWideText(out, end, L" R32_FLOAT, ");
-            out = AppendWideNumber(out, end, 50u);        // one texel per 0.5 m = 50 cm
+            // Texel size in centimetres, derived: one texel is 2 m now, and a line that
+            // said "50 cm" while the grid was 2 m would be the kind of stale constant
+            // nobody notices until they measure the ground.
+            out = AppendWideNumber(out, end,
+                                   static_cast<u64>(HeightField::kTexelMetres * 100.0f));
             out = AppendWideText(out, end, L" cm texels over ");
             out = AppendWideNumber(out, end, static_cast<u64>(HeightField::kMetres));
             out = AppendWideText(out, end, L" m, ");
@@ -536,7 +541,7 @@ namespace VZ
             }
             else
             {
-                out = AppendWideText(out, end, L"from the base field (");
+                out = AppendWideText(out, end, L"from the archipelago (");
                 out = AppendWideText(out, end,
                                      (TerrainPass::LastHeightmapProblem() != nullptr)
                                          ? TerrainPass::LastHeightmapProblem()
@@ -561,9 +566,9 @@ namespace VZ
             // the geometry: cell size and square size per level, and the field they are
             // clipped to. A ring is its square minus the square inside it, which is what
             // makes the seam between them a fixed 2:1 edge rather than a search.
-            wchar_t line[256] = {};
+            wchar_t line[512] = {};
             wchar_t* out = line;
-            wchar_t* end = line + 255;
+            wchar_t* end = line + 511;
             out = AppendWideText(out, end, L"  terrain: rings ");
             for (u32 lod = 0; lod < TerrainPass::kLodCount; ++lod)
             {
@@ -577,7 +582,7 @@ namespace VZ
             }
             out = AppendWideText(out, end, L", clipped to +-");
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kHalfExtent));
-            out = AppendWideText(out, end, L" m, one level per ring\n");
+            out = AppendWideText(out, end, L" m, one level per ring, the stack shifted by the altitude bias\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -2192,17 +2197,17 @@ namespace VZ
             }
 
             // The camera position goes in as f32 metres - the shader subtracts it from
-            // each rectangle's absolute grid coordinates. The field is 256 m across, so
-            // that is exact to far better than a millimetre; the cubes keep
-            // their double-precision subtraction on the CPU because they are seen at
-            // ten kilometres, where it matters.
+            // each rectangle's absolute grid coordinates. The field is 4 km across, so
+            // that is still exact to better than a millimetre at the far corner (2^22 m is
+            // where f32 stops resolving one); the cubes keep their double-precision
+            // subtraction on the CPU because they are streamed at ten kilometres.
             const Vec3d& eye = camera.WorldPosition();
             const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
                                             static_cast<f32>(eye.z) };
             // The rings are built here, once per frame, before the draws are recorded:
-            // snap the camera to the 16 m grid, append the block and the three rings,
-            // clip each rectangle to the field. It reads only the camera, which is why it
-            // cannot disagree with the picture it is about to produce.
+            // snap the camera to the 16 m grid, append the block and the seven rings at
+            // level (ring + base), clip each rectangle to the field. It reads only the
+            // camera, which is why it cannot disagree with the picture it is about to make.
             m_Terrain.UpdateLods(cameraPosition);
             TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
 
@@ -2316,14 +2321,16 @@ namespace VZ
     {
         if ((buffer == nullptr) || (capacity == 0u)) return 0u;
 
-        // Row 0 is the southern row of 32 m blocks, row 7 the northern one; inside a row, x
-        // runs from -112 m to +112 m. Each digit is the ring that covers the block's centre,
-        // which is exactly the coverage the rectangles tile: square lod minus square
-        // (lod - 1) is ring lod, so "the smallest square containing the point" names the
-        // level the ground is drawn at there.
+        // Row 0 is the southern row of blocks, row 7 the northern one; inside a row, x runs
+        // from -2048 m to +2048 m in 512 m steps, i.e. the whole 4 km field in 64 digits.
+        // Each digit is the level that covers the block's centre, which is exactly the
+        // coverage the rectangles tile, so "the smallest square containing the point" names
+        // the level the ground is drawn at there.
         //
-        // A pinned level makes every digit that level - the map is built from the same
-        // question either way, so it cannot describe a grid the draw is not using.
+        // A pinned base makes every digit a level above the pin - the map is built from the
+        // same question either way, so it cannot describe a grid the draw is not using. Level
+        // 10 (an altitude bias of 3 on the outermost ring) is printed as 9: one digit per
+        // block is the whole point of the line, and the ladder above it has the exact cells.
         wchar_t* out = buffer;
         const wchar_t* end = buffer + capacity - 1;
         const u32 perSide = 8u;
@@ -2348,6 +2355,46 @@ namespace VZ
         return static_cast<u32>(out - buffer);
     }
 
+    u32 SceneRenderer::TerrainNearGrid(wchar_t* buffer, u32 capacity) const noexcept
+    {
+        if ((buffer == nullptr) || (capacity == 0u)) return 0u;
+
+        // The same map again, asked over the neighbourhood instead of the world: 8 x 8 blocks
+        // of 32 m centred on the snapped centre, so the digits are 0..2 on the ground and the
+        // one under the camera's block is the finest ring's. Two maps rather than one because
+        // a single grid cannot be both 512 m wide enough to hold a 4 km world and 32 m fine
+        // enough to show the block under the player.
+        //
+        // It is anchored to the *snapped* centre and not to the raw camera position: the map
+        // must not flicker with sub-cell motion, or the trace line would differ between two
+        // frames that drew the same rectangles.
+        wchar_t* out = buffer;
+        const wchar_t* end = buffer + capacity - 1;
+        const u32 perSide = 8u;
+        const f32 blockMetres = 2.0f * TerrainDetail::kSnapMetres;
+        const f32 halfBlocks = static_cast<f32>(perSide) * 0.5f;
+        const f32 originX = m_Terrain.CentreX();
+        const f32 originZ = m_Terrain.CentreZ();
+        for (u32 row = 0; row < perSide; ++row)
+        {
+            if (row != 0u)
+            {
+                if (out >= end) break;
+                *out++ = L' ';
+            }
+            for (u32 column = 0; column < perSide; ++column)
+            {
+                if (out >= end) break;
+                const f32 x = originX + (((static_cast<f32>(column) + 0.5f) - halfBlocks) * blockMetres);
+                const f32 z = originZ + (((static_cast<f32>(row) + 0.5f) - halfBlocks) * blockMetres);
+                const u32 lod = m_Terrain.LevelAt(x, z);
+                *out++ = static_cast<wchar_t>(L'0' + static_cast<wchar_t>((lod < 10u) ? lod : 9u));
+            }
+        }
+        *out = L'\0';
+        return static_cast<u32>(out - buffer);
+    }
+
     u32 SceneRenderer::TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept
     {
         if ((buffer == nullptr) || (capacity == 0u)) return 0u;
@@ -2360,10 +2407,10 @@ namespace VZ
             // The distribution is the point of the rings: if every rectangle were at the
             // same level, the camera would not be deciding anything. The numbers are quads
             // per level *after* the clip, i.e. the cells this frame actually drew.
-            // Levels 0..(offset + 3): with the altitude bias the rings carry the *levels*
-            // above the offset, so a histogram that stopped at 3 would leave the coarsest
-            // rings out of the tally it is meant to explain. On the ground the offset is 0
-            // and this is 0..3, exactly as before.
+            // Levels 0..(base + 7): with the altitude bias the rings carry the *levels*
+            // above the base, so a histogram that stopped at 7 would leave the coarsest rings
+            // out of the tally it is meant to explain. On the ground the base is 0 and this
+            // is 0..7, eight numbers because there are eight rings.
             out = AppendWideText(out, end, L"clipmap ");
             out = AppendWideNumber(out, end, m_Terrain.RectCount());
             out = AppendWideText(out, end, L" rect(s) (");
@@ -2379,9 +2426,12 @@ namespace VZ
         }
         else
         {
+            // Pinned: the base level is fixed and the rings are still the rings, so the
+            // histogram above would be just as informative - but the pinned number is the
+            // decision the run was asked to make, and it belongs first on the line.
             out = AppendWideText(out, end, L"clipmap LOD ");
             out = AppendWideNumber(out, end, m_Terrain.PinnedLod());
-            out = AppendWideText(out, end, L" fixed ");
+            out = AppendWideText(out, end, L" base fixed, rings kept ");
         }
 
         out = AppendWideNumber(out, end, m_Terrain.TriangleCount());
