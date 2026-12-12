@@ -100,10 +100,16 @@ namespace VZ
             (void)debugName;
             return false;
 #else
-            const u32 baseCount = withRootConstantBuffer
-                                      ? ((mode == BindingMode::DescriptorTable) ? 3u : 2u)
-                                      : ((mode == BindingMode::DescriptorTable) ? 2u : 1u);
-            const u32 parameterCount = baseCount + (withHeightmapTexture ? 1u : 0u);
+            // The unbounded t0 table and the height field's t1 range are mutually
+            // exclusive, and not for want of a slot: an unbounded range starting at t0
+            // claims the rest of register space 0, so a one-descriptor range at t1 in the
+            // same space *overlaps* it. The serializer accepts that and the PSO then
+            // fails with E_INVALIDARG (0x80070057) - measured, not guessed. The terrain
+            // never reads t0, so its signature simply does not carry the unbounded table.
+            const bool unboundedTable = (mode == BindingMode::DescriptorTable) && !withHeightmapTexture;
+            const u32 parameterCount = 1u + (withRootConstantBuffer ? 1u : 0u) +
+                                       (withHeightmapTexture ? 1u : 0u) +
+                                       (unboundedTable ? 1u : 0u);
 
             // ---- 1.1 description (used by the first attempt) --------------------
             D3D12_ROOT_PARAMETER1 parameters11[4] = {};
@@ -155,8 +161,8 @@ namespace VZ
                 ++parameterIndex;
             }
 
-            // [3] unbounded SRV table (descriptor-table mode only).
-            if (mode == BindingMode::DescriptorTable)
+            // [3] unbounded SRV table (descriptor-table mode, no height field).
+            if (unboundedTable)
             {
                 tableRange11.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 tableRange11.NumDescriptors = UINT_MAX;      // unbounded
@@ -263,7 +269,7 @@ namespace VZ
                 ++parameterIndex;
             }
 
-            if (mode == BindingMode::DescriptorTable)
+            if (unboundedTable)
             {
                 tableRange10.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 tableRange10.NumDescriptors = UINT_MAX;

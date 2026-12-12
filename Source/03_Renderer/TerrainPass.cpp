@@ -285,9 +285,10 @@ namespace VZ
         // CBV) plus one parameter of its own: [2], a single-descriptor SRV table at t1
         // and its static linear CLAMP sampler at s0 - the world height field. It is
         // [2] in both binding modes, so a draw binds it at the same index whichever mode
-        // the process runs in. In DescriptorTable mode the helper also adds the unbounded
-        // SRV table at [3]; this shader never reads it, and an unbound, unused root
-        // parameter is legal.
+        // the process runs in. The unbounded t0 table the other passes get is deliberately
+        // absent here: an unbounded range from t0 claims the rest of space 0 and would
+        // overlap this t1 range (the PSO then fails with E_INVALIDARG), and this shader
+        // reads nothing at t0.
         if (!m_RootSignature.InitializeWithHeightmap(device, mode, kRootConstantCount, true, debugName))
         {
             m_LastResult = m_RootSignature.LastResult();

@@ -34,8 +34,11 @@
 //
 //   [2] D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE holding exactly one SRV at
 //       t1/space0, plus a static linear CLAMP sampler at s0. It sits at the same
-//       index in both binding modes (the unbounded t0 table, when it exists, moves
-//       to [3]), so one draw call binds it without knowing which mode is running.
+//       index in both binding modes, so one draw call binds it without knowing which
+//       mode is running. A signature with the height field does *not* also get the
+//       unbounded t0 table: an unbounded range from t0 claims the rest of space 0, so
+//       a range at t1 in the same space would overlap it, and a PSO built against such
+//       a signature fails with E_INVALIDARG. The terrain never reads t0.
 //       it - the table is *not* part of the unbounded t0 range, so the same terrain
 //       shader works through it in either mode, and no shader in the tree needs
 //       ResourceDescriptorHeap[] just to read one height map.
