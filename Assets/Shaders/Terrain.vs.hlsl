@@ -31,9 +31,12 @@
 // segments - correct, but a step: the ground changed shape along that line as the ring
 // moved, and that step is what popped while walking.
 //
-// Now the step is spread over the outer quarter of the ring. MorphStartMetres and
-// MorphEndMetres (metres of Chebyshev distance from the clipmap centre) bracket the ramp;
-// morphFactor is 0 at the start and 1 at the ring's edge. Every odd vertex in the ramp -
+// Now the step is spread over a wide band near the ring's edge, and the band is measured
+// from the *live camera*: MorphStartMetres and MorphEndMetres are Chebyshev distances from
+// CameraWorldXZ, fourteen and two of the ring's own cells inside its outer edge, so the band
+// is twelve cells wide and the surface inside it re-shapes a little on every frame the player
+// walks instead of all at once on the frame a ring jumps. morphFactor is 0 at the start and 1
+// two cells before the edge, so the edge itself is always fully morphed. Every odd vertex -
 // odd in x, in z, or both - is blended from its exact height towards the height the
 // coarser grid would give it: the average of its two even neighbours along that axis, or
 // the average of the four diagonal ones when it is odd in both, which is exactly the
@@ -85,10 +88,10 @@ struct TerrainConstants
     float OriginX;          // world metres of the rectangle's minimum corner
     float OriginZ;
     uint  StitchMask;       // 1: +Z coarser, 2: -Z coarser, 4: +X coarser, 8: -X coarser
-    float CentreX;          // *this ring's* snapped centre: the morph ramp's origin
-    float CentreZ;
-    float MorphStartMetres; // Chebyshev distance from that centre where the fade begins
-    float MorphEndMetres;   // ...and where it is complete: this ring's outer half
+    float CameraWorldX;     // the live camera, world metres: the ramp is measured from it
+    float CameraWorldZ;
+    float MorphStartMetres; // Chebyshev distance from the camera where the fade begins
+    float MorphEndMetres;   // ...and where it is complete: two cells inside the ring's edge
     int   CellOffsetX;      // where the rectangle's first vertex sits in the ring's grid
     int   CellOffsetZ;      // (the clip moves it, so it cannot be recovered from the origin)
 };
@@ -203,29 +206,37 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
 
     // ---- the geomorph ---------------------------------------------------------------
     //
-    // Distance from *this ring's* centre, in the Chebyshev metric the rings are square in:
-    // the ramp begins at MorphStartMetres and is complete at MorphEndMetres, which for
-    // every ring is its own outer half-extent. A vertex at the outer edge therefore lands
-    // on the coarse neighbour's segment exactly - what the old stitch did in one step - and
-    // a vertex a quarter of the way in is barely moved.
+    // Distance from the *live camera*, in the Chebyshev metric the rings are square in. The
+    // ramp begins at MorphStartMetres and is complete at MorphEndMetres, which the CPU sets
+    // to fourteen and two of the ring's own cells inside its outer edge. Both come from the
+    // same block as the rectangle, so the band a rectangle morphs over is the band its own
+    // cell size implies.
     //
-    // The centre is the ring's own and not the clipmap's: each ring snaps the camera to two
-    // of *its* cells, so the ramp has to be measured in the same frame the ring moves in -
-    // otherwise a ring that is still standing still would already be fully morphed, and one
-    // about to jump would not be morphed at all.
-    const float extent = max(abs(xz.x - g_Terrain.CentreX), abs(xz.y - g_Terrain.CentreZ));
+    // Measured from the camera and not from the ring's snapped centre, and that is the whole
+    // of the difference between a smooth transition and a step: the centre stands still for
+    // a whole 2 * cell and then jumps, so a ramp tied to it only moves on the frame of the
+    // jump, and the ground re-shapes in one frame. The camera moves every frame, so the band
+    // slides across the ring continuously and each vertex's blend follows it. The margin on
+    // the far side is what makes that safe: the camera is at most one cell from the ring's
+    // centre (the snap is two cells), so every vertex on the ring's outer edge is at least
+    // 32 - 1 = 31 cells away while the ramp is complete at 30 - so every edge vertex is
+    // fully morphed at every instant, before and after a jump.
+    const float2 cameraXZ = float2(g_Terrain.CameraWorldX, g_Terrain.CameraWorldZ);
+    const float dist = max(abs(xz.x - cameraXZ.x), abs(xz.y - cameraXZ.y));
     const float ramp = max(g_Terrain.MorphEndMetres - g_Terrain.MorphStartMetres, 1.0e-4f);
-    const float morph = saturate((extent - g_Terrain.MorphStartMetres) / ramp);
+    const float morph = saturate((dist - g_Terrain.MorphStartMetres) / ramp);
 
     if (morph > 0.0f)
     {
-        // Parity is the *ring's* parity, not the rectangle's: the cell the fade blends away
-        // is every second one of the ring's grid, and the ring's grid starts at its own
-        // centre. CellOffsetX/Z say where this rectangle's first vertex is in that grid - a
-        // hole that follows the parent ring can move a rectangle by one cell, and then the
-        // rectangle's own index 0 would be an odd vertex. (The outer neighbour is always an
-        // even number of cells away from the ring's centre, so the even vertices of this
-        // grid are exactly the vertices the coarser ring also has.)
+        // Parity is the *global* cell index - CellOffset + the rectangle's own cell - and
+        // not the local index: the cell the fade blends away is every second one of the
+        // *ring's* grid, and that grid starts at the ring's own centre. A hole that follows
+        // the parent ring moves a rectangle by one cell, and then the rectangle's local
+        // index 0 is an odd vertex of the ring. (The outer neighbour's centre is an even
+        // number of this ring's cells away - both snap to multiples of this ring's cell and
+        // the coarser snap is two of them - so the even vertices of this grid are exactly
+        // the vertices the coarser ring also has, which is what makes the blend land on its
+        // segments.)
         // (int) and not static_cast: HLSL rejects the C++-style cast outright, and the file
         // above already spells its float casts the C way for the same reason.
         const int ringCellX = (int)cellX + g_Terrain.CellOffsetX;

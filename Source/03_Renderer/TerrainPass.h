@@ -46,11 +46,13 @@
 // by -1, 0 or +1 cell - which is why RingRect takes a hole offset and why the rectangle's
 // first cell (CellOffsetX/Z) has to be a root constant. Every ring's outer square is its
 // neighbour's inner square by construction, so the seam is still a fixed 2:1 edge rather
-// than a search: over the outer quarter of each ring the odd vertices fade from their exact
-// height onto the coarse ring's segments, measured from the ring's own centre, and nothing
-// else in the mesh is stitched. The fade is Terrain.vs.hlsl's morphFactor, and it is why
-// walking across a ring boundary does not pop - and why a ring jumps only when the fade is
-// already complete.
+// than a search: over the outer part of each ring the odd vertices fade from their exact
+// height onto the coarse ring's segments, measured from the *live camera*, and nothing else
+// in the mesh is stitched. The fade is Terrain.vs.hlsl's morphFactor, and measuring it from
+// the camera rather than from the snapped centre is what makes it a wave that slides with
+// the player instead of a step that arrives when the ring jumps: the fade covers everything
+// from 14 cells inside the ring's edge to 2 cells inside it, so the edge itself is always
+// fully morphed and the surface a ring hands to its neighbour is the same at every instant.
 //
 // Why it is worth having:
 //   * the whole structure is arithmetic on the CPU - at most 65 rectangles of one to four
@@ -273,29 +275,67 @@ namespace VZ
 
         // ---- the morph ramp ------------------------------------------------------
         //
-        // Every ring fades into the surface of the ring outside it over the last quarter of
-        // its own width. Two numbers describe the ramp, both in metres of Chebyshev distance
-        // from the clipmap centre, and both are per-rectangle root constants:
+        // Every ring fades into the surface of the ring outside it, and the fade is
+        // measured from the *live camera*, not from the snapped centre. That is the second
+        // half of the Losasso & Hoppe morph, and it is what a snapped centre cannot give:
+        // the centre stands still for a whole 2 * cell and then jumps, so a ramp measured
+        // from it changes only at the jump, and the ground changes shape all at once.
+        // Measured from the camera the ramp slides with the player, one frame at a time.
         //
-        //   MorphStartMetres  where the fade begins: outer - (outer - inner) / 4
-        //   MorphEndMetres    where it is complete: the ring's outer half
+        // The two numbers below are metres of Chebyshev distance from the camera, and they
+        // are per-rectangle root constants (`outer` is the ring's own half extent):
         //
-        // At the end of the ramp the ring's odd vertices sit exactly on the coarse ring's
-        // segments, which is what a seam is; before it they sit nearer their own exact
-        // height, so the transition happens over geometry rather than at a line. The block
-        // has no hole, so its ramp is measured from the centre.
+        //   MorphStartMetres  outer - 14 * cell   where the fade begins
+        //   MorphEndMetres    outer -  2 * cell   where it is complete
+        //
+        // Why 14 and 2, in the terms the geometry is in: a ring's hole is half its width, so
+        // the hole's edge is at outer / 2 = 16 cells, and the camera is at most one cell from
+        // the ring's centre (the snap is two cells). So every vertex on the hole's boundary is
+        // at most 16.5 cells from the camera and every vertex on the ring's outer boundary is
+        // at least 31 cells from it. A ramp that starts at 18 cells and ends at 30 therefore
+        // touches neither edge, and ends a whole cell before the outer edge is reachable - so
+        // the edge is *always* fully morphed, whatever the camera does, including the instant
+        // the ring jumps. `RampClearsBothEdges` below is that argument as a compile-time
+        // check for all twelve levels.
+        //
+        // Between those two distances every odd vertex blends from its exact height to the
+        // value the coarse grid would give it, which is what makes the transition continuous
+        // in space; measuring from the camera makes it continuous in time as well.
+        constexpr f32 kMorphStartCells = 14.0f;
+        constexpr f32 kMorphEndCells = 2.0f;
+
         struct MorphRamp
         {
             f32 Start;
             f32 End;
         };
 
-        constexpr MorphRamp RampForRing(u32 ring, u32 lod) noexcept
+        constexpr MorphRamp RampForRing(u32 lod) noexcept
         {
             const f32 outer = RingHalfMetres(lod);
-            const f32 inner = (ring == 0u) ? 0.0f : RingHalfMetres(lod - 1u);
-            const f32 width = outer - inner;
-            return MorphRamp{ outer - (width * 0.25f), outer };
+            const f32 cell = LodCellMetres(lod);
+            return MorphRamp{ outer - (kMorphStartCells * cell), outer - (kMorphEndCells * cell) };
+        }
+
+        // The ramp cannot touch either edge of the ring, for any level and any camera
+        // position inside the ring's snap cell. Written out rather than asserted in prose:
+        // a hole edge that climbs above the ramp start, or an outer edge that dips below its
+        // end, is a visible crease that only appears on a GPU when the camera is at the wrong
+        // end of its cell.
+        constexpr bool RampClearsBothEdges() noexcept
+        {
+            for (u32 lod = 0u; lod <= kMaxLod; ++lod)
+            {
+                const MorphRamp ramp = RampForRing(lod);
+                const f32 cell = LodCellMetres(lod);
+                const f32 half = RingHalfMetres(lod);
+                // The hole is half the ring wide, so its edge is half / 2 from the centre;
+                // the camera is one whole cell from that centre at worst, and the outer edge
+                // is the other way round.
+                if (ramp.Start < ((half * 0.5f) + cell)) return false;
+                if (ramp.End > (half - cell)) return false;
+            }
+            return true;
         }
 
         // One draw: a rectangle of cells of one level. `MinX/MinZ` are in cell units
@@ -673,14 +713,18 @@ namespace VZ
         static_assert(SnapCentre(-10000.0f, 0u) == -kHalfExtent, "the centre never leaves the field");
         static_assert(SnapCentre(10000.0f, 0u) == kHalfExtent, "the centre never leaves the field");
 
-        // The morph ramps: the block fades over its outer quarter of 8 m, ring 1 over the
-        // outer quarter of its 16 m width, and the last ring over 512 m of its 1024.
-        static_assert(RampForRing(0u, 0u).Start == 12.0f, "the block's ramp begins 12 m from the centre");
-        static_assert(RampForRing(0u, 0u).End == 16.0f, "and is complete at its outer half");
-        static_assert(RampForRing(1u, 1u).Start == 28.0f, "ring 1 fades from 28 m out to 32 m");
-        static_assert(RampForRing(1u, 1u).End == 32.0f, "where ring 0 ends");
-        static_assert(RampForRing(8u, 8u).Start == 3584.0f, "the outermost ring fades over its last 512 m");
-        static_assert(RampForRing(8u, 8u).End == 4096.0f, "out to the edge of its square");
+        // The morph ramps, from the camera: 14 cells short of the ring's outer edge is where
+        // the fade begins, 2 cells short is where it is complete. In metres, the block fades
+        // from 9 m to 15 m, ring 1 from 18 m to 30 m (of its 32 m), the outermost ring from
+        // 2 304 m to 3 840 m (of its 4 096 m).
+        static_assert(RampForRing(0u).Start == 9.0f, "the block's ramp begins 9 m from the camera");
+        static_assert(RampForRing(0u).End == 15.0f, "and is complete a cell before its edge");
+        static_assert(RampForRing(1u).Start == 18.0f, "ring 1 fades from 18 m out to 30 m");
+        static_assert(RampForRing(1u).End == 30.0f, "of its 32 m half-width");
+        static_assert(RampForRing(8u).Start == 2304.0f, "the outermost ring fades over 1 536 m");
+        static_assert(RampForRing(8u).End == 3840.0f, "and is complete 256 m inside its edge");
+        static_assert(RampClearsBothEdges(),
+                      "no ramp reaches the hole's edge, and every ramp ends before the ring's");
 
         // The clip keeps the whole field and rounds out to the ring's grid.
         inline constexpr ClippedRect kCentreBlockClip = ClipRect(BlockRect(), 0u, 0u, 0.0f, 0.0f);
@@ -786,9 +830,13 @@ namespace VZ
         // b0: fourteen 32-bit values, mirrored by TerrainConstants in Terrain.vs.hlsl. The
         // rectangle's origin, its grid, its cell and its stitch mask *are* the geometry; the
         // five numbers that follow are what the geomorph ramp needs, and they are per
-        // rectangle because the ramp is a property of the ring, not of the level: this
-        // ring's own centre, where the fade begins and ends measured from it, and where the
-        // rectangle's first cell sits in that ring's grid. The last two used to be implied -
+        // rectangle because a rectangle is drawn at one level and the ramp is that level's
+        // own cells: the *live camera* the fade is measured from, where the fade begins and
+        // ends, and where the rectangle's first cell sits in the ring's grid. The camera
+        // used to be the ring's
+        // snapped centre, which only moved once per 2 * cell - a ramp measured from a point
+        // that stands still and then jumps is a transition that stands still and then jumps,
+        // which is the pop this line exists to remove. The last two used to be implied -
         // every origin was a multiple of 16 cells, so a local index had the same parity as
         // the ring's - and stopped being implied when the hole began following the parent.
         //
@@ -807,9 +855,9 @@ namespace VZ
             f32 OriginX = 0.0f;                                                 // world metres of MinX/MinZ
             f32 OriginZ = 0.0f;
             u32 StitchMask = 0u;                                                // 1:+Z 2:-Z 4:+X 8:-X
-            f32 CentreX = 0.0f;                                                 // *this ring's* centre, world m
-            f32 CentreZ = 0.0f;
-            f32 MorphStartMetres = 0.0f;                                        // ramp begins at this
+            f32 CameraWorldX = 0.0f;                                            // the live camera, world m
+            f32 CameraWorldZ = 0.0f;
+            f32 MorphStartMetres = 0.0f;                                        // ramp begins this far from it
             f32 MorphEndMetres = 0.0f;                                          // ...and is complete here
             i32 CellOffsetX = 0;                                                // first cell, in cells from the centre
             i32 CellOffsetZ = 0;
@@ -853,7 +901,7 @@ namespace VZ
             f32 OriginX = 0.0f;
             f32 OriginZ = 0.0f;
             f32 CellSize = 0.0f;
-            f32 MorphStartMetres = 0.0f;    // Chebyshev metres from *this ring's* centre
+            f32 MorphStartMetres = 0.0f;    // Chebyshev metres from the live camera
             f32 MorphEndMetres = 0.0f;
             u32 QuadsX = 0u;
             u32 QuadsZ = 0u;
@@ -1128,9 +1176,10 @@ namespace VZ
         f32 CentreX() const noexcept { return m_CentreX; }
         f32 CentreZ() const noexcept { return m_CentreZ; }
 
-        // Ring `ring`'s own snapped centre. This is what the ring's rectangle list was built
-        // from, what its morph ramp is measured from, and what the tests check is a multiple
-        // of that ring's 2 * cell grid.
+        // Ring `ring`'s own snapped centre. This is what the ring's rectangle list and its
+        // vertex lattice are built from, and what the tests check is a multiple of that
+        // ring's 2 * cell grid. The morph ramp is *not* measured from it: the ramp follows
+        // the live camera, which is the point of the ramp.
         f32 RingCentreX(u32 ring) const noexcept
         {
             return m_RingCentreX[(ring < kLodCount) ? ring : 0u];

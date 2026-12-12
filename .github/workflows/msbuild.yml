@@ -1278,8 +1278,8 @@ jobs:
         # disagrees with TerrainPass.h means the CPU and the shader are drawing different
         # rings.
         $expected = @(
-          'terrain: 9 rings around a 32 m block of 50 cm cells, each ring snapped to 2 of its own cells (1 m for the block on the ground, up to 256 m for the outermost), every hole cut around the ring inside it, the outer quarter of every ring morphed; solid, wireframe and landmark PSOs ready (G toggles, 1..4 pin the base level, L returns it to the altitude, B drops scale references)',
-          'terrain: rings 0 = 50 cm cells in 32 m, 1 = 1 m cells in 64 m, 2 = 2 m cells in 128 m, 3 = 4 m cells in 256 m, 4 = 8 m cells in 512 m, 5 = 16 m cells in 1024 m, 6 = 32 m cells in 2048 m, 7 = 64 m cells in 4096 m, 8 = 128 m cells in 8192 m, clipped to +-2048 m, one level and one snap grid per ring, every hole cut around the ring inside it, the stack shifted by the altitude bias, morphed over the outer quarter of every ring',
+          'terrain: 9 rings around a 32 m block of 50 cm cells, each ring snapped to 2 of its own cells (1 m for the block on the ground, up to 256 m for the outermost), every hole cut around the ring inside it, each ring morphed over the twelve cells before its own edge as seen from the camera; solid, wireframe and landmark PSOs ready (G toggles, 1..4 pin the base level, L returns it to the altitude, B drops scale references)',
+          'terrain: rings 0 = 50 cm cells in 32 m, 1 = 1 m cells in 64 m, 2 = 2 m cells in 128 m, 3 = 4 m cells in 256 m, 4 = 8 m cells in 512 m, 5 = 16 m cells in 1024 m, 6 = 32 m cells in 2048 m, 7 = 64 m cells in 4096 m, 8 = 128 m cells in 8192 m, clipped to +-2048 m, one level and one snap grid per ring, every hole cut around the ring inside it, the stack shifted by the altitude bias, morphed over the twelve cells before the edge of every ring, measured from the live camera',
           # The ground is a texture, and this is the line that says which one: the grid,
           # the texel size, the relief and the binding (a root table at t1 plus a static
           # CLAMP sampler at s0). A run that fell back to the archipelago says so here.
@@ -1390,7 +1390,7 @@ jobs:
           # stated as arithmetic: 3 800 moves for the block on its 1 m grid, halving each
           # ring out to 14 for the 128 m one. A ring that moved once per metre again - the
           # bug the far mountains showed - would report 3 800 for all nine and fail here.
-          'terrain-lod-test: walk - 3801 step(s) of 1.0 m from (-1900.0, -1900.0) to (1900.0, 1900.0): 0 step(s) off the LOD 0 block, 0 wrong level(s), 0 coverage miss(es), 3800 block move(s), rings moved 3800/1900/950/476/238/118/60/30/14 time(s), 1 cell hole offset at most, 0 ring violation(s)',
+          'terrain-lod-test: walk - 3801 step(s) of 1.0 m from (-1900.0, -1900.0) to (1900.0, 1900.0): 0 step(s) off the LOD 0 block, 0 wrong level(s), 0 coverage miss(es), 3800 block move(s), rings moved 3800/1900/950/476/238/118/60/30/14 time(s), 1 cell hole offset at most, 0 ring violation(s), 0 edge ramp miss(es)',
           # Pin the base, keep the rings: 51 200 / 45 056 / 38 912 / 32 768 triangles, strictly
           # fewer at each step, and 'L' gives the base back to the altitude.
           'terrain-lod-test: pinned - base LOD 0..3 over one camera: 51200 / 45056 / 38912 / 32768 tris in 57 / 49 / 41 / 33 rect(s), the rings kept and restitched, and L restored auto at base 0',

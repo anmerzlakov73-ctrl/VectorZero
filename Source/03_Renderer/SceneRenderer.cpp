@@ -514,10 +514,10 @@ namespace VZ
                                    static_cast<u64>(TerrainDetail::RingSnapMetres(
                                        TerrainPass::kLodCount - 1u)));
             out = AppendWideText(out, end,
-                                 L" m for the outermost), every hole cut around the ring inside it, the "
-                                 L"outer quarter of every ring morphed; solid, wireframe and landmark PSOs "
-                                 L"ready (G toggles, 1..4 pin the base level, L returns it to the "
-                                 L"altitude, B drops scale references)\n");
+                                 L" m for the outermost), every hole cut around the ring inside it, each "
+                                 L"ring morphed over the twelve cells before its own edge as seen from the "
+                                 L"camera; solid, wireframe and landmark PSOs ready (G toggles, 1..4 pin "
+                                 L"the base level, L returns it to the altitude, B drops scale references)\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -606,7 +606,8 @@ namespace VZ
             out = AppendWideText(out, end,
                                  L" m, one level and one snap grid per ring, every hole cut around the "
                                  L"ring inside it, the stack shifted by the altitude bias, morphed over "
-                                 L"the outer quarter of every ring\n");
+                                 L"the twelve cells before the edge of every ring, measured from the "
+                                 L"live camera\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }

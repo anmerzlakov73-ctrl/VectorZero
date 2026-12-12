@@ -35,9 +35,12 @@
 // draw.
 // -----------------------------------------------------------------------------
 
-// b0: the same twelve values the vertex shader is handed, in the same order. The pixel
-// shader needs the fill mode and the cell size; kept field-for-field with TerrainConstants
-// in Terrain.vs.hlsl, which is what TerrainPass::DrawConstants is static_asserted against.
+// b0: the same fourteen values the vertex shader is handed, in the same order. All the
+// pixel shader reads is the fill mode - the wireframe tint - but the block is kept
+// field-for-field with TerrainConstants in Terrain.vs.hlsl, which is what
+// TerrainPass::DrawConstants is static_asserted against. A block that disagreed here would
+// not fail: it would silently read the wrong word, which is why the whole thing is copied
+// rather than trimmed to the one field this file uses.
 struct TerrainConstants
 {
     uint  QuadsX;
@@ -48,10 +51,12 @@ struct TerrainConstants
     float OriginX;
     float OriginZ;
     uint  StitchMask;
-    float CentreX;
-    float CentreZ;
+    float CameraWorldX;     // the live camera: the vertex shader's ramp is measured from it
+    float CameraWorldZ;
     float MorphStartMetres;
     float MorphEndMetres;
+    int   CellOffsetX;      // where the rectangle's first vertex sits in the ring's grid
+    int   CellOffsetZ;
 };
 
 struct TerrainFrame
