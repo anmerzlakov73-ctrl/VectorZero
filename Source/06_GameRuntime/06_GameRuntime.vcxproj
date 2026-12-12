@@ -213,7 +213,7 @@
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.r16" Condition="Exists('$(VZ_TerrainSource)\heightmap.r16')" />
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.raw" Condition="Exists('$(VZ_TerrainSource)\heightmap.raw')" />
     <VZ_ShaderInput Include="$(VZ_CookerExe)" />
-    <!-- One line per shaders.manifest row, in the manifest's order: 17 blobs. -->
+    <!-- One line per shaders.manifest row, in the manifest's order: 19 blobs. -->
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\MeshTriangles.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.ps.dxil" />
@@ -229,6 +229,8 @@
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TriangleArgs.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Terrain.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Terrain.ps.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TerrainLandmark.vs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TerrainLandmark.ps.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZ.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZMips.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_TerrainOutput)\world.heightmap.bin" />

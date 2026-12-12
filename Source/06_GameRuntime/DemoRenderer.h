@@ -127,6 +127,13 @@ namespace VZ
         bool WorldDrawn() const noexcept { return m_Scene.WorldDrawn(); }
         // '1'..'4' pin a level over the whole field, 'L' returns to the rings.
         bool SetTerrainLod(VZ::u32 lod) noexcept { return m_Scene.SetTerrainLod(lod); }
+
+        // 'B': the scale references (see TerrainPass.h). Mirrored here because every
+        // terrain accessor the runtime uses goes through this class.
+        bool ToggleTerrainLandmarks() noexcept { return m_Scene.ToggleTerrainLandmarks(); }
+        void SetTerrainLandmarks(bool enabled) noexcept { m_Scene.SetTerrainLandmarks(enabled); }
+        bool TerrainLandmarks() const noexcept { return m_Scene.TerrainLandmarks(); }
+        VZ::u32 TerrainLandmarkCount() const noexcept { return m_Scene.TerrainLandmarkCount(); }
         void SetTerrainAutoLod(bool autoLod) noexcept { m_Scene.SetTerrainAutoLod(autoLod); }
         bool TerrainAutoLod() const noexcept { return m_Scene.TerrainAutoLod(); }
         VZ::u32 TerrainPinnedLod() const noexcept { return m_Scene.TerrainPinnedLod(); }

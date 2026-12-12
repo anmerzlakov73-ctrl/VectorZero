@@ -483,11 +483,18 @@ namespace VZ
         // ---- the clipmap rings (see TerrainPass.h) ------------------------------
         //
         // Auto is the default and it is the rings: four concentric squares around the
-        // camera, snapped to a 16 m grid, rebuilt from one centre every frame.
+        // camera, snapped to 2 * the base level's cell, rebuilt from one centre every frame.
         // '1'..'4' pin one level over the whole field (one rectangle, no seams), 'L' goes
         // back to the rings. Neither a level nor a mode rebuilds a PSO or touches a
         // resource: the rectangle list is CPU state and the draws read it.
         bool SetTerrainLod(u32 lod) noexcept { return m_Terrain.SetLod(lod); }
+
+        // 'B': the scale references. They are not part of the clipmap - they are what the
+        // clipmap is *measured* against - so they have their own switch and their own count.
+        bool ToggleTerrainLandmarks() noexcept { return m_Terrain.ToggleLandmarks(); }
+        void SetTerrainLandmarks(bool enabled) noexcept { m_Terrain.SetLandmarks(enabled); }
+        bool TerrainLandmarks() const noexcept { return m_Terrain.Landmarks(); }
+        u32 TerrainLandmarkCount() const noexcept { return m_Terrain.LandmarkCount(); }
         void SetTerrainAutoLod(bool autoLod) noexcept { m_Terrain.SetAutoLod(autoLod); }
         bool TerrainAutoLod() const noexcept { return m_Terrain.AutoLod(); }
         u32 TerrainPinnedLod() const noexcept { return m_Terrain.PinnedLod(); }
@@ -533,8 +540,8 @@ namespace VZ
 
         u32 TerrainTriangleCount() const noexcept { return m_Terrain.TriangleCount(); }
 
-        // "clipmap 50 rect(s) (0:1024 1:768 ... 7:16 quads) 11200 tris" or
-        // "clipmap LOD 2 base fixed, rings kept 11200 tris" - one formatter for the title and for the
+        // "clipmap 58 rect(s) (0:4096 1:3072 ... 8:96 quads) 50752 tris" or
+        // "clipmap LOD 2 base fixed, rings kept 38464 tris" - one formatter for the title and for the
         // trace, so the two cannot describe different decisions for the same frame.
         // Returns the length written.
         u32 TerrainSummary(wchar_t* buffer, u32 capacity) const noexcept;

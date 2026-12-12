@@ -70,7 +70,9 @@ namespace VZ
             TriangleCullCS,     // TriangleCull.cs.dxil  (level 2: back face / frustum / sub-pixel)
             TriangleArgumentsCS,// TriangleArgs.cs.dxil  (the stream's D3D12_DRAW_ARGUMENTS)
             TerrainVS,          // Terrain.vs.dxil       (the patch, from SV_VertexID)
-            TerrainPS,          // Terrain.ps.dxil       (one flat colour, both fills)
+            TerrainPS,          // Terrain.ps.dxil       (the height and slope grade, both fills)
+            TerrainLandmarkVS,  // TerrainLandmark.vs.dxil (the 12..18 m scale references)
+            TerrainLandmarkPS,  // TerrainLandmark.ps.dxil
             Count
         };
 

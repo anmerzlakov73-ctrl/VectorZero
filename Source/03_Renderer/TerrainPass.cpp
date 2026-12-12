@@ -273,8 +273,16 @@ namespace VZ
         const u32 vertexShaderSize = shaders.Size(ShaderCache::Id::TerrainVS);
         const void* pixelShader = shaders.Bytecode(ShaderCache::Id::TerrainPS);
         const u32 pixelShaderSize = shaders.Size(ShaderCache::Id::TerrainPS);
+        // The scale references are a second pair of entry points in the same two files -
+        // same root signature, same t1, same b1 - so they cost two blobs and no new state.
+        const void* landmarkVertexShader = shaders.Bytecode(ShaderCache::Id::TerrainLandmarkVS);
+        const u32 landmarkVertexShaderSize = shaders.Size(ShaderCache::Id::TerrainLandmarkVS);
+        const void* landmarkPixelShader = shaders.Bytecode(ShaderCache::Id::TerrainLandmarkPS);
+        const u32 landmarkPixelShaderSize = shaders.Size(ShaderCache::Id::TerrainLandmarkPS);
         if ((vertexShader == nullptr) || (vertexShaderSize == 0) ||
-            (pixelShader == nullptr) || (pixelShaderSize == 0))
+            (pixelShader == nullptr) || (pixelShaderSize == 0) ||
+            (landmarkVertexShader == nullptr) || (landmarkVertexShaderSize == 0) ||
+            (landmarkPixelShader == nullptr) || (landmarkPixelShaderSize == 0))
         {
             m_LastResult = static_cast<long>(E_FAIL);
             return false;
@@ -342,11 +350,37 @@ namespace VZ
             return false;
         }
 
+        // The scale references: closed boxes, solid fill, depth-tested against the ground
+        // like everything else, and culled by neither face. A closed box drawn with back-face
+        // culling is the same picture from outside - and a hole from inside, which is where a
+        // camera walks when it reaches the foot of a 12 m tree - so the one place the terrain
+        // does not cull is the place where its winding is the least observable. Built here,
+        // with the other two, so the debug layer validates it on every run rather than on the
+        // first 'B' a human presses.
+        desc.VertexShaderBytecode = landmarkVertexShader;
+        desc.VertexShaderSize = landmarkVertexShaderSize;
+        desc.PixelShaderBytecode = landmarkPixelShader;
+        desc.PixelShaderSize = landmarkPixelShaderSize;
+        desc.CullMode = D3D12_CULL_MODE_NONE;
+        desc.Wireframe = false;
+        if (!m_LandmarkPipeline.Initialize(device, m_RootSignature.Get(), desc,
+                                           (debugName != nullptr) ? debugName
+                                                                  : L"VectorZero Terrain Landmarks PSO"))
+        {
+            m_LastResult = m_LandmarkPipeline.LastResult();
+            m_LandmarkPipeline.Shutdown();
+            m_Wireframe.Shutdown();
+            m_Solid.Shutdown();
+            m_RootSignature.Shutdown();
+            return false;
+        }
+
         return true;
     }
 
     void TerrainPass::Shutdown() noexcept
     {
+        m_LandmarkPipeline.Shutdown();
         m_Wireframe.Shutdown();
         m_Solid.Shutdown();
         m_RootSignature.Shutdown();
@@ -365,6 +399,8 @@ namespace VZ
         m_HeightmapTable = D3D12_GPU_DESCRIPTOR_HANDLE{};
         m_WireframeEnabled = false;
         m_Enabled = true;
+        m_LandmarksEnabled = false;
+        m_LandmarkCount = 0u;
         m_AutoLod = true;
         m_PinnedLod = 0u;
         m_BaseLodOffset = 0u;
@@ -378,9 +414,10 @@ namespace VZ
 
     // ---- the clipmap ------------------------------------------------------------
     //
-    // One way to fill the rectangle list: snap the camera to the 16 m grid, then walk the
-    // rings - the level `base` block, then eight rectangles for each of rings 1..7, drawn
-    // at level ring + base - and clip each rectangle to the field on its own grid. A
+    // One way to fill the rectangle list: snap the camera to 2 * the base level's cell
+    // (1 m on the ground), then walk the rings - the level `base` block, then eight
+    // rectangles for each of rings 1..8, drawn at level ring + base - and clip each
+    // rectangle to the field on its own grid. A
     // rectangle lost to the clip is simply not appended: the ring's square is the previous
     // ring's square plus its frame, so the parts of a frame that hang over the edge are
     // parts no other ring has either.
@@ -579,20 +616,28 @@ namespace VZ
 #endif
     }
 
-    void TerrainPass::AppendRect(const TerrainDetail::ClippedRect& clipped, u32 lod) noexcept
+    void TerrainPass::AppendRect(const TerrainDetail::ClippedRect& clipped, u32 ring, u32 lod) noexcept
     {
         if (!clipped.Valid) return;
         if (m_RectCount >= kMaxRectangles) return;
+
+        // The fade is a property of the ring, so it is computed once per rectangle here
+        // rather than per vertex in the shader: two numbers, both in metres of Chebyshev
+        // distance from the clipmap centre.
+        const TerrainDetail::MorphRamp ramp = TerrainDetail::RampForRing(ring, lod);
 
         Rect rect{};
         rect.OriginX = clipped.OriginX;
         rect.OriginZ = clipped.OriginZ;
         rect.CellSize = TerrainDetail::LodCellMetres(lod);
+        rect.MorphStartMetres = ramp.Start;
+        rect.MorphEndMetres = ramp.End;
         rect.QuadsX = clipped.QuadsX;
         rect.QuadsZ = clipped.QuadsZ;
         rect.VertexCount = clipped.QuadsX * clipped.QuadsZ * TerrainDetail::kVerticesPerQuad;
         rect.StitchMask = clipped.StitchMask;
         rect.Lod = lod;
+        rect.Ring = ring;
         m_Rects[m_RectCount] = rect;
         ++m_RectCount;
     }
@@ -648,29 +693,28 @@ namespace VZ
             m_CentreZ = 0.0f;
             m_CameraOverBlock = false;
             m_RectCount = 0u;
-            AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, 0u, 0.0f, 0.0f), 0u);
+            AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, 0u, 0.0f, 0.0f), 0u, 0u);
             for (u32 ring = 1u; ring < kLodCount; ++ring)
             {
                 for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
                 {
                     AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), ring, ring,
                                                        0.0f, 0.0f),
-                               ring);
+                               ring, ring);
                 }
             }
             RefreshCounters();
             return;
         }
 
-        // The centre: the camera snapped to the 16 m grid. Only X and Z take part - the
-        // ground is a height field, and the camera's height is the player's, not the
-        // terrain's. The 16 m grid is the cell of the three finest rings (2, 4 and 8 m are
-        // its divisors), so the block under the player and the two rings around it keep their
-        // vertices on shared lines; the coarser rings are cut to their own grids by ClipRect.
-        // It is also why the block only ever moves in 16 m steps while the camera walks
-        // freely, which is the whole "the ground does not swim" property.
-        m_CentreX = TerrainDetail::SnapCentre(cameraWorldPosition[0]);
-        m_CentreZ = TerrainDetail::SnapCentre(cameraWorldPosition[2]);
+        // The centre: the camera snapped to 2 * the base level's cell - 1 m on the ground,
+        // 2/4/8 m at the three altitude bases. Only X and Z take part - the ground is a
+        // height field, and the camera's height is the player's, not the terrain's. Two
+        // block cells is the smallest grid on which the block's own vertices stay put while
+        // the camera walks inside one, which is the whole "the ground does not swim"
+        // property; the coarser rings are cut to their own grids by ClipRect.
+        m_CentreX = TerrainDetail::SnapCentre(cameraWorldPosition[0], m_BaseLodOffset);
+        m_CentreZ = TerrainDetail::SnapCentre(cameraWorldPosition[2], m_BaseLodOffset);
 
         const f32 offsetX = cameraWorldPosition[0] - m_CentreX;
         const f32 offsetZ = cameraWorldPosition[2] - m_CentreZ;
@@ -690,7 +734,7 @@ namespace VZ
         // hugging the border instead of squares hanging off it.
         const u32 base = m_BaseLodOffset;
         AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, base, m_CentreX, m_CentreZ),
-                   base);
+                   0u, base);
         for (u32 ring = 1u; ring < kLodCount; ++ring)
         {
             const u32 lod = ring + base;
@@ -698,7 +742,7 @@ namespace VZ
             {
                 AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), ring, lod,
                                                    m_CentreX, m_CentreZ),
-                           lod);
+                           ring, lod);
             }
         }
 
@@ -779,6 +823,31 @@ namespace VZ
         frame->BaseColor[2] = kBaseColor[2];
         frame->BaseColor[3] = 1.0f;
 
+        frame->SunDirection[0] = kSunDirection[0];
+        frame->SunDirection[1] = kSunDirection[1];
+        frame->SunDirection[2] = kSunDirection[2];
+        frame->SunDirection[3] = 1.0f;
+
+        frame->SunColour[0] = kSunColour[0];
+        frame->SunColour[1] = kSunColour[1];
+        frame->SunColour[2] = kSunColour[2];
+        frame->SunColour[3] = 1.0f;
+
+        frame->AmbientSky[0] = kAmbientSky[0];
+        frame->AmbientSky[1] = kAmbientSky[1];
+        frame->AmbientSky[2] = kAmbientSky[2];
+        frame->AmbientSky[3] = 1.0f;
+
+        frame->AmbientGround[0] = kAmbientGround[0];
+        frame->AmbientGround[1] = kAmbientGround[1];
+        frame->AmbientGround[2] = kAmbientGround[2];
+        frame->AmbientGround[3] = 1.0f;
+
+        frame->HazeColour[0] = kHazeColour[0];
+        frame->HazeColour[1] = kHazeColour[1];
+        frame->HazeColour[2] = kHazeColour[2];
+        frame->HazeColour[3] = kHazeDensityPerMetre;
+
         // Nothing else to write: the ground's shape is not a frame constant any more. It is
         // the texture bound at root parameter [2], uploaded once at load.
     }
@@ -814,11 +883,11 @@ namespace VZ
         // mask. The CPU has already clipped it to the field, so the shader places the
         // cells it is told and nothing else.
         //
-        // b1 once, then one draw per rectangle with its own eight root constants. The
-        // frame block (matrices, camera, colour, wave) is shared by all of them, so it is
-        // bound outside the loop; everything that differs between rectangles is in b0.
-        // Fifty-seven draws is the most a frame can have: the block and seven rings - and in
-        // practice forty or fifty, because the field cuts the outer rings away.
+        // b1 once, then one draw per rectangle with its own twelve root constants. The
+        // frame block (matrices, camera, colour, the light, the haze) is shared by all of
+        // them, so it is bound outside the loop; everything that differs between rectangles
+        // is in b0. Sixty-five draws is the most a frame can have: the block and eight rings -
+        // and in practice forty to sixty, because the field cuts the outer rings away.
         commandList->SetGraphicsRootConstantBufferView(1, frameConstantsGpu);
 
         // [2] once: the height field. One descriptor out of the shared bindless heap, and
@@ -838,10 +907,149 @@ namespace VZ
             draw.OriginX = rect.OriginX;
             draw.OriginZ = rect.OriginZ;
             draw.StitchMask = rect.StitchMask;
+            draw.CentreX = m_CentreX;
+            draw.CentreZ = m_CentreZ;
+            draw.MorphStartMetres = rect.MorphStartMetres;
+            draw.MorphEndMetres = rect.MorphEndMetres;
 
             commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
             commandList->DrawInstanced(draw.VertexCount, 1u, 0u, 0u);
         }
+
+        // ---- the scale references ('B') --------------------------------------------
+        //
+        // The same root signature, the same b1, the same t1: only the pipeline state and
+        // the twelve DWORDs change meaning. One draw per landmark - a tree is two boxes
+        // (trunk and crown) in one 72-vertex draw, a block is one 36-vertex box - because
+        // the field yields 64 of them and a buffer would be more machinery than the thing
+        // it draws.
+        if (m_LandmarksEnabled && (m_LandmarkCount > 0u))
+        {
+            commandList->SetPipelineState(m_LandmarkPipeline.Get());
+            for (u32 index = 0u; index < m_LandmarkCount; ++index)
+            {
+                const Landmark& landmark = m_Landmarks[index];
+
+                LandmarkConstants box{};
+                box.CentreX = landmark.X;
+                box.CentreZ = landmark.Z;
+                box.GroundY = landmark.GroundY;
+                box.TrunkHeight = landmark.TrunkHeight;
+                box.CrownRadius = landmark.CrownRadius;
+                box.CrownHeight = landmark.CrownHeight;
+                box.BlockSide = landmark.BlockSide;
+                box.Kind = landmark.Kind;
+                box.VertexCount = (landmark.Kind == 0u) ? 72u : 36u;
+                box.FillMode = m_WireframeEnabled ? 1u : 0u;
+                box.Index = index;
+
+                commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &box, 0);
+                commandList->DrawInstanced(box.VertexCount, 1u, 0u, 0u);
+            }
+        }
         return true;
+    }
+
+    // ---- the scale references ---------------------------------------------------
+    //
+    // A 16 x 16 lattice over the field, jittered by a hash of the cell so the references
+    // do not read as a grid, walked in row-major order. Every site that is on land above
+    // 2 m and on ground with a gradient under 0.34 (about 19 degrees) is kept - 64 of the
+    // 256 - and the capacity is the size of the caller's array, not a target to thin down
+    // to, so there is no subset to disagree about. Trunk heights run 12..18 m in whole
+    // metres, crowns are 4 m across, and every fourth accepted reference is a 4 m block
+    // instead of a tree - so a picture with 'B' held on has both a vertical and a square
+    // reference at a known size in it.
+    f32 TerrainPass::SlopeAt(f32 x, f32 z) noexcept
+    {
+        const f64 step = 1.0;
+        const f32 left = SampleHeight(static_cast<f64>(x) - step, static_cast<f64>(z));
+        const f32 right = SampleHeight(static_cast<f64>(x) + step, static_cast<f64>(z));
+        const f32 back = SampleHeight(static_cast<f64>(x), static_cast<f64>(z) - step);
+        const f32 front = SampleHeight(static_cast<f64>(x), static_cast<f64>(z) + step);
+
+        const f32 gx = (right - left) * 0.5f;
+        const f32 gz = (front - back) * 0.5f;
+        const f32 gx2 = gx * gx;
+        const f32 gz2 = gz * gz;
+        const f32 sum = gx2 + gz2;
+        // sqrt without <cmath>: Newton from the larger term, three steps is exact enough
+        // for a 0..1 threshold and keeps this file free of a runtime library call.
+        if (sum <= 0.0f) return 0.0f;
+        f32 root = (gx2 > gz2) ? gx2 : gz2;
+        if (root <= 0.0f) return 0.0f;
+        root = 0.5f * (root + (sum / root));
+        root = 0.5f * (root + (sum / root));
+        root = 0.5f * (root + (sum / root));
+        return root;
+    }
+
+    u32 TerrainPass::CollectLandmarks(Landmark* out, u32 capacity) noexcept
+    {
+        if ((out == nullptr) || (capacity == 0u)) return 0u;
+
+        constexpr u32 kLattice = 16u;
+        const f32 spacing = kTerrainMetres / static_cast<f32>(kLattice);
+
+        u32 count = 0u;
+        for (u32 row = 0u; (row < kLattice) && (count < capacity); ++row)
+        {
+            for (u32 column = 0u; (column < kLattice) && (count < capacity); ++column)
+            {
+                // The jitter is a hash of the cell index, not a random number: the same
+                // lattice comes out of every run and of the test, which is what lets
+                // --terrain-lod-test prove where the references stand.
+                u32 hash = ((row * 0x9E3779B1u) ^ (column * 0x85EBCA77u)) + 0x27D4EB2Fu;
+                hash ^= hash >> 15;
+                hash *= 0x2545F491u;
+                hash ^= hash >> 13;
+
+                const f32 jitterX = (static_cast<f32>(hash & 0xFFu) * (1.0f / 255.0f)) - 0.5f;
+                const f32 jitterZ =
+                    (static_cast<f32>((hash >> 8) & 0xFFu) * (1.0f / 255.0f)) - 0.5f;
+
+                const f32 x = (-kHalfExtent) + ((static_cast<f32>(column) + 0.5f) * spacing) +
+                              (jitterX * spacing * 0.5f);
+                const f32 z = (-kHalfExtent) + ((static_cast<f32>(row) + 0.5f) * spacing) +
+                              (jitterZ * spacing * 0.5f);
+
+                if ((x <= -kHalfExtent) || (x >= kHalfExtent) ||
+                    (z <= -kHalfExtent) || (z >= kHalfExtent))
+                {
+                    continue;
+                }
+
+                const f32 ground = SampleHeight(static_cast<f64>(x), static_cast<f64>(z));
+                if (!(ground > kLandmarkMinGroundMetres)) continue;      // sea, shelf, lagoon
+                if (SlopeAt(x, z) > kLandmarkMaxSlope) continue;         // a cliff, not a site
+
+                Landmark landmark{};
+                landmark.X = x;
+                landmark.Z = z;
+                landmark.GroundY = ground;
+                landmark.Kind = (((hash >> 16) % 4u) == 0u) ? 1u : 0u;
+                if (landmark.Kind == 0u)
+                {
+                    // 12, 13, ... 18 m: a whole number of metres per tree, so a row of them
+                    // reads as "about this tall" against the terrain behind it.
+                    const f32 metres = static_cast<f32>((hash >> 20) % 7u);
+                    landmark.TrunkHeight = kLandmarkMinTrunkMetres + metres;
+                    landmark.CrownRadius = kLandmarkCrownMetres * 0.5f;
+                    landmark.CrownHeight = kLandmarkCrownMetres;
+                    landmark.BlockSide = 0.35f;                          // the trunk's half-width
+                }
+                else
+                {
+                    landmark.TrunkHeight = kLandmarkBlockMetres;
+                    landmark.CrownRadius = 0.0f;
+                    landmark.CrownHeight = 0.0f;
+                    landmark.BlockSide = kLandmarkBlockMetres * 0.5f;
+                }
+
+                out[count] = landmark;
+                ++count;
+            }
+        }
+        return count;
     }
 }
