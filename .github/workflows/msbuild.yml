@@ -1534,10 +1534,10 @@ jobs:
           $culledRects = [int]$match.Groups[3].Value
           $culledTriangles = [int]$match.Groups[4].Value
           if ($listRects -ne $rects) {
-            Stop-WithTrace "$what culled a $listRects-rectangle list, expected $rects" $trace
+            Stop-WithTrace "$what culled a list of $listRects rectangles, expected $rects" $trace
           }
           if (($drawnRects + $culledRects) -ne $listRects) {
-            Stop-WithTrace "$what: $drawnRects drawn and $culledRects culled do not add up to the $listRects-rectangle list" $trace
+            Stop-WithTrace "${what}: $drawnRects drawn and $culledRects culled do not add up to the list of $listRects rectangles" $trace
           }
           if (($culledRects * 100) -lt ($listRects * $minPercent)) {
             Stop-WithTrace "$what culled only $culledRects of $listRects rectangles - fewer than the $minPercent% the frustum test exists for" $trace
