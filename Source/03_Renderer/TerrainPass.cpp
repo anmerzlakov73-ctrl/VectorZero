@@ -34,7 +34,7 @@ namespace VZ
         // The world height field.
         //
         // One buffer, one lifetime: LoadHeightmap() fills it from the cooked blob (or from
-        // the base field when there is no blob), the upload sends exactly these bytes to
+        // the generator when there is no blob), the upload sends exactly these bytes to
         // the GPU, and SampleHeight() reads them back with the same bilinear, clamped
         // filter the shader's sampler applies. There is no second copy of the ground
         // anywhere in the process, which is what keeps "the camera 2 m above the surface"
@@ -42,7 +42,7 @@ namespace VZ
         //
         // File-scope rather than a member because SampleHeight is static: the grid belongs
         // to the process, not to one pass, and --terrain-lod-test builds three passes on
-        // the stack - a 1 MiB member would be a 1 MiB stack frame per pass.
+        // the stack - a 16 MiB member would be a 16 MiB stack frame per pass.
         // -----------------------------------------------------------------------
         constexpr u32 kHeightSide = HeightField::kSide;
         constexpr u32 kHeightTexels = kHeightSide * kHeightSide;
@@ -67,9 +67,10 @@ namespace VZ
             s_HeightMax = maximum;
         }
 
-        // The base field, sampled onto the grid in the header's orientation: row 0 at
-        // z = -128, x fastest. Same loop, same numbers as the cooker's fallback, so a
-        // runtime with no cooked assets draws the ground a cooked run would have drawn.
+        // The archipelago, sampled onto the grid in the header's orientation: row 0 at
+        // z = -2048, x fastest. Same loop, same numbers as the cooker's fallback, so a
+        // runtime with no cooked assets draws the ground a cooked run would have drawn -
+        // and it is the same inline generator, not a second copy of it.
         void FillBaseField() noexcept
         {
             for (u32 row = 0u; row < kHeightSide; ++row)
@@ -80,7 +81,7 @@ namespace VZ
                 {
                     const f32 x = -HeightField::kHalfMetres +
                                   ((static_cast<f32>(column) + 0.5f) * HeightField::kTexelMetres);
-                    s_Heights[(row * kHeightSide) + column] = HeightField::BaseMetres(x, z);
+                    s_Heights[(row * kHeightSide) + column] = HeightField::ArchipelagoMetres(x, z);
                 }
             }
 
@@ -138,9 +139,9 @@ namespace VZ
             UINT64 rowBytes = 0ull;
             device->GetCopyableFootprints(&desc, 0u, 1u, 0ull, &footprint, &rowCount, &rowBytes, &totalBytes);
 
-            // 512 x 512 R32_FLOAT with a 256-byte-aligned row pitch comes back as exactly
-            // one row of the cooked file, so the payload is one memcpy and the same bytes
-            // the CPU samples are the bytes the GPU sees.
+            // 2048 x 2048 R32_FLOAT (8 192 bytes a row, 256-byte aligned) comes back as
+            // exactly one row per row of the cooked file, so the payload is one memcpy and
+            // the same bytes the CPU samples are the bytes the GPU sees.
             if ((totalBytes == 0ull) || (rowCount != kHeightSide) ||
                 (rowBytes != (static_cast<UINT64>(kHeightSide) * HeightField::kTexelBytes)))
             {
@@ -366,6 +367,7 @@ namespace VZ
         m_Enabled = true;
         m_AutoLod = true;
         m_PinnedLod = 0u;
+        m_BaseLodOffset = 0u;
         m_RectCount = 0u;
         m_CentreX = 0.0f;
         m_CentreZ = 0.0f;
@@ -376,57 +378,25 @@ namespace VZ
 
     // ---- the clipmap ------------------------------------------------------------
     //
-    // Two ways to fill the rectangle list, and nothing else in the pass:
+    // One way to fill the rectangle list: snap the camera to the 16 m grid, then walk the
+    // rings - the level `base` block, then eight rectangles for each of rings 1..7, drawn
+    // at level ring + base - and clip each rectangle to the field on its own grid. A
+    // rectangle lost to the clip is simply not appended: the ring's square is the previous
+    // ring's square plus its frame, so the parts of a frame that hang over the edge are
+    // parts no other ring has either.
     //
-    //   1. auto (the default): snap the camera to the 16 m grid, then walk the rings -
-    //      the LOD 0 block, then eight rectangles for each of rings 1..3 - and clip each
-    //      rectangle to the field. A rectangle lost to the clip is simply not appended:
-    //      the ring's square is the previous ring's square plus its frame, so the parts
-    //      of a frame that hang over the edge are parts no other ring has either;
-    //   2. pinned ('1'..'4'): one rectangle over the whole field at one level, which is
-    //      what the four grids look like in isolation and what the CI measures.
-    //
-    // The seam bits are decided per rectangle by the ring it belongs to (see RingRect),
-    // and then cleared by the clip where the edge it names is the field border rather
-    // than another ring's edge. There is no neighbour search left anywhere: the ring
-    // structure *is* the neighbour information.
+    // `base` is the altitude bias in auto mode and the pinned level ('1'..'4') otherwise.
+    // There is no second code path for pinned mode any more: pinning a base level is a
+    // number in the same loop, which is why a pinned frame still has seams, rings and a
+    // centre - and why the trace's level map means the same thing in both modes.
     bool TerrainPass::SetLod(u32 lod) noexcept
     {
-        if (lod >= kLodCount) return false;
+        if (lod > TerrainDetail::kMaxAltitudeOffset) return false;
 
         m_AutoLod = false;
         m_PinnedLod = lod;
-        ApplyPinnedLevel();
+        m_BaseLodOffset = lod;      // in force from now on; the next frame rebuilds
         return true;
-    }
-
-    void TerrainPass::ApplyPinnedLevel() noexcept
-    {
-        m_RectCount = 0u;
-
-        const f32 cell = TerrainDetail::LodCellMetres(m_PinnedLod);
-        const u32 quads = TerrainDetail::UniformQuadsPerSide(m_PinnedLod);
-
-        Rect rect{};
-        rect.OriginX = -kHalfExtent;
-        rect.OriginZ = -kHalfExtent;
-        rect.CellSize = cell;
-        rect.QuadsX = quads;
-        rect.QuadsZ = quads;
-        rect.VertexCount = quads * quads * TerrainDetail::kVerticesPerQuad;
-        // A uniform grid has no seam inside it and nothing outside it: every edge of the
-        // one rectangle is the edge of the ground.
-        rect.StitchMask = 0u;
-        rect.Lod = m_PinnedLod;
-        m_Rects[0] = rect;
-        m_RectCount = 1u;
-
-        // Pinned mode has no rings, so the centre it reports is the field's, and the
-        // camera is inside the block whenever it is on the ground at all.
-        m_CentreX = 0.0f;
-        m_CentreZ = 0.0f;
-        m_CameraOverBlock = true;
-        RefreshCounters();
     }
 
     // ---- the world height field, on the CPU -------------------------------------
@@ -470,7 +440,7 @@ namespace VZ
         if ((GetFileSizeEx(file, &size) == FALSE) ||
             (size.QuadPart != static_cast<LONGLONG>(HeightField::kBlobBytes)))
         {
-            problem = L"the cooked height map is not the size of a 512x512 field";
+            problem = L"the cooked height map is not the size of a 2048x2048 field";
         }
         else if ((ReadFully(file, &header, static_cast<u64>(sizeof(header))) == false))
         {
@@ -479,7 +449,7 @@ namespace VZ
         else if ((header.Magic != HeightField::kMagic) || (header.Version != HeightField::kVersion) ||
                  (header.Side != HeightField::kSide) || (header.Format != HeightField::kFormatR32Float))
         {
-            problem = L"the cooked height map is not a 512x512 R32_FLOAT field";
+            problem = L"the cooked height map is not a 2048x2048 R32_FLOAT field";
         }
         else if (ReadFully(file, s_Heights, HeightField::kPayloadBytes) == false)
         {
@@ -663,17 +633,11 @@ namespace VZ
             m_AltitudeMetres = 0.0f;
         }
 
-        // Pinned levels ('1'..'4', and the whole CI sweep through them) are an explicit
-        // statement about the whole field, so they ignore the bias - the altitude is still
-        // reported, and the offset it would have chosen is simply not applied.
-        m_BaseLodOffset = m_AutoLod ? TerrainDetail::LodOffsetForAltitude(m_AltitudeMetres) : 0u;
-
-        if (!m_AutoLod)
-        {
-            // Pinned: one uniform grid over the field, no rings.
-            ApplyPinnedLevel();
-            return;
-        }
+        // The base level: the altitude's in auto mode, the pinned one otherwise. Pinned
+        // levels ignore the bias - the altitude is still measured and reported, and the
+        // offset it would have chosen is simply not applied.
+        m_BaseLodOffset = m_AutoLod ? TerrainDetail::LodOffsetForAltitude(m_AltitudeMetres)
+                                    : m_PinnedLod;
 
         if (cameraWorldPosition == nullptr)
         {
@@ -700,9 +664,10 @@ namespace VZ
 
         // The centre: the camera snapped to the 16 m grid. Only X and Z take part - the
         // ground is a height field, and the camera's height is the player's, not the
-        // terrain's. The 16 m grid is the coarsest cell, and a multiple of every finer
-        // one, so all four rings keep their vertices on shared lines; it is also why the
-        // block under the player only ever moves in 16 m steps while the camera walks
+        // terrain's. The 16 m grid is the cell of the three finest rings (2, 4 and 8 m are
+        // its divisors), so the block under the player and the two rings around it keep their
+        // vertices on shared lines; the coarser rings are cut to their own grids by ClipRect.
+        // It is also why the block only ever moves in 16 m steps while the camera walks
         // freely, which is the whole "the ground does not swim" property.
         m_CentreX = TerrainDetail::SnapCentre(cameraWorldPosition[0]);
         m_CentreZ = TerrainDetail::SnapCentre(cameraWorldPosition[2]);
@@ -718,11 +683,11 @@ namespace VZ
 
         m_RectCount = 0u;
 
-        // The block, then the rings around it - ring i drawn at level i + offset, so the
-        // whole stack shifts and adjacent rings stay exactly 2:1. Each rectangle is clipped
-        // to the field before it is kept, so nothing outside [-128, +128] is ever drawn and
-        // the shader never has to clamp; at high offsets that is what removes the outer
-        // rings entirely (their squares start beyond the field).
+        // The block, then the rings around it - ring i drawn at level i + base, so the whole
+        // stack shifts and adjacent rings stay exactly 2:1. Each rectangle is clipped to the
+        // field before it is kept, so nothing outside [-2048, +2048] is ever drawn and the
+        // shader never has to clamp; the clip is what turns the outer rings into frames
+        // hugging the border instead of squares hanging off it.
         const u32 base = m_BaseLodOffset;
         AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, base, m_CentreX, m_CentreZ),
                    base);
@@ -778,14 +743,10 @@ namespace VZ
 
     u32 TerrainPass::LevelAt(f32 x, f32 z) const noexcept
     {
-        // Pinned first, and it is not a convenience: ApplyPinnedLevel parks the centre at the
-        // origin because there are no rings to place, so the ring rule would answer 0 for the
-        // middle of the field at every pinned level - a level nothing is drawn at. The map the
-        // trace prints and the level the draw uses have to be the same question.
-        if (!m_AutoLod) return m_PinnedLod;
-        // The ring the point falls, plus the bias the rings were built with: with the
+        // The ring the point falls in, plus the base the rings were built with: with the
         // altitude at 40 m the block under the camera is ring 0 drawn at level 1, and the
-        // map has to say 1 - it is the level the draw uses, not the ring's index.
+        // map has to say 1 - it is the level the draw uses, not the ring's index. Pinned
+        // mode is the same question with a different base, so there is one rule, not two.
         return TerrainDetail::LevelCovering(x, z, m_CentreX, m_CentreZ, m_BaseLodOffset) +
                m_BaseLodOffset;
     }
@@ -856,7 +817,8 @@ namespace VZ
         // b1 once, then one draw per rectangle with its own eight root constants. The
         // frame block (matrices, camera, colour, wave) is shared by all of them, so it is
         // bound outside the loop; everything that differs between rectangles is in b0.
-        // Twenty-five draws is the most a frame can have: the block and three rings.
+        // Fifty-seven draws is the most a frame can have: the block and seven rings - and in
+        // practice forty or fifty, because the field cuts the outer rings away.
         commandList->SetGraphicsRootConstantBufferView(1, frameConstantsGpu);
 
         // [2] once: the height field. One descriptor out of the shared bindless heap, and

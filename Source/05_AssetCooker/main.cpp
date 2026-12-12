@@ -42,11 +42,11 @@ using u64 = std::uint64_t;
 // with. The culling pass reads that file and nothing else, so the cluster split is
 // a build artifact: change the mesh or the clustering, re-run the cooker.
 //
-// And it bakes the ground: a 512 x 512 R32_FLOAT height map over the 256 m the
+// And it bakes the ground: a 2048 x 2048 R32_FLOAT height map over the 4 096 m the
 // clipmap draws, written to <cookedDir>/../Terrain/world.heightmap.bin. The source
 // is a user heightmap in <shadersDir>/../Terrain/heightmap.f32 (metres),
 // heightmap.r16 or heightmap.raw (unsigned 16-bit, 0..65535 spanning -32..+32 m) -
-// or, when there is none, the gentle base field the terrain has always had. The
+// or, when there is none, the generated archipelago the terrain draws by default. The
 // runtime uploads the blob as a texture and Terrain.vs.hlsl samples it; see
 // 01_Core/Math/HeightField.h for the grid and the header.
 //
@@ -772,26 +772,27 @@ namespace
     // <cookedDir>   ...\Assets\Cooked\Shaders  -> writes ...\Assets\Cooked\Terrain\
     //                                                    world.heightmap.bin
     //
-    // One 512 x 512 R32_FLOAT height map over the 256 m the clipmap draws, in the layout
-    // 01_Core/Math/HeightField.h defines: a 32-byte header and then the texels, row 0 at
-    // z = -128, x fastest. The runtime uploads it as a texture and its vertex shader
-    // samples it, so the file *is* the ground - there is no second description of it
-    // anywhere.
+    // One 2048 x 2048 R32_FLOAT height map over the 4 096 m the clipmap draws, in the
+    // layout 01_Core/Math/HeightField.h defines: a 32-byte header and then the texels,
+    // row 0 at z = -2048, x fastest. The runtime uploads it as a texture and its vertex
+    // shader samples it, so the file *is* the ground - there is no second description of
+    // it anywhere.
     //
     // The source is the first of these that exists:
     //
-    //   heightmap.f32   512*512 little-endian floats, already in metres
-    //   heightmap.r16   512*512 unsigned 16-bit samples, 0..65535 spanning -32..+32 m
+    //   heightmap.f32   2048*2048 little-endian floats, already in metres (16 MiB)
+    //   heightmap.r16   2048*2048 unsigned 16-bit samples, 0..65535 spanning -32..+32 m
     //   heightmap.raw   the same samples under the name tools usually give them
     //
-    // and the base field (HeightField::BaseMetres) when none of them is there: the gentle
-    // 5 m relief the terrain has always been drawn with, so a fresh checkout has ground to
-    // sample instead of a plane at y = 0. Nothing here generates a world - no islands, no
-    // coastline, no noise octaves; a user heightmap replaces the base field wholesale.
+    // and the archipelago (HeightField::ArchipelagoMetres) when none of them is there: the
+    // deterministic 4 km tropical world the terrain is drawn in - four macro islands of
+    // 1-2 km, islets, terraced plateaus, ridged volcanic centres, lagoons and straits. The
+    // generator is one inline function of (x, z) in the shared header, so the runtime's
+    // fallback and this bake cannot disagree about the shape of the ground.
     //
     // A source file that exists with the wrong size is a *failure*, not a fallback. A
     // heightmap someone dropped in and believes is being used must never be silently
-    // replaced by the base field - that is a bug report nobody can reproduce.
+    // replaced by the generator - that is a bug report nobody can reproduce.
     i32 CookWorldHeightmap(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory) noexcept
     {
         using namespace VZ::HeightField;
@@ -808,7 +809,7 @@ namespace
             return 4;
         }
 
-        // The field itself, in a static buffer: 1 MiB of a fixed size, in a one-shot
+        // The field itself, in a static buffer: 16 MiB of a fixed size, in a one-shot
         // process that has no reason to allocate it.
         static f32 heights[kSide * kSide] = {};
 
@@ -825,7 +826,7 @@ namespace
             { L"heightmap.raw", "heightmap.raw", true  },
         };
 
-        const char* provenance = "the base field";
+        const char* provenance = "the archipelago";
         bool found = false;
 
         for (i32 index = 0; (index < 3) && !found; ++index)
@@ -894,7 +895,7 @@ namespace
                 for (u32 column = 0; column < kSide; ++column)
                 {
                     const f32 x = -kHalfMetres + ((static_cast<f32>(column) + 0.5f) * kTexelMetres);
-                    heights[(row * kSide) + column] = BaseMetres(x, z);
+                    heights[(row * kSide) + column] = ArchipelagoMetres(x, z);
                 }
             }
         }
@@ -953,7 +954,7 @@ namespace
         AppendNumber(out, end, static_cast<i64>(kSide));
         AppendText(out, end, "x");
         AppendNumber(out, end, static_cast<i64>(kSide));
-        AppendText(out, end, " R32_FLOAT, 0.5 m texels over 256 m, from ");
+        AppendText(out, end, " R32_FLOAT, 2 m texels over 4096 m, from ");
         AppendText(out, end, provenance);
         AppendText(out, end, ", range ");
         AppendNumber(out, end, static_cast<i64>(minMetres * 100.0f));

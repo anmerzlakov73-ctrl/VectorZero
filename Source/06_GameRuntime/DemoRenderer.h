@@ -150,6 +150,13 @@ namespace VZ
         {
             return m_Scene.TerrainLevelGrid(buffer, capacity);
         }
+
+        // The same map over the camera's own window: 8 x 8 blocks of 32 m around the snapped
+        // centre, where the answer is the finest ring rather than the coarsest.
+        VZ::u32 TerrainNearGrid(wchar_t* buffer, VZ::u32 capacity) const noexcept
+        {
+            return m_Scene.TerrainNearGrid(buffer, capacity);
+        }
         VZ::u32 TerrainTriangleCount() const noexcept { return m_Scene.TerrainTriangleCount(); }
         VZ::u32 TerrainSummary(wchar_t* buffer, VZ::u32 capacity) const noexcept
         {
