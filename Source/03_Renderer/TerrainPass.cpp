@@ -621,11 +621,13 @@ namespace VZ
         if (!clipped.Valid) return;
         if (m_RectCount >= kMaxRectangles) return;
 
-        // The fade is a property of the ring, so it is computed once per rectangle here
-        // rather than per vertex in the shader: two numbers, both in metres of Chebyshev
-        // distance from *this ring's* centre - the centre the ramp is measured from, and the
-        // one the rectangle list was built around.
-        const TerrainDetail::MorphRamp ramp = TerrainDetail::RampForRing(ring, lod);
+        // The ramp is a property of the level, so it is computed once per rectangle here
+        // rather than per vertex in the shader: two distances, both in metres of Chebyshev
+        // distance from the *live camera* - 14 and 2 of the ring's own cells inside its outer
+        // edge. The camera itself goes into the same block at Record() time, so a rectangle
+        // can never be morphed with respect to a viewpoint other than the one it is drawn
+        // from.
+        const TerrainDetail::MorphRamp ramp = TerrainDetail::RampForRing(lod);
 
         Rect rect{};
         rect.OriginX = clipped.OriginX;
@@ -922,9 +924,9 @@ namespace VZ
         commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         // A rectangle is exactly its root constants: origin, grid, cell size, stitch mask,
-        // its ring's centre and where its first cell sits in that ring's grid. The CPU has
-        // already clipped it to the field, so the shader places the cells it is told and
-        // nothing else.
+        // the camera its ramp is measured from and where its first cell sits in the ring's
+        // grid. The CPU has already clipped it to the field, so the shader places the cells
+        // it is told and nothing else.
         //
         // b1 once, then one draw per rectangle with its own fourteen root constants. The
         // frame block (matrices, camera, colour, the light, the haze) is shared by all of
@@ -950,10 +952,12 @@ namespace VZ
             draw.OriginX = rect.OriginX;
             draw.OriginZ = rect.OriginZ;
             draw.StitchMask = rect.StitchMask;
-            // This rectangle's own ring centre: the ramp is measured from it, and the ring
-            // will only ever jump by a whole 2 * cell of its own grid around that point.
-            draw.CentreX = m_RingCentreX[rect.Ring];
-            draw.CentreZ = m_RingCentreZ[rect.Ring];
+            // The camera this frame's rectangles were built from, not the ring's snapped
+            // centre: the ramp has to follow the player at frame rate. A centre that stands
+            // still for a whole 2 * cell and then jumps would give a ramp that stands still
+            // and then jumps, which is exactly the pop the morph exists to remove.
+            draw.CameraWorldX = m_LodCamera[0];
+            draw.CameraWorldZ = m_LodCamera[2];
             draw.MorphStartMetres = rect.MorphStartMetres;
             draw.MorphEndMetres = rect.MorphEndMetres;
             draw.CellOffsetX = rect.CellOffsetX;

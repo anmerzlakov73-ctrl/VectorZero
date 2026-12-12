@@ -837,6 +837,7 @@ namespace
         VZ::u32 badRingGrid = 0u;
         VZ::u32 badHole = 0u;
         VZ::u32 badRectLattice = 0u;
+        VZ::u32 rampMisses = 0u;
         VZ::u32 farthestHole = 0u;
         VZ::f32 lastRingX[VZ::TerrainPass::kLodCount] = {};
         VZ::f32 lastRingZ[VZ::TerrainPass::kLodCount] = {};
@@ -930,6 +931,46 @@ namespace
                     (latticeZ != static_cast<VZ::f32>(static_cast<int>(latticeZ)))) ++badRectLattice;
                 if ((rect.CellOffsetX != static_cast<VZ::i32>(latticeX)) ||
                     (rect.CellOffsetZ != static_cast<VZ::i32>(latticeZ))) ++badRectLattice;
+
+                // The ramp, measured the way the shader measures it: from the camera, over
+                // this rectangle's four corners. A corner on the ring's outer edge has to be
+                // past the end of the ramp (so the edge is fully morphed and meets the
+                // neighbour's surface exactly), and a corner on the hole's edge has to be
+                // before its start (so the ring hands the finer ring its exact height).
+                // Between the two the ramp is free to slide - that sliding is the whole
+                // point of measuring from the camera - so these are the two properties of it
+                // that can be checked, and the two a wrong ramp breaks.
+                const VZ::f32 half = VZ::TerrainDetail::RingHalfMetres(rect.Lod);
+                const VZ::f32 holeHalf = half * 0.5f;
+                const VZ::f32 farX = rect.OriginX + (static_cast<VZ::f32>(rect.QuadsX) * rect.CellSize);
+                const VZ::f32 farZ = rect.OriginZ + (static_cast<VZ::f32>(rect.QuadsZ) * rect.CellSize);
+                const VZ::f32 cornerX[4] = { rect.OriginX, farX, rect.OriginX, farX };
+                const VZ::f32 cornerZ[4] = { rect.OriginZ, rect.OriginZ, farZ, farZ };
+                const VZ::f32 ringX = terrain.RingCentreX(rect.Ring);
+                const VZ::f32 ringZ = terrain.RingCentreZ(rect.Ring);
+                const VZ::u32 parent = (rect.Ring > 0u) ? (rect.Ring - 1u) : 0u;
+                const VZ::f32 holeX = terrain.RingCentreX(parent);
+                const VZ::f32 holeZ = terrain.RingCentreZ(parent);
+                for (VZ::u32 corner = 0u; corner < 4u; ++corner)
+                {
+                    const VZ::f32 spanX = VZ::TerrainDetail::Abs(cornerX[corner] - ringX);
+                    const VZ::f32 spanZ = VZ::TerrainDetail::Abs(cornerZ[corner] - ringZ);
+                    const VZ::f32 fromCentre = (spanX > spanZ) ? spanX : spanZ;
+                    const VZ::f32 toCameraX = VZ::TerrainDetail::Abs(cornerX[corner] - x);
+                    const VZ::f32 toCameraZ = VZ::TerrainDetail::Abs(cornerZ[corner] - z);
+                    const VZ::f32 toCamera = (toCameraX > toCameraZ) ? toCameraX : toCameraZ;
+                    if ((fromCentre >= (half - 0.001f)) &&
+                        (toCamera < (rect.MorphEndMetres - 0.001f))) ++rampMisses;
+                    if (rect.Ring == 0u) continue;   // the block has no hole to hand anything to
+                    const VZ::f32 toHoleX = VZ::TerrainDetail::Abs(cornerX[corner] - holeX);
+                    const VZ::f32 toHoleZ = VZ::TerrainDetail::Abs(cornerZ[corner] - holeZ);
+                    const VZ::f32 toHole = (toHoleX > toHoleZ) ? toHoleX : toHoleZ;
+                    // Equality, not a bound: the hole's edge is the corners exactly one
+                    // half-width from the parent's centre. Anything farther out is on the
+                    // ring's outer edge and has already been asked the other question.
+                    if ((toHole >= (holeHalf - 0.001f)) && (toHole <= (holeHalf + 0.001f)) &&
+                        (toCamera > (rect.MorphStartMetres + 0.001f))) ++rampMisses;
+                }
             }
 
             for (VZ::u32 probe = 0; probe < 9u; ++probe)
@@ -944,7 +985,7 @@ namespace
         }
 
         const VZ::u32 failures = leftBlock + wrongLevel + badCentre + coverageMisses +
-                                 badRingGrid + badHole + badRectLattice;
+                                 badRingGrid + badHole + badRectLattice + rampMisses;
         wchar_t line[384] = {};
         VZ::u32 length = 0;
         AppendText(line, 384, length, L"terrain-lod-test: walk - ");
@@ -977,7 +1018,9 @@ namespace
         AppendUnsigned(line, 384, length, farthestHole);
         AppendText(line, 384, length, L" cell hole offset at most, ");
         AppendUnsigned(line, 384, length, badRingGrid + badHole + badRectLattice);
-        AppendText(line, 384, length, L" ring violation(s)");
+        AppendText(line, 384, length, L" ring violation(s), ");
+        AppendUnsigned(line, 384, length, rampMisses);
+        AppendText(line, 384, length, L" edge ramp miss(es)");
         AppendText(line, 384, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
