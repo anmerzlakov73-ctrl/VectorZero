@@ -4,16 +4,19 @@
 #include <cstddef>
 #include <d3d12.h>
 
+#include "02_RHI/BindlessHeap.h"
 #include "02_RHI/PipelineState.h"
 #include "02_RHI/RootSignature.h"
 #include "03_Renderer/ShaderCache.h"
+#include "01_Core/Math/HeightField.h"
 
 //
 // TerrainPass.h - the terrain: concentric clipmap rings, stitched without a single
 // T-junction, one flat colour, two PSOs.
 //
-// What it is: 256 m x 256 m of ground centred on the world origin, displaced by an
-// analytic wave, drawn in a single flat colour - and the same geometry drawn as a
+// What it is: 256 m x 256 m of ground centred on the world origin, displaced by the
+// cooked world height field (a 512 x 512 R32_FLOAT texture the asset cooker bakes, sampled
+// once per vertex), drawn in a single flat colour - and the same geometry drawn as a
 // wireframe when the user presses 'G'. The ground is not a grid of patches any more; it
 // is four concentric square rings around the camera (geometry clipmaps):
 //
@@ -59,9 +62,12 @@
 //
 // Binding model: b0 root constants (the rectangle, so the shader places exactly the
 // cells the CPU counted) and b1 root CBV (the matrices, ring-allocated per frame by the
-// caller). No descriptor table, no root SRV: the same root signature works in both
-// binding modes, which is what makes one blob pair enough for the direct heap path and
-// the portable table path alike.
+// caller), plus - the one addition the height field brought - a single-descriptor SRV
+// table at t1 and a static linear CLAMP sampler at s0 (root parameter [2]). It is a
+// table, not a heap slot, on purpose: the terrain's vertex shader is one vs_6_0 blob used
+// by both binding modes, so it cannot name ResourceDescriptorHeap[], and a table it can
+// name works in either mode. Everything else about the signature is shared with the mesh
+// pass, which is what keeps the terrain from acquiring a binding layout of its own.
 //
 // Winding, checked at compile time: the six vertices of a quad are submitted as
 // A C B | B C D with A = (0,0), B = (1,0), C = (0,1), D = (1,1) in grid space.
@@ -420,36 +426,51 @@ namespace VZ
         };
 
         // b1: written into the upload ring by the caller every frame.
+        //
+        // The wave parameters that used to describe the height field here are gone: the
+        // ground's shape is a texture now, bound once per draw through root parameter [2]
+        // rather than passed as four numbers every frame.
         struct FrameConstants
         {
             f32 ViewProjection[16];     // camera at the origin (RenderCamera::ViewProjection)
             f32 CameraPosition[4];      // absolute world position, w = 1
             f32 BaseColor[4];           // the one colour the ground is drawn in
-            f32 WaveParams[4];          // amplitude, frequency x, frequency z, diagonal
         };
 
-        static_assert(sizeof(FrameConstants) == (64u + 16u + 16u + 16u),
+        static_assert(sizeof(FrameConstants) == (64u + 16u + 16u),
                       "FrameConstants must match TerrainFrame in Terrain.vs.hlsl");
 
         // The ground's colour: matte olive, dark enough that the cube palette still
         // reads against it and bright enough to be obvious against the clear colour.
         static constexpr f32 kBaseColor[3] = { 0.30f, 0.34f, 0.21f };
 
-        // Gentle hills. The wave lengths are ~110-150 m, i.e. far longer than the 2 m cell,
-        // so the grid samples a shape rather than a moire pattern; the amplitude is big
-        // enough to read as relief and small enough that no hill reaches eye level.
-        static constexpr f32 kAmplitude = 5.0f;
-        static constexpr f32 kFrequencyX = 0.055f;      // 2*pi/0.055 ~ 114 m
-        static constexpr f32 kFrequencyZ = 0.043f;      // 2*pi/0.043 ~ 146 m
-        static constexpr f32 kDiagonalAmplitude = 1.2f;
+        // ---- the height field, on the CPU -------------------------------------
+        //
+        // The grid is 01_Core/Math/HeightField.h: 512 x 512 R32_FLOAT over the same 256 m
+        // the rings cover, baked by 05_AssetCooker. The CPU keeps a copy of exactly the
+        // bytes that were uploaded (LoadHeightmap() reads them, the upload sends the same
+        // buffer), so this is not a second description of the ground - it is the same one:
+        //
+        //   * bilinear, CLAMP, at the same texel centres the GPU's linear sampler uses,
+        //     which is what makes a camera placed 2 m above SampleHeight() actually stand
+        //     2 m above the ground the vertex shader draws;
+        //   * static, because the field is a property of the process and not of one pass:
+        //     --terrain-lod-test builds TerrainPass on the stack, three times over, and a
+        //     1 MiB member would be a 1 MiB stack frame per pass.
+        //
+        // Before any pass has loaded a file this returns the base field the cooker bakes,
+        // so the tests get a sensible ground on a machine with no cooked assets at all.
+        static f32 SampleHeight(f64 x, f64 z) noexcept;
 
-        // The shader's TerrainHeight(), term for term (see Terrain.vs.hlsl). The rings only
-        // need the xz extents, so nothing in the level decision uses this any more - but
-        // --terrain-lod-test places every camera 2 m above the surface with it, which is the
-        // one way a test can stand on the ground it is reasoning about instead of on a plane
-        // at y = 0, and two callers of one formula is what keeps those numbers describing the
-        // surface the shader draws.
-        static f32 TerrainHeightAt(f32 x, f32 z) noexcept;
+        // Reads a cooked world.heightmap.bin into that grid. False (with the reason in
+        // LastHeightmapProblem()) when the file is missing, truncated, or not this format;
+        // the grid then holds the base field, so a caller that ignores the result still
+        // draws ground.
+        static bool LoadHeightmap(const wchar_t* path) noexcept;
+        static const wchar_t* LastHeightmapProblem() noexcept;
+        static bool HeightmapFromFile() noexcept;
+        static f32 HeightmapMinMetres() noexcept;
+        static f32 HeightmapMaxMetres() noexcept;
 
         TerrainPass() noexcept = default;
         ~TerrainPass() noexcept { Shutdown(); }
@@ -461,11 +482,20 @@ namespace VZ
         // rather than lazily on the first 'G': a PSO that is only ever built when a
         // key is pressed is a PSO the CI never validates, and the debug layer would
         // only see it on a machine with a human at the keyboard.
+        //
+        // `bindlessHeap` receives the height field's shader resource view and `uploadQueue`
+        // is what the one-off texture upload is submitted to (load time only, exactly like
+        // the unit cube's vertex upload). `heightmapPath` is the cooked blob; when it is
+        // null, missing, or malformed the base field is baked into the same texture, so the
+        // draw always has a valid t1 to read and never needs a branch.
         bool Initialize(ID3D12Device* device,
                         const ShaderCache& shaders,
                         Rhi::RootSignature::BindingMode mode,
                         DXGI_FORMAT renderTargetFormat,
                         DXGI_FORMAT depthStencilFormat,
+                        Rhi::BindlessHeap& bindlessHeap,
+                        ID3D12CommandQueue* uploadQueue,
+                        const wchar_t* heightmapPath = nullptr,
                         const wchar_t* debugName = L"VectorZero Terrain") noexcept;
         void Shutdown() noexcept;
 
@@ -569,9 +599,21 @@ namespace VZ
         void AppendRect(const TerrainDetail::ClippedRect& clipped, u32 lod) noexcept;
         void RefreshCounters() noexcept;
 
+        // The world height field on the GPU: an R32_FLOAT texture, and the one-descriptor
+        // table (the bindless heap slot) root parameter [2] points at. The sampler is not
+        // here - it is static in the root signature.
+        bool CreateHeightmapTexture(ID3D12Device* device,
+                                    ID3D12CommandQueue* uploadQueue,
+                                    Rhi::BindlessHeap& bindlessHeap,
+                                    const wchar_t* path) noexcept;
+
         Rhi::RootSignature m_RootSignature;
         Rhi::PipelineState m_Solid;
         Rhi::PipelineState m_Wireframe;
+        ID3D12Resource* m_HeightmapTexture = nullptr;
+        D3D12_GPU_DESCRIPTOR_HANDLE m_HeightmapTable = {};
+        u32 m_HeightmapSlot = 0u;
+        Rhi::BindlessHeap* m_BindlessHeap = nullptr;    // borrowed: the slot is released on Shutdown
         bool m_Enabled = true;
         bool m_WireframeEnabled = false;
 

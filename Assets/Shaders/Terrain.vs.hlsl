@@ -1,12 +1,13 @@
 // -----------------------------------------------------------------------------
 // Terrain.vs.hlsl - one clipmap rectangle, generated entirely from SV_VertexID.
 //
-// No vertex buffer, no index buffer, no input layout, no bindless slot: one rectangle
-// of the ground is described by four numbers - OriginX/Z, QuadsX/Z and CellSize - and
-// enumerated by the vertex shader. That makes the terrain the cheapest possible proof
-// of the pull-vertex pipeline - if this draws, the root signature, the
-// camera-relative convention and the winding order are all right, with nothing else in
-// the way.
+// No vertex buffer, no index buffer, no input layout: one rectangle of the ground is
+// described by four numbers - OriginX/Z, QuadsX/Z and CellSize - and enumerated by the
+// vertex shader. The one input it does read is the world height field (a texture at t1,
+// see below); everything else about the ground is arithmetic. That keeps the terrain the
+// cheapest possible proof of the pull-vertex pipeline - if this draws, the root
+// signature, the camera-relative convention and the winding order are all right, with
+// nothing else in the way.
 //
 // One draw per rectangle: the CPU builds four concentric rings around the camera out of
 // 25 rectangles at most (a solid LOD 0 block and three hollow frames), clips them to the
@@ -15,10 +16,19 @@
 // four levels and both fill modes re-use this one compiled shader and one pipeline state
 // per fill mode.
 //
+// Height: the ground's shape is a texture, not a formula. TerrainHeight() samples the
+// cooked height map - 512 x 512 R32_FLOAT over the same 256 m the clipmap covers, baked by
+// 05_AssetCooker into Assets/Cooked/Terrain/world.heightmap.bin - through a
+// single-descriptor root table at t1 and a static linear CLAMP sampler at s0. SampleLevel
+// with an explicit LOD 0 is the only sample a vertex shader may issue (there are no
+// gradients in a VS), and it is also exactly what the CPU's TerrainPass::SampleHeight
+// does with the same bytes, so the camera the tests place 2 m above the ground and the
+// ground the GPU draws are the same surface.
+//
 // Seams: a ring's outer square is the next ring's inner square, so at every ring boundary
 // this rectangle has twice as many vertices along the shared edge as its coarser
 // neighbour has, and the odd ones are T-junctions - they hang off the neighbour's segment
-// and the wave lifts them off it, which is a crack. StitchMask names the edges where that
+// and the height field lifts them off it, which is a crack. StitchMask names the edges where that
 // is true, and for every odd vertex on one the height is replaced by the average of its
 // two even neighbours' heights: the odd vertex keeps its place on the segment (it is
 // exactly the midpoint in x and z) and gets the height that keeps it on the straight
@@ -82,27 +92,32 @@ struct TerrainFrame
     row_major float4x4 ViewProjection;  // camera at the origin, so no rebasing here
     float4 CameraPosition;              // absolute world position, w = 1
     float4 BaseColor;                   // the patch's one colour, rgb + a
-    float4 WaveParams;                  // x = amplitude, y = frequency x, z = frequency z,
-                                        // w = amplitude of the diagonal ripple
 };
 
 ConstantBuffer<TerrainConstants> g_Terrain : register(b0);
 ConstantBuffer<TerrainFrame>     g_Frame   : register(b1);
 
-// The height field. Deliberately analytic and small: sin/cos of two frequencies
-// plus one diagonal ripple, amplitude of a couple of metres, so the patch reads as
-// rolling ground from the demo camera without ever needing a heightmap or a
-// collision query. Wavelengths are far longer than the 2 m step, otherwise the
-// grid would sample the wave into a moire pattern rather than a shape.
+// The world height field, and the only sampled texture in the tree.
+//
+// t1, a single-descriptor root table of its own - not a slot in the unbounded t0 table -
+// because this shader is compiled once and used by both binding modes: the direct-heap
+// mode cannot be named here (a vs_6_0 blob has no ResourceDescriptorHeap[]), and a table
+// it *can* name works in either mode. s0 is a static sampler in the root signature:
+// linear filtering, CLAMP addressing, so a vertex on the field's edge reads the edge
+// texel instead of wrapping to the opposite side.
+//
+// Mirrors 01_Core/Math/HeightField.h: one texel per 0.5 m over 256 m centred on the
+// origin, row 0 at z = -128, x fastest. SampleLevel(.., 0) with an explicit LOD is
+// required in a vertex shader (no gradients), and it keeps the four rings' shared edges
+// sampling identically: two vertices at the same xz get the same bits, which is what
+// makes the stitch below land exactly on the coarse neighbour's segment.
+Texture2D<float> g_Heightmap : register(t1);
+SamplerState     g_LinearClamp : register(s0);
+
 float TerrainHeight(float2 xz)
 {
-    const float amplitude = g_Frame.WaveParams.x;
-    const float frequencyX = g_Frame.WaveParams.y;
-    const float frequencyZ = g_Frame.WaveParams.z;
-    const float diagonal = g_Frame.WaveParams.w;
-
-    return amplitude * sin(xz.x * frequencyX) * cos(xz.y * frequencyZ) +
-           diagonal * sin((xz.x + xz.y) * (frequencyX * 2.0f));
+    const float2 uv = (xz + float2(128.0f, 128.0f)) * (1.0f / 256.0f);
+    return g_Heightmap.SampleLevel(g_LinearClamp, uv, 0.0f);
 }
 
 // Corner offsets of the six vertices of one quad, in the order the draw submits

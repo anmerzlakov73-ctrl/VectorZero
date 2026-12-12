@@ -29,6 +29,22 @@
 //       (ByteAddressBuffer g_Vertices[] : register(t0, space0)) with the same
 //       slot number, so the CPU side and the DrawConstants block are identical.
 //
+// One optional parameter, for the one sampled texture in the tree - the world height
+// field the terrain's vertex shader reads (Terrain.vs.hlsl):
+//
+//   [2] D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE holding exactly one SRV at
+//       t1/space0, plus a static linear CLAMP sampler at s0. It sits at the same
+//       index in both binding modes (the unbounded t0 table, when it exists, moves
+//       to [3]), so one draw call binds it without knowing which mode is running.
+//       it - the table is *not* part of the unbounded t0 range, so the same terrain
+//       shader works through it in either mode, and no shader in the tree needs
+//       ResourceDescriptorHeap[] just to read one height map.
+//
+// The sampler is static on purpose. D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_
+// INDEXED obliges every command list to have a sampler heap bound *before* the root
+// signature, and nothing in the tree binds one; a static sampler lives in the root
+// signature itself and needs no heap at all.
+//
 // Neither mode sets D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS or
 // DENY_PIXEL_SHADER_ROOT_ACCESS: the vertex shader reads b0/b1, and denying root
 // access on top of heap indexing produces a signature the validator refuses.
@@ -91,7 +107,22 @@ namespace VZ
                             u32 rootConstantCount,
                             bool withRootConstantBuffer = true,
                             const wchar_t* debugName = nullptr) noexcept;
+
+            // The same signature plus the sampled-height-field parameter described above:
+            // [2] one SRV at t1/space0 and a static linear CLAMP sampler at s0. The
+            // terrain is the only caller - its vertex shader samples the cooked height map
+            // once per vertex, so it is also the only pass that needs a sampler at all.
+            bool InitializeWithHeightmap(ID3D12Device* device,
+                                         BindingMode mode,
+                                         u32 rootConstantCount,
+                                         bool withRootConstantBuffer = true,
+                                         const wchar_t* debugName = nullptr) noexcept;
+
             void Shutdown() noexcept;
+
+            // True when the last successful Initialize*() added the height-field parameter:
+            // the caller has to bind a one-descriptor table at root index 2 before it draws.
+            bool HasHeightmapTexture() const noexcept { return m_HasHeightmapTexture; }
 
             bool IsValid() const noexcept { return m_RootSignature != nullptr; }
             u32  RootConstantCount() const noexcept { return m_RootConstantCount; }
@@ -104,9 +135,17 @@ namespace VZ
             long        LastResult() const noexcept { return m_LastResult; }
 
         private:
+            bool Create(ID3D12Device* device,
+                        BindingMode mode,
+                        u32 rootConstantCount,
+                        bool withRootConstantBuffer,
+                        bool withHeightmapTexture,
+                        const wchar_t* debugName) noexcept;
+
             ID3D12RootSignature* m_RootSignature = nullptr;
             u32                  m_RootConstantCount = 0;
             bool                 m_HasRootConstantBuffer = false;
+            bool                 m_HasHeightmapTexture = false;
             BindingMode          m_Mode = BindingMode::DirectHeapIndexing;
             long                 m_LastResult = 0;
             char                 m_LastError[kMaxErrorText] = {};

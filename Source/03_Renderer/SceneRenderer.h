@@ -305,11 +305,16 @@ namespace VZ
         // `count > kMaxFrameObjects` is refused (returns false) instead of clipped:
         // a truncated array is a silently wrong world, not a slow one.
         //
+        // `count == 0` with a real array is a *legitimate* frame - a world with nothing in
+        // it, which is the default one: the terrain needs no entities, so the streamed
+        // world is never brought up and the frame has no instances to draw. The cull chain
+        // still runs (it always does), reads GpuObjectCount = 0 and touches no record.
+        //
         // Passing a null array restores the built-in GpuScene, which is what the
         // world-less paths (and the shader tests) use.
         bool SetFrameObjects(const GpuObject* objects, u32 count) noexcept
         {
-            if ((objects == nullptr) || (count == 0u) || (count > kMaxFrameObjects))
+            if ((objects == nullptr) || (count > kMaxFrameObjects))
             {
                 m_FrameObjects = nullptr;
                 m_FrameObjectCount = 0;
