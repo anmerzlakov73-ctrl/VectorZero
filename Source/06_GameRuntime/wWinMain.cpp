@@ -370,7 +370,7 @@ namespace
         AppendUnsigned(buffer, capacity, length, scaled % 10u);
     }
 
-    // "terrain: clipmap 58 rect(s) (0:4096 1:3072 ... 8:96 quads) 50752 tris | 79 stitched
+    // "terrain: clipmap 58 rect(s) (0:4096 1:3072 ... 8:96 quads) 50624 tris | 79 stitched
     // edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)", followed
     // by the two level maps - the launch view, where the half-metre block is under the camera
     // on the south beach and the ground coarsens all the way to the 4 km border.
@@ -563,6 +563,11 @@ namespace
         const VZ::u32 ring = rect.Lod - base;
         if (ring >= (VZ::TerrainPass::kLodCount - 1u)) return 0u;
 
+        // `centreX`/`centreZ` are *this ring's* snapped centre, not the clipmap's: the
+        // square the seam sits on is the ring's own, and since every ring now snaps the
+        // camera to its own grid, an edge measured from the block's centre would be a test
+        // of a square the ring does not draw.
+
         // The square this ring bounds is measured at the *level* it is drawn at: ring 0 at
         // base 1 is 32 cells of 4 m, i.e. 128 m across, not 64. RingHalfMetres takes a level,
         // so the level is what it is given - passing the ring index would be right only on
@@ -616,6 +621,25 @@ namespace
                            (VZ::TerrainDetail::Abs(offsetZ) <= (snap * 0.5f));
         if (!close) ++failures;
 
+        // (2b) and every *ring* is on its own 2 * cell grid and within half of one of those
+        //      cells of the camera. This is the per-ring half of the same sentence: a ring
+        //      that snapped to the block's metre would be the bug the far mountains showed -
+        //      nine rings sliding together under a camera that only ever moved a metre.
+        VZ::u32 ringsOnGrid = 0u;
+        for (VZ::u32 ring = 0; ring < VZ::TerrainPass::kLodCount; ++ring)
+        {
+            const VZ::u32 lod = ring + terrain.BaseLodOffset();
+            const VZ::f32 ringSnap = VZ::TerrainDetail::RingSnapMetres(lod);
+            const VZ::f32 gridX = terrain.RingCentreX(ring) / ringSnap;
+            const VZ::f32 gridZ = terrain.RingCentreZ(ring) / ringSnap;
+            const bool onRingGrid = (gridX == static_cast<VZ::f32>(static_cast<int>(gridX))) &&
+                                    (gridZ == static_cast<VZ::f32>(static_cast<int>(gridZ)));
+            const bool nearCamera = (VZ::TerrainDetail::Abs(probe.X - terrain.RingCentreX(ring)) <= (ringSnap * 0.5f)) &&
+                                    (VZ::TerrainDetail::Abs(probe.Z - terrain.RingCentreZ(ring)) <= (ringSnap * 0.5f));
+            if (!onRingGrid || !nearCamera) ++failures;
+            if (onRingGrid && nearCamera) ++ringsOnGrid;
+        }
+
         // (3) the LOD 0 block covers the camera, and the level map agrees.
         bool covered = false;
         for (VZ::u32 index = 0; index < terrain.RectCount(); ++index)
@@ -646,6 +670,9 @@ namespace
         AppendFixed1Signed(line, 320, length, offsetZ);
         AppendText(line, 320, length, L") m, LOD 0 block covers the camera, level under it ");
         AppendUnsigned(line, 320, length, levelUnderCamera);
+        AppendText(line, 320, length, L", ");
+        AppendUnsigned(line, 320, length, ringsOnGrid);
+        AppendText(line, 320, length, L" ring(s) on their own grid");
         AppendText(line, 320, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
@@ -743,7 +770,8 @@ namespace
         for (VZ::u32 index = 0; index < terrain.RectCount(); ++index)
         {
             const VZ::TerrainPass::Rect& rect = terrain.GetRect(index);
-            const VZ::u32 expected = ExpectedStitchMask(rect, terrain.CentreX(), terrain.CentreZ(),
+            const VZ::u32 expected = ExpectedStitchMask(rect, terrain.RingCentreX(rect.Ring),
+                                                        terrain.RingCentreZ(rect.Ring),
                                                         terrain.BaseLodOffset());
             if (rect.StitchMask != expected) ++wrong;
 
@@ -775,10 +803,17 @@ namespace
     // A walk from the south-west corner to the north-east one, a metre per step, is the
     // cheap version of the flight the user is asked to do by hand: it crosses all eight ring
     // boundaries twice per axis and every snap line in the field - 3 800 of them per axis
-    // now that the ground snaps to a metre - and it is where a snapping mistake would show
-    // up as the block leaving the camera behind. One metre per step is exactly the snap, so
-    // every step is a step across a grid line: the harshest case the clipmap has, and the
-    // one the geomorph exists for.
+    // now that the block snaps to a metre - and it is where a snapping mistake would show
+    // up as the block leaving the camera behind. One metre per step is exactly the block's
+    // snap, so every step is a step across a grid line: the harshest case the clipmap has,
+    // and the one the geomorph exists for.
+    //
+    // Every ring snaps to two of its *own* cells now, so the walk is also where the property
+    // that fix exists for is counted: ring r may only move on its own 2 * cell grid, which
+    // makes the stack 3 800 / 1 900 / 950 / 476 / 238 / 118 / 60 / 30 / 14 moves over the
+    // same 3.8 km - each ring standing still exactly as often as it should be. A ring that
+    // moved once per metre again, or a hole that stopped being the parent's square, fails
+    // here before it can swim on a GPU nobody in CI is watching.
     VZ::u32 RunTerrainLodWalk() noexcept
     {
         VZ::TerrainPass terrain;
@@ -795,6 +830,17 @@ namespace
         VZ::u32 coverageMisses = 0u;
         VZ::u32 centreMoves = 0u;
 
+        // Per ring: how often its own snapped centre moved, whether it stayed on its own
+        // 2 * cell grid, and whether its hole was the parent's square moved by at most one
+        // cell. Those three are the whole of per-ring snapping.
+        VZ::u32 ringMoves[VZ::TerrainPass::kLodCount] = {};
+        VZ::u32 badRingGrid = 0u;
+        VZ::u32 badHole = 0u;
+        VZ::u32 badRectLattice = 0u;
+        VZ::u32 farthestHole = 0u;
+        VZ::f32 lastRingX[VZ::TerrainPass::kLodCount] = {};
+        VZ::f32 lastRingZ[VZ::TerrainPass::kLodCount] = {};
+
         VZ::f32 lastCentreX = 0.0f;
         VZ::f32 lastCentreZ = 0.0f;
         bool haveLast = false;
@@ -809,8 +855,12 @@ namespace
 
         for (VZ::u32 index = 0; index <= steps; ++index)
         {
-            const VZ::f32 t = static_cast<VZ::f32>(index) / static_cast<VZ::f32>(steps);
-            const VZ::f32 x = start + ((finish - start) * t);
+            // Exact metres, not a lerp: index / steps is not representable, so a lerp puts the
+            // camera a hair off every whole metre, and whether that hair lands above or below
+            // a half-cell decides a tie in the snap - which is how the 8 m ring counted 475
+            // moves in Release and 476 in Debug for the same walk. start + step * index is
+            // exact in f32 for these numbers, so both configurations ask the same question.
+            const VZ::f32 x = start + (step * static_cast<VZ::f32>(index));
             const VZ::f32 z = x;
             const VZ::f32 camera[3] = { x, VZ::TerrainPass::SampleHeight(x, z) + 2.0f, z };
             terrain.UpdateLods(camera);
@@ -834,9 +884,53 @@ namespace
                 if ((jumpX > (snap + 0.001f)) || (jumpZ > (snap + 0.001f))) ++badCentre;
                 if ((jumpX > 0.0f) || (jumpZ > 0.0f)) ++centreMoves;
             }
+            // The first step is the reference, not a move: if it were counted, every ring
+            // would report one move more than it made, and the 3 800 / 1 900 / ... ladder
+            // the line publishes would be 3 801 / 1 901 / ...
+            const bool havePrevious = haveLast;
             lastCentreX = terrain.CentreX();
             lastCentreZ = terrain.CentreZ();
             haveLast = true;
+
+            for (VZ::u32 ring = 0; ring < VZ::TerrainPass::kLodCount; ++ring)
+            {
+                const VZ::u32 lod = ring + terrain.BaseLodOffset();
+                const VZ::f32 ringSnap = VZ::TerrainDetail::RingSnapMetres(lod);
+                const VZ::f32 gridX = terrain.RingCentreX(ring) / ringSnap;
+                const VZ::f32 gridZ = terrain.RingCentreZ(ring) / ringSnap;
+                if ((gridX != static_cast<VZ::f32>(static_cast<int>(gridX))) ||
+                    (gridZ != static_cast<VZ::f32>(static_cast<int>(gridZ)))) ++badRingGrid;
+                if (havePrevious && ((terrain.RingCentreX(ring) != lastRingX[ring]) ||
+                                     (terrain.RingCentreZ(ring) != lastRingZ[ring]))) ++ringMoves[ring];
+                lastRingX[ring] = terrain.RingCentreX(ring);
+                lastRingZ[ring] = terrain.RingCentreZ(ring);
+
+                if (ring == 0u) continue;
+
+                // The hole is the parent's square: one parent cell is half of ours, so the
+                // offset in *our* cells is 0 or exactly one, and never anything else.
+                const VZ::f32 cell = VZ::TerrainDetail::LodCellMetres(lod);
+                const VZ::f32 holeX = (terrain.RingCentreX(ring - 1u) - terrain.RingCentreX(ring)) / cell;
+                const VZ::f32 holeZ = (terrain.RingCentreZ(ring - 1u) - terrain.RingCentreZ(ring)) / cell;
+                const VZ::f32 absHoleX = (holeX < 0.0f) ? -holeX : holeX;
+                const VZ::f32 absHoleZ = (holeZ < 0.0f) ? -holeZ : holeZ;
+                if ((absHoleX > 1.0f) || (absHoleZ > 1.0f)) ++badHole;
+                if (absHoleX > static_cast<VZ::f32>(farthestHole)) farthestHole = static_cast<VZ::u32>(absHoleX);
+                if (absHoleZ > static_cast<VZ::f32>(farthestHole)) farthestHole = static_cast<VZ::u32>(absHoleZ);
+            }
+
+            // Every rectangle is placed on its own ring's lattice, and says so: the origin it
+            // was clipped to and the CellOffsetX/Z the shader blends with are the same cell.
+            for (VZ::u32 rectIndex = 0; rectIndex < terrain.RectCount(); ++rectIndex)
+            {
+                const VZ::TerrainPass::Rect& rect = terrain.GetRect(rectIndex);
+                const VZ::f32 latticeX = (rect.OriginX - terrain.RingCentreX(rect.Ring)) / rect.CellSize;
+                const VZ::f32 latticeZ = (rect.OriginZ - terrain.RingCentreZ(rect.Ring)) / rect.CellSize;
+                if ((latticeX != static_cast<VZ::f32>(static_cast<int>(latticeX))) ||
+                    (latticeZ != static_cast<VZ::f32>(static_cast<int>(latticeZ)))) ++badRectLattice;
+                if ((rect.CellOffsetX != static_cast<VZ::i32>(latticeX)) ||
+                    (rect.CellOffsetZ != static_cast<VZ::i32>(latticeZ))) ++badRectLattice;
+            }
 
             for (VZ::u32 probe = 0; probe < 9u; ++probe)
             {
@@ -849,33 +943,42 @@ namespace
             }
         }
 
-        const VZ::u32 failures = leftBlock + wrongLevel + badCentre + coverageMisses;
-        wchar_t line[320] = {};
+        const VZ::u32 failures = leftBlock + wrongLevel + badCentre + coverageMisses +
+                                 badRingGrid + badHole + badRectLattice;
+        wchar_t line[384] = {};
         VZ::u32 length = 0;
-        AppendText(line, 320, length, L"terrain-lod-test: walk - ");
-        AppendUnsigned(line, 320, length, steps + 1u);
-        AppendText(line, 320, length, L" step(s) of ");
-        AppendFixed1Signed(line, 320, length, step);
-        AppendText(line, 320, length, L" m from (");
-        AppendFixed1Signed(line, 320, length, start);
-        AppendText(line, 320, length, L", ");
-        AppendFixed1Signed(line, 320, length, start);
-        AppendText(line, 320, length, L") to (");
-        AppendFixed1Signed(line, 320, length, finish);
-        AppendText(line, 320, length, L", ");
-        AppendFixed1Signed(line, 320, length, finish);
-        AppendText(line, 320, length, L"): ");
-        AppendUnsigned(line, 320, length, leftBlock);
-        AppendText(line, 320, length, L" step(s) off the LOD 0 block, ");
-        AppendUnsigned(line, 320, length, wrongLevel);
-        AppendText(line, 320, length, L" wrong level(s), ");
-        AppendUnsigned(line, 320, length, coverageMisses);
-        AppendText(line, 320, length, L" coverage miss(es), ");
-        AppendUnsigned(line, 320, length, centreMoves);
-        AppendText(line, 320, length, L" centre move(s) of at most one ");
-        AppendFixed1Signed(line, 320, length, VZ::TerrainDetail::SnapMetres(0u));
-        AppendText(line, 320, length, L" m cell");
-        AppendText(line, 320, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+        AppendText(line, 384, length, L"terrain-lod-test: walk - ");
+        AppendUnsigned(line, 384, length, steps + 1u);
+        AppendText(line, 384, length, L" step(s) of ");
+        AppendFixed1Signed(line, 384, length, step);
+        AppendText(line, 384, length, L" m from (");
+        AppendFixed1Signed(line, 384, length, start);
+        AppendText(line, 384, length, L", ");
+        AppendFixed1Signed(line, 384, length, start);
+        AppendText(line, 384, length, L") to (");
+        AppendFixed1Signed(line, 384, length, finish);
+        AppendText(line, 384, length, L", ");
+        AppendFixed1Signed(line, 384, length, finish);
+        AppendText(line, 384, length, L"): ");
+        AppendUnsigned(line, 384, length, leftBlock);
+        AppendText(line, 384, length, L" step(s) off the LOD 0 block, ");
+        AppendUnsigned(line, 384, length, wrongLevel);
+        AppendText(line, 384, length, L" wrong level(s), ");
+        AppendUnsigned(line, 384, length, coverageMisses);
+        AppendText(line, 384, length, L" coverage miss(es), ");
+        AppendUnsigned(line, 384, length, centreMoves);
+        AppendText(line, 384, length, L" block move(s), rings moved ");
+        for (VZ::u32 ring = 0; ring < VZ::TerrainPass::kLodCount; ++ring)
+        {
+            if (ring != 0u) AppendText(line, 384, length, L"/");
+            AppendUnsigned(line, 384, length, ringMoves[ring]);
+        }
+        AppendText(line, 384, length, L" time(s), ");
+        AppendUnsigned(line, 384, length, farthestHole);
+        AppendText(line, 384, length, L" cell hole offset at most, ");
+        AppendUnsigned(line, 384, length, badRingGrid + badHole + badRectLattice);
+        AppendText(line, 384, length, L" ring violation(s)");
+        AppendText(line, 384, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
     }
@@ -998,7 +1101,8 @@ namespace
                 // And the seam bits are still the ring's, not the level's: the outermost
                 // ring stitches to nothing at any altitude.
                 if (rect.StitchMask !=
-                    ExpectedStitchMask(rect, terrain.CentreX(), terrain.CentreZ(),
+                    ExpectedStitchMask(rect, terrain.RingCentreX(rect.Ring),
+                                       terrain.RingCentreZ(rect.Ring),
                                        terrain.BaseLodOffset())) ++failures;
             }
 
@@ -1169,7 +1273,7 @@ namespace
             VZ::u32 length = 0;
             AppendText(line, 320, length, L"terrain-lod-test: clipmap - ");
             AppendUnsigned(line, 320, length, VZ::TerrainPass::kLodCount);
-            AppendText(line, 320, length, L" concentric rings of ");
+            AppendText(line, 320, length, L" rings of ");
             AppendUnsigned(line, 320, length, VZ::TerrainDetail::kRingCellsPerSide);
             AppendText(line, 320, length, L"x");
             AppendUnsigned(line, 320, length, VZ::TerrainDetail::kRingCellsPerSide);
@@ -1179,7 +1283,7 @@ namespace
             AppendUnsigned(line, 320, length,
                            static_cast<VZ::u32>(VZ::TerrainDetail::LodCellMetres(
                                VZ::TerrainPass::kLodCount - 1u)));
-            AppendText(line, 320, length, L" m doubling per ring, base level 0..3 by altitude, snapped to 2 * the base cell, clipped to +-");
+            AppendText(line, 320, length, L" m doubling per ring, base level 0..3 by altitude, each ring snapped to 2 of its own cells and its hole cut around the ring inside it, clipped to +-");
             AppendUnsigned(line, 320, length, static_cast<VZ::u32>(VZ::TerrainPass::kHalfExtent));
             AppendText(line, 320, length, L" m\n");
             VZ::StartupTrace::Write(line);

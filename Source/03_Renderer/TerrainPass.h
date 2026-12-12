@@ -11,15 +11,15 @@
 #include "01_Core/Math/HeightField.h"
 
 //
-// TerrainPass.h - the terrain: concentric clipmap rings, stitched without a single
-// T-junction, a height grading, two PSOs.
+// TerrainPass.h - the terrain: a clipmap of nested rings, each on its own snap grid,
+// stitched without a single T-junction, a height grading, two PSOs.
 //
 // What it is: 4 096 m x 4 096 m of ground centred on the world origin, displaced by the
 // cooked world height field (a 2048 x 2048 R32_FLOAT texture the asset cooker bakes - a
 // generated archipelago when there is no user file - sampled once per vertex), shaded by
 // height in Terrain.ps.hlsl, and the same geometry drawn as a wireframe when the user
-// presses 'G'. The ground is not a grid of patches; it is nine concentric square rings
-// around the camera (geometry clipmaps):
+// presses 'G'. The ground is not a grid of patches; it is nine nested square rings around
+// the camera (geometry clipmaps), each snapped to its own grid:
 //
 //   LOD 0  0.5 m cells     32 m x    32 m   solid block around the camera
 //   LOD 1    1 m cells     64 m x    64 m   hollow frame around the block
@@ -31,19 +31,33 @@
 //   LOD 7   64 m cells   4096 m x  4096 m   ... out to the horizon at 4 km
 //   LOD 8  128 m cells   8192 m x  8192 m       only used from a corner of the field
 //
-// The rings share one centre, snapped to 2 * the base level's cell (1 m on the ground), and
-// every ring is drawn at level (ring + base), where the base is 0..3 decided by how far the
-// camera is above the ground (the altitude bias, 40/90/180 m) or pinned by '1'..'4'. Every
-// ring's outer square is the inner square of the next one, which is what makes the seam
-// between them a fixed 2:1 edge rather than a search: over the outer quarter of each ring
-// the odd vertices fade from their exact height onto the coarse ring's segments, and nothing
+// Every ring snaps the camera to 2 * its *own* cell - the block to 1 m, ring 1 to 2 m, ring
+// 8 to 256 m - and every ring is drawn at level (ring + base), where the base is 0..3 decided
+// by how far the camera is above the ground (the altitude bias, 40/90/180 m) or pinned by
+// '1'..'4'. Nine rings on one shared grid was the first design, and it made the 64 m and
+// 128 m rings move a metre at a time: their vertices slid across the ridges under a walking
+// camera (the far mountains "swam"). A ring snapped to two of its own cells sits on a
+// *fixed* lattice instead: its vertices are world positions it already had until the camera
+// has walked one whole 2 * cell, which is 256 m for the outermost ring.
+//
+// The hole of a ring is the square of the ring inside it, centred on *that* ring's snapped
+// centre (Losasso & Hoppe). The neighbour snaps to one of our cells and we snap to two, so
+// the two centres are at most one cell apart and the hole is the same 32 x 32 square moved
+// by -1, 0 or +1 cell - which is why RingRect takes a hole offset and why the rectangle's
+// first cell (CellOffsetX/Z) has to be a root constant. Every ring's outer square is its
+// neighbour's inner square by construction, so the seam is still a fixed 2:1 edge rather
+// than a search: over the outer quarter of each ring the odd vertices fade from their exact
+// height onto the coarse ring's segments, measured from the ring's own centre, and nothing
 // else in the mesh is stitched. The fade is Terrain.vs.hlsl's morphFactor, and it is why
-// walking across a ring boundary no longer pops.// Why it is worth having:
+// walking across a ring boundary does not pop - and why a ring jumps only when the fade is
+// already complete.
+//
+// Why it is worth having:
 //   * the whole structure is arithmetic on the CPU - at most 65 rectangles of one to four
 //     numbers each, no neighbour search, no per-patch state - and it is provable: the
-//     rectangles tile the field exactly once (see the tests), the ring centre is a multiple
-//     of 2 * the base cell (so the block's grid lines up), and the seam mask of a
-//     rectangle is a function of its ring alone;
+//     rectangles tile the field exactly once (see the tests), every ring centre is a
+//     multiple of that ring's 2 * cell (so each ring's grid holds still), and the seam mask
+//     of a rectangle is a function of its ring alone;
 //   * it is procedural - the vertex shader enumerates a rectangle from SV_VertexID (see
 //     Terrain.vs.hlsl), so it needs no vertex buffer, no index buffer, no input layout
 //     and no bindless slot. When the terrain draws, the root signature, the constant
@@ -63,8 +77,9 @@
 // Clamping vertices in the shader would fold the outside of a ring onto the border line
 // and leave the finer ring's collapsed edge next to the coarser ring's edge there - a
 // crack along the field border. Clipping keeps every vertex on its own ring's grid: the
-// border is not a grid line for the coarse rings (128 m cells do not divide 2048 from a
-// snapped centre), so the cut is rounded *outward* to the ring's own grid instead:
+// border is not a grid line for the coarse rings (128 m cells do not divide 2048, and each
+// ring has its own snapped centre anyway), so the cut is rounded *outward* to the ring's own
+// grid instead:
 // a clipped rectangle is still a whole number of cells, and the region a
 // ring loses to the clip is exactly the region another ring never had.
 //
@@ -155,12 +170,25 @@ namespace VZ
 
         // ---- the snap -----------------------------------------------------------
         //
-        // 2 * the block's cell, i.e. 1 m on the ground. Two block cells, because a snap of
-        // one cell would move every level-0 vertex by a cell on every step and the morph
-        // ramp below could not keep the surface under the player still; two cells keeps the
-        // block's own grid fixed while the camera walks inside it, which is the property the
-        // near ground is judged by. At altitude the base level is coarser, so the snap
-        // coarsens with it: 2, 4 and 8 m for bases 1, 2 and 3.
+        // 2 * the *ring's own* cell, and every ring has its own: 1 m for the block of 0.5 m
+        // cells, 2 m for ring 1 at 1 m, 256 m for ring 8 at 128 m. One grid for the whole
+        // stack - what this code did first - is wrong in a way that only shows up on a GPU:
+        // the block's 1 m grid moved the 64 m and 128 m rings by a metre per step too, so
+        // the far mountains swam under the camera while their cells stayed the same size.
+        // Snapping each ring to two of its own cells means a ring's vertex lattice is a
+        // *fixed* set of world positions: a 128 m ring moves once per 256 m of walking, and
+        // between moves every vertex sits at the same world coordinate it sat at before.
+        //
+        // Two cells rather than one because the morph ramp needs the whole cell step to
+        // complete: at the moment a ring jumps by 2 * cell the ramp is already at 1.0, so the
+        // jump lands on the surface the ring outside it draws.
+        //
+        // The hole of ring r is the square of ring r - 1, centred on *its* snapped centre.
+        // That is the whole of the Losasso-Hoppe trick: independent centres, and a hole that
+        // follows the neighbour instead of the ring, so the two squares still meet exactly.
+        // Because ring r - 1 snaps to 1 * cell_r and ring r snaps to 2 * cell_r, the two
+        // centres differ by at most one cell of ring r - so the hole is always the same
+        // 32 x 32 square, moved by -1, 0 or +1 cell.
         constexpr f32 kSnapMetres = 2.0f * kFinestCellMetres;
 
         // ---- the altitude bias --------------------------------------------------
@@ -227,6 +255,14 @@ namespace VZ
             return kFinestCellMetres * static_cast<f32>(1u << clamped);
         }
 
+        // The snap of the ring drawn at `lod`: two of its cells. Declared here, after kMaxLod
+        // and next to the cell it doubles, because it reads both - a snap that read kMaxLod
+        // before it existed was a C2065 waiting to happen once already.
+        constexpr f32 RingSnapMetres(u32 lod) noexcept
+        {
+            return 2.0f * LodCellMetres(lod);
+        }
+
         // Half the side of `lod`'s outer square, in metres: 16, 32, 64 ... 4 096 on the
         // ground, and 8 192 once the altitude bias has shifted the stack up.
         constexpr f32 RingHalfMetres(u32 lod) noexcept
@@ -273,32 +309,54 @@ namespace VZ
             u32 StitchMask;
         };
 
-        // The eight rectangles a ring is made of - four 16x16 corners and four middle
-        // pieces - chosen so that every edge of every rectangle is one of exactly three
-        // things: the ring's outer perimeter (morphed), the hole's boundary (never morphed:
-        // the *finer* ring fades to us), or an internal edge shared with another rectangle
-        // of the same ring (never morphed, same cell size).
+        // The eight rectangles a ring is made of - four corners and four middle pieces -
+        // chosen so that every edge of every rectangle is one of exactly three things: the
+        // ring's outer perimeter (morphed), the hole's boundary (never morphed: the *finer*
+        // ring fades to us), or an internal edge shared with another rectangle of the same
+        // ring (never morphed, same cell size).
         //
-        // Every origin is a multiple of 16 cells, i.e. even in cell units, which is what
-        // makes "odd vertex" mean the same thing in every rectangle of a level and in the
-        // ring outside it.
-        constexpr RectCells RingRect(u32 index) noexcept
+        // The hole is not centred on this ring's own centre: it is the parent ring's square,
+        // centred on the parent's snapped centre, which is up to one cell away. So the hole
+        // is a 32 x 32 square that can sit at -1, 0 or +1 cells on either axis, and the four
+        // bands around it change size by a cell each - the eight rectangles still tile the
+        // ring exactly (64 x 64 minus 32 x 32 = 3 072 cells), which the static_asserts below
+        // check for every one of the nine offsets.
+        //
+        // Cell origins are no longer all even: an offset hole moves a rectangle's origin by
+        // one cell, so the shader cannot take the parity of its local cell index as the
+        // parity of the ring's grid. That is why CellOffsetX/Z travel in the root constants.
+        constexpr RectCells RingRect(u32 index, i32 holeOffsetX, i32 holeOffsetZ) noexcept
         {
             constexpr i32 kOuter = 32;      // kRingCellsPerSide / 2
             constexpr i32 kHole = 16;       // kRingHoleCells / 2
-            constexpr u32 kSide = 16u;      // corner size in cells
-            constexpr u32 kMiddle = 32u;    // middle piece length in cells
+
+            const i32 left = -kHole + holeOffsetX;          // hole's minimum corner
+            const i32 bottom = -kHole + holeOffsetZ;
+            const i32 right = left + static_cast<i32>(kRingHoleCells);
+            const i32 top = bottom + static_cast<i32>(kRingHoleCells);
 
             switch (index % 8u)
             {
-            case 0u: return RectCells{ -kOuter, -kOuter, kSide, kSide, kStitchNegativeX | kStitchNegativeZ };
-            case 1u: return RectCells{ -kHole, -kOuter, kMiddle, kSide, kStitchNegativeZ };
-            case 2u: return RectCells{ kHole, -kOuter, kSide, kSide, kStitchPositiveX | kStitchNegativeZ };
-            case 3u: return RectCells{ -kOuter, -kHole, kSide, kMiddle, kStitchNegativeX };
-            case 4u: return RectCells{ kHole, -kHole, kSide, kMiddle, kStitchPositiveX };
-            case 5u: return RectCells{ -kOuter, kHole, kSide, kSide, kStitchNegativeX | kStitchPositiveZ };
-            case 6u: return RectCells{ -kHole, kHole, kMiddle, kSide, kStitchPositiveZ };
-            default: return RectCells{ kHole, kHole, kSide, kSide, kStitchPositiveX | kStitchPositiveZ };
+            case 0u: return RectCells{ -kOuter, -kOuter, static_cast<u32>(left + kOuter),
+                                       static_cast<u32>(bottom + kOuter),
+                                       kStitchNegativeX | kStitchNegativeZ };
+            case 1u: return RectCells{ left, -kOuter, kRingHoleCells,
+                                       static_cast<u32>(bottom + kOuter), kStitchNegativeZ };
+            case 2u: return RectCells{ right, -kOuter, static_cast<u32>(kOuter - right),
+                                       static_cast<u32>(bottom + kOuter),
+                                       kStitchPositiveX | kStitchNegativeZ };
+            case 3u: return RectCells{ -kOuter, bottom, static_cast<u32>(left + kOuter),
+                                       kRingHoleCells, kStitchNegativeX };
+            case 4u: return RectCells{ right, bottom, static_cast<u32>(kOuter - right),
+                                       kRingHoleCells, kStitchPositiveX };
+            case 5u: return RectCells{ -kOuter, top, static_cast<u32>(left + kOuter),
+                                       static_cast<u32>(kOuter - top),
+                                       kStitchNegativeX | kStitchPositiveZ };
+            case 6u: return RectCells{ left, top, kRingHoleCells,
+                                       static_cast<u32>(kOuter - top), kStitchPositiveZ };
+            default: return RectCells{ right, top, static_cast<u32>(kOuter - right),
+                                       static_cast<u32>(kOuter - top),
+                                       kStitchPositiveX | kStitchPositiveZ };
             }
         }
 
@@ -312,6 +370,34 @@ namespace VZ
 
         constexpr u32 kRingRectangles = 8u;
         constexpr u32 kMaxRectangles = 1u + ((kLodCount - 1u) * kRingRectangles);
+
+        // The cells the eight rectangles of one ring cover, for one hole offset. Every
+        // offset has to come to the same 3 072: the hole moves, it does not change size, and
+        // a ring that covered one cell twice would draw a seam inside itself.
+        constexpr u32 RingCellsAt(i32 holeOffsetX, i32 holeOffsetZ) noexcept
+        {
+            u32 cells = 0u;
+            for (u32 index = 0u; index < kRingRectangles; ++index)
+            {
+                const RectCells rect = RingRect(index, holeOffsetX, holeOffsetZ);
+                cells += rect.QuadsX * rect.QuadsZ;
+            }
+            return cells;
+        }
+
+        // The smallest rectangle of a ring, for one offset: 15 x 15 for a corner when the
+        // hole has moved a cell towards it. Nothing may come out degenerate.
+        constexpr u32 RingSmallestRect(i32 holeOffsetX, i32 holeOffsetZ) noexcept
+        {
+            u32 smallest = 0xFFFFFFFFu;
+            for (u32 index = 0u; index < kRingRectangles; ++index)
+            {
+                const RectCells rect = RingRect(index, holeOffsetX, holeOffsetZ);
+                if (rect.QuadsX < smallest) smallest = rect.QuadsX;
+                if (rect.QuadsZ < smallest) smallest = rect.QuadsZ;
+            }
+            return smallest;
+        }
 
         // The ring centre: the camera snapped down to the base level's snap grid, and kept
         // inside the field so the squares stay symmetric around the ground rather than
@@ -350,33 +436,83 @@ namespace VZ
         static_assert(FloorToInt(4.0f) == 4, "an exact value is its own floor");
         static_assert(CeilToInt(4.0f) == 4, "an exact value is its own ceiling");
 
-        constexpr f32 SnapCentre(f32 metres, u32 baseLodOffset) noexcept
+        // How far the hole of ring `lod` sits from this ring's centre, in cells: the parent
+        // ring snapped to one of *our* cells, we snapped to two of them, so the difference is
+        // 0 or exactly one cell. Clamped to that range rather than trusted: a centre that
+        // hit the field's clamp on one ring and not the other would otherwise be able to ask
+        // for a hole the ring cannot have.
+        constexpr i32 HoleOffsetCells(f32 parentCentre, f32 ringCentre, f32 cell) noexcept
         {
-            const f32 snap = SnapMetres(baseLodOffset);
+            const i32 cells = RoundToInt((parentCentre - ringCentre) / cell);
+            if (cells > 1) return 1;
+            if (cells < -1) return -1;
+            return cells;
+        }
+
+        // One grid, one rule: round to the nearest multiple of `snap`, then keep the result
+        // inside the field. Both parts are exact in f32 for every snap the stack uses - the
+        // field is 4 096 m and the snaps are powers of two from 1 m to 512 m.
+        constexpr f32 SnapToGrid(f32 metres, f32 snap) noexcept
+        {
             const f32 snapped = static_cast<f32>(RoundToInt(metres / snap)) * snap;
             if (snapped < -kHalfExtent) return -kHalfExtent;
             if (snapped > kHalfExtent) return kHalfExtent;
             return snapped;
         }
 
-        // The finest ring whose square contains a point - the level the ground is drawn
-        // at there. Coverage follows from the squares being nested: square lod minus
-        // square (lod - 1) is ring lod, so "the smallest square containing the point"
-        // names exactly one rectangle per point, and the level map the trace prints is
-        // this function.
-        // Returns the *ring*, 0..8, and the ring's square is level (ring + baseLodOffset) -
-        // so with the altitude bias the answer is still "which ring", and the level the
-        // ground is drawn at there is that plus the offset.
-        constexpr u32 LevelCovering(f32 x, f32 z, f32 centreX, f32 centreZ,
+        // The block's centre - and, because the block is ring 0, the centre the trace, the
+        // maps and the near grid are anchored on.
+        constexpr f32 SnapCentre(f32 metres, u32 baseLodOffset) noexcept
+        {
+            return SnapToGrid(metres, SnapMetres(baseLodOffset));
+        }
+
+        // Any other ring's centre: its own 2 * cell grid, not the block's.
+        constexpr f32 SnapRingCentre(f32 metres, u32 lod) noexcept
+        {
+            return SnapToGrid(metres, RingSnapMetres(lod));
+        }
+
+        // Whether ring `lod`'s outer square contains the point, the square being centred on
+        // that ring's own snapped centre.
+        constexpr bool RingContains(f32 x, f32 z, f32 centreX, f32 centreZ, u32 lod) noexcept
+        {
+            const f32 half = RingHalfMetres(lod);
+            return (Abs(x - centreX) <= half) && (Abs(z - centreZ) <= half);
+        }
+
+        // The finest ring whose square contains a point - the ring that draws the ground
+        // there. The squares are *not* concentric any more: each is centred on its own
+        // snapped centre. They still nest exactly, because ring r - 1's square is ring r's
+        // hole (same centre, same half-extent), so "the smallest square containing the
+        // point" still names exactly one ring per point - which is what the coverage test
+        // counts and what the level map prints.
+        //
+        // Returns the *ring*, 0..8; the level it is drawn at is ring + baseLodOffset, so
+        // with the altitude bias the answer is still "which ring".
+        constexpr u32 LevelCovering(f32 x, f32 z, const f32* centreX, const f32* centreZ,
                                     u32 baseLodOffset = 0u) noexcept
         {
-            const f32 dx = (x > centreX) ? (x - centreX) : (centreX - x);
-            const f32 dz = (z > centreZ) ? (z - centreZ) : (centreZ - z);
-            const f32 extent = (dx > dz) ? dx : dz;
-            const u32 offset = (baseLodOffset <= (kLodCount - 1u)) ? baseLodOffset : (kLodCount - 1u);
             for (u32 ring = 0; (ring + 1u) < kLodCount; ++ring)
             {
-                if (extent <= RingHalfMetres(ring + offset)) return ring;
+                if (RingContains(x, z, centreX[ring], centreZ[ring], ring + baseLodOffset)) return ring;
+            }
+            return kLodCount - 1u;
+        }
+
+        // The same question asked of a camera instead of a list of centres: every ring
+        // snapped from the same position. Used by the constexpr proofs below, and by the
+        // tests that want to know the answer without a TerrainPass.
+        constexpr u32 LevelCoveringOfCamera(f32 x, f32 z, f32 cameraX, f32 cameraZ,
+                                            u32 baseLodOffset = 0u) noexcept
+        {
+            for (u32 ring = 0; (ring + 1u) < kLodCount; ++ring)
+            {
+                const u32 lod = ring + baseLodOffset;
+                if (RingContains(x, z, SnapRingCentre(cameraX, lod), SnapRingCentre(cameraZ, lod), lod))
+                {
+                    return ring;
+                }
             }
             return kLodCount - 1u;
         }
@@ -393,6 +529,11 @@ namespace VZ
             u32 QuadsX;
             u32 QuadsZ;
             u32 StitchMask;
+            // Where the kept rectangle's first vertex sits in *this ring's* cell grid,
+            // measured from the ring's own centre: the clip can move the first cell, so the
+            // shader cannot recover this from the origin without dividing floats.
+            i32 FirstCellX;
+            i32 FirstCellZ;
         };
 
         // Clip one rectangle to the field [-2048, +2048] and fix its stitch mask.
@@ -446,7 +587,7 @@ namespace VZ
 
             if ((lastX <= firstX) || (lastZ <= firstZ))
             {
-                return ClippedRect{ false, 0.0f, 0.0f, 0u, 0u, 0u };
+                return ClippedRect{ false, 0.0f, 0.0f, 0u, 0u, 0u, 0, 0 };
             }
 
             const f32 minX = centreX + (static_cast<f32>(firstX) * cell);
@@ -463,7 +604,7 @@ namespace VZ
             return ClippedRect{ true, minX, minZ,
                                 static_cast<u32>(lastX - firstX),
                                 static_cast<u32>(lastZ - firstZ),
-                                mask };
+                                mask, firstX, firstZ };
         }
 
         static_assert(kCentreSquareMetres == 32.0f, "the LOD 0 block is 64 cells of 0.5 m: 32 m");
@@ -492,15 +633,15 @@ namespace VZ
         static_assert(LodCellMetres(8u) == (2.0f * LodCellMetres(7u)), "each level doubles the cell");
         static_assert(((kHalfExtent / LodCellMetres(kLodCount - 1u)) == 16.0f),
                       "the field border is 16 cells of the coarsest ring from the origin");
-        static_assert(LevelCovering(0.0f, 0.0f, 0.0f, 0.0f) == 0u, "the centre of the field is LOD 0");
-        static_assert(LevelCovering(15.0f, 0.0f, 0.0f, 0.0f) == 0u, "inside the block is LOD 0");
-        static_assert(LevelCovering(17.0f, 0.0f, 0.0f, 0.0f) == 1u, "just outside it is ring 1");
-        static_assert(LevelCovering(100.0f, 0.0f, 0.0f, 0.0f) == 3u, "further out is ring 3");
-        static_assert(LevelCovering(1000.0f, 0.0f, 0.0f, 0.0f) == 6u, "1 km out is ring 6");
-        static_assert(LevelCovering(2048.0f, 0.0f, 0.0f, 0.0f) == 7u, "the field border is ring 7");
-        static_assert(LevelCovering(2048.0f, 2048.0f, 2048.0f, 2048.0f) == 0u,
+        static_assert(LevelCoveringOfCamera(0.0f, 0.0f, 0.0f, 0.0f) == 0u, "the centre of the field is LOD 0");
+        static_assert(LevelCoveringOfCamera(15.0f, 0.0f, 0.0f, 0.0f) == 0u, "inside the block is LOD 0");
+        static_assert(LevelCoveringOfCamera(17.0f, 0.0f, 0.0f, 0.0f) == 1u, "just outside it is ring 1");
+        static_assert(LevelCoveringOfCamera(100.0f, 0.0f, 0.0f, 0.0f) == 3u, "further out is ring 3");
+        static_assert(LevelCoveringOfCamera(1000.0f, 0.0f, 0.0f, 0.0f) == 6u, "1 km out is ring 6");
+        static_assert(LevelCoveringOfCamera(2048.0f, 0.0f, 0.0f, 0.0f) == 7u, "the field border is ring 7");
+        static_assert(LevelCoveringOfCamera(2048.0f, 2048.0f, 2048.0f, 2048.0f) == 0u,
                       "the camera's own corner is always ring 0");
-        static_assert(LevelCovering(-2048.0f, -2048.0f, 2048.0f, 2048.0f) == 8u,
+        static_assert(LevelCoveringOfCamera(-2048.0f, -2048.0f, 2048.0f, 2048.0f) == 8u,
                       "and the opposite corner is ring 8 - the only case that needs it");
 
         // ---- the altitude bias, pinned at compile time -------------------------
@@ -516,11 +657,11 @@ namespace VZ
         static_assert(LodOffsetForAltitude(180.0f) == 3u, "180 m: LOD 3");
         static_assert(LodOffsetForAltitude(1.0e9f) == 3u, "the bias stops at 3, it does not keep climbing");
         static_assert(LodOffsetForAltitude(-7.0f) == 0u, "below the ground is still the ground");
-        static_assert(LevelCovering(30.0f, 0.0f, 0.0f, 0.0f, 1u) == 0u,
+        static_assert(LevelCoveringOfCamera(30.0f, 0.0f, 0.0f, 0.0f, 1u) == 0u,
                       "at offset 1 the block under the camera is 64 m across");
-        static_assert(LevelCovering(50.0f, 0.0f, 0.0f, 0.0f, 1u) == 1u,
+        static_assert(LevelCoveringOfCamera(50.0f, 0.0f, 0.0f, 0.0f, 1u) == 1u,
                       "at offset 1 ring 1 starts at 32 m, not at 16");
-        static_assert(LevelCovering(0.0f, 0.0f, 0.0f, 0.0f, 3u) == 0u,
+        static_assert(LevelCoveringOfCamera(0.0f, 0.0f, 0.0f, 0.0f, 3u) == 0u,
                       "at offset 3 the block alone is 256 m across");
         static_assert(SnapCentre(0.4f, 0u) == 0.0f, "the centre snaps to the 1 m grid");
         static_assert(SnapCentre(0.6f, 0u) == 1.0f, "the centre snaps to the 1 m grid");
@@ -562,7 +703,7 @@ namespace VZ
         // Ring 7 from the centre: 64 cells of 64 m is 4 096 m across, so the field cuts
         // its outer corner rectangle exactly at -2048 - the cut is on the ring's own grid
         // even though the snap (1 m) is not a multiple of 64 m.
-        inline constexpr ClippedRect kCentreRing7Clip = ClipRect(RingRect(0u), 7u, 7u, 0.0f, 0.0f);
+        inline constexpr ClippedRect kCentreRing7Clip = ClipRect(RingRect(0u, 0, 0), 7u, 7u, 0.0f, 0.0f);
         static_assert(kCentreRing7Clip.Valid, "ring 7 from the centre survives the clip");
         static_assert(kCentreRing7Clip.OriginX == -kHalfExtent,
                       "and is cut exactly at the field border");
@@ -572,11 +713,11 @@ namespace VZ
         // and it only exists for a camera pinned into a corner. Both halves of that
         // sentence are assertions, because a ring that quietly draws nothing from the
         // middle of the map is exactly what the coverage test would trip over.
-        inline constexpr ClippedRect kCentreRing8Clip = ClipRect(RingRect(0u), 8u, 8u, 0.0f, 0.0f);
+        inline constexpr ClippedRect kCentreRing8Clip = ClipRect(RingRect(0u, 0, 0), 8u, 8u, 0.0f, 0.0f);
         static_assert(!kCentreRing8Clip.Valid,
                       "from the centre, ring 8 has nothing inside the field to draw");
         inline constexpr ClippedRect kCornerRing8Clip =
-            ClipRect(RingRect(0u), 8u, 8u, kHalfExtent, kHalfExtent);
+            ClipRect(RingRect(0u, 0, 0), 8u, 8u, kHalfExtent, kHalfExtent);
         static_assert(kCornerRing8Clip.Valid, "from a corner of the field it covers the far half");
         static_assert(kCornerRing8Clip.OriginX == -kHalfExtent, "starting at the far corner");
         static_assert(kCornerRing8Clip.QuadsX == 16u, "16 cells of 128 m to the nearest corner");
@@ -587,6 +728,35 @@ namespace VZ
                       "the eight rectangles of a ring are its 3 072 cells, no more and no less");
         static_assert((kRingCellsPerSide * kRingCellsPerSide) - (kRingHoleCells * kRingHoleCells) == 3072u,
                       "a ring is 64 x 64 minus its 32 x 32 hole");
+
+        // The hole follows the parent ring, so it can sit one cell off on either axis. All
+        // nine offsets must still tile exactly 3 072 cells, with no rectangle degenerate.
+        static_assert(RingCellsAt(0, 0) == 3072u, "a centred hole: 3 072 cells");
+        static_assert(RingCellsAt(-1, 0) == 3072u, "a hole one cell to -X: 3 072 cells");
+        static_assert(RingCellsAt(1, 0) == 3072u, "a hole one cell to +X: 3 072 cells");
+        static_assert(RingCellsAt(0, -1) == 3072u, "a hole one cell to -Z: 3 072 cells");
+        static_assert(RingCellsAt(0, 1) == 3072u, "a hole one cell to +Z: 3 072 cells");
+        static_assert(RingCellsAt(-1, -1) == 3072u, "a hole in the corner: 3 072 cells");
+        static_assert(RingCellsAt(-1, 1) == 3072u, "a hole in the corner: 3 072 cells");
+        static_assert(RingCellsAt(1, -1) == 3072u, "a hole in the corner: 3 072 cells");
+        static_assert(RingCellsAt(1, 1) == 3072u, "a hole in the corner: 3 072 cells");
+        static_assert(RingSmallestRect(0, 0) == 16u, "a centred hole leaves 16 x 16 corners");
+        static_assert(RingSmallestRect(-1, -1) == 15u, "a shifted hole leaves 15 x 15 corners");
+        static_assert(RingSmallestRect(1, 1) == 15u, "in either direction");
+
+        // The hole offset is one cell of the ring, never more: the parent snaps to one of
+        // our cells, we snap to two of them, so the two centres cannot be farther apart.
+        static_assert(RingSnapMetres(0u) == 1.0f, "the block snaps to 1 m - two of its 0.5 m cells");
+        static_assert(RingSnapMetres(1u) == 2.0f, "ring 1 to 2 m");
+        static_assert(RingSnapMetres(8u) == 256.0f, "ring 8 to 256 m: it moves once per 256 m walked");
+        static_assert(HoleOffsetCells(1.0f, 0.0f, 1.0f) == 1, "a parent one of our cells to +X");
+        static_assert(HoleOffsetCells(0.0f, 1.0f, 1.0f) == -1, "and one to -X is -1");
+        static_assert(HoleOffsetCells(0.0f, 0.0f, 1.0f) == 0, "the same centre is 0");
+        static_assert(HoleOffsetCells(6.0f, 0.0f, 1.0f) == 1, "and never more than one cell");
+        static_assert(SnapRingCentre(0.6f, 1u) == 0.0f, "0.6 m on ring 1's 2 m grid is 0");
+        static_assert(SnapRingCentre(1.2f, 1u) == 2.0f, "1.2 m is nearer 2 than 0");
+        static_assert(SnapRingCentre(300.0f, 8u) == 256.0f, "300 m on ring 8's 256 m grid is 256");
+        static_assert(SnapRingCentre(1000.0f, 0u) == 1000.0f, "the block still keeps the camera's metres");
         static_assert(kMaxRectangles == 65u, "65 draws per frame at most: one block and eight rings of eight");
     }
 
@@ -613,14 +783,18 @@ namespace VZ
         static_assert(TerrainDetail::kHalfExtent == HeightField::kHalfMetres,
                       "and the same half-extent");
 
-        // b0: twelve 32-bit values, mirrored by TerrainConstants in Terrain.vs.hlsl. The
+        // b0: fourteen 32-bit values, mirrored by TerrainConstants in Terrain.vs.hlsl. The
         // rectangle's origin, its grid, its cell and its stitch mask *are* the geometry; the
-        // three numbers that follow are what the geomorph ramp needs, and they are per
-        // rectangle because the ramp is a property of the ring, not of the level.
+        // five numbers that follow are what the geomorph ramp needs, and they are per
+        // rectangle because the ramp is a property of the ring, not of the level: this
+        // ring's own centre, where the fade begins and ends measured from it, and where the
+        // rectangle's first cell sits in that ring's grid. The last two used to be implied -
+        // every origin was a multiple of 16 cells, so a local index had the same parity as
+        // the ring's - and stopped being implied when the hole began following the parent.
         //
         // The field bounds are not here - the CPU clips, so the shader never has to. Nor is
         // the altitude bias: the CPU has already resolved it into CellSize.
-        static constexpr u32 kRootConstantCount = 12u;
+        static constexpr u32 kRootConstantCount = 14u;
 
         struct DrawConstants
         {
@@ -633,10 +807,12 @@ namespace VZ
             f32 OriginX = 0.0f;                                                 // world metres of MinX/MinZ
             f32 OriginZ = 0.0f;
             u32 StitchMask = 0u;                                                // 1:+Z 2:-Z 4:+X 8:-X
-            f32 CentreX = 0.0f;                                                 // the clipmap centre, world m
+            f32 CentreX = 0.0f;                                                 // *this ring's* centre, world m
             f32 CentreZ = 0.0f;
             f32 MorphStartMetres = 0.0f;                                        // ramp begins at this
             f32 MorphEndMetres = 0.0f;                                          // ...and is complete here
+            i32 CellOffsetX = 0;                                                // first cell, in cells from the centre
+            i32 CellOffsetZ = 0;
         };
 
         static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
@@ -660,7 +836,9 @@ namespace VZ
             u32 VertexCount = 0u;           // 72 for a tree, 36 for a block
             u32 FillMode = 0u;              // 0 solid, 1 wireframe (the land is drawn as both)
             u32 Index = 0u;                 // which landmark of the field, for the trace
-            u32 Pad = 0u;                   // written, so the block never carries stale bytes
+            u32 Pad0 = 0u;                  // written, so the block never carries stale bytes
+            u32 Pad1 = 0u;                  // the terrain's b0 grew to 14; this block follows
+            u32 Pad2 = 0u;
         };
 
         static_assert(sizeof(LandmarkConstants) == (kRootConstantCount * 4u),
@@ -675,7 +853,7 @@ namespace VZ
             f32 OriginX = 0.0f;
             f32 OriginZ = 0.0f;
             f32 CellSize = 0.0f;
-            f32 MorphStartMetres = 0.0f;
+            f32 MorphStartMetres = 0.0f;    // Chebyshev metres from *this ring's* centre
             f32 MorphEndMetres = 0.0f;
             u32 QuadsX = 0u;
             u32 QuadsZ = 0u;
@@ -683,6 +861,8 @@ namespace VZ
             u32 StitchMask = 0u;
             u32 Lod = 0u;
             u32 Ring = 0u;
+            i32 CellOffsetX = 0;            // first cell, in cells from that centre
+            i32 CellOffsetZ = 0;
         };
 
         // b1: written into the upload ring by the caller every frame.
@@ -873,9 +1053,9 @@ namespace VZ
 
         // ---- the two LOD modes -------------------------------------------------
         //
-        // Auto is the default and it is the clipmap: nine concentric rings around the
-        // camera, rebuilt per frame from one snapped centre, with the base level decided by
-        // the altitude bias below.
+        // Auto is the default and it is the clipmap: nine nested rings around the camera,
+        // rebuilt per frame from one snapped centre *per ring*, with the base level decided
+        // by the altitude bias below.
         //
         // '1'..'4' *pin* that base level: the rings stay, the centre stays on the camera,
         // but the block under it is drawn at level 0..3 instead of at the level the altitude
@@ -942,8 +1122,23 @@ namespace VZ
         u32 StitchedEdgeCount() const noexcept { return m_StitchedEdges; }
 
         // The snapped centre the rings are built around, in world metres.
+        // The centre the maps, the trace and the near grid are anchored on: the block's,
+        // i.e. ring 0's. Every ring has its own now - see RingCentreX/RingCentreZ - and the
+        // two are the same number only for ring 0.
         f32 CentreX() const noexcept { return m_CentreX; }
         f32 CentreZ() const noexcept { return m_CentreZ; }
+
+        // Ring `ring`'s own snapped centre. This is what the ring's rectangle list was built
+        // from, what its morph ramp is measured from, and what the tests check is a multiple
+        // of that ring's 2 * cell grid.
+        f32 RingCentreX(u32 ring) const noexcept
+        {
+            return m_RingCentreX[(ring < kLodCount) ? ring : 0u];
+        }
+        f32 RingCentreZ(u32 ring) const noexcept
+        {
+            return m_RingCentreZ[(ring < kLodCount) ? ring : 0u];
+        }
 
         // True when the camera is inside the LOD 0 block - which is the property the
         // snapping exists for, so it is reported instead of being taken for granted.
@@ -981,6 +1176,9 @@ namespace VZ
         long LastResult() const noexcept { return m_LastResult; }
 
     private:
+        // One rectangle into the draw list. The centre is the *ring's*, and the two cell
+        // offsets are where the rectangle's first vertex sits in that ring's grid - they
+        // travel into b0 because the shader's morph decides "odd vertex" from them.
         void AppendRect(const TerrainDetail::ClippedRect& clipped, u32 ring, u32 lod) noexcept;
         void RefreshCounters() noexcept;
 
@@ -1018,8 +1216,10 @@ namespace VZ
         u32 m_TrianglesDrawn = 0;
         u32 m_StitchedEdges = 0;
 
-        f32 m_CentreX = 0.0f;
+        f32 m_CentreX = 0.0f;                                  // ring 0's centre
         f32 m_CentreZ = 0.0f;
+        f32 m_RingCentreX[kLodCount] = {};                     // one snapped centre per ring
+        f32 m_RingCentreZ[kLodCount] = {};
         bool m_CameraOverBlock = false;
         u32 m_BaseLodOffset = 0u;
         f32 m_AltitudeMetres = 0.0f;

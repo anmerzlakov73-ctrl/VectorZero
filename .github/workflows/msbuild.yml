@@ -1272,13 +1272,14 @@ jobs:
           exit 1
         }
 
-        # The pass reports the structure it built: nine concentric rings of 64 x 64 cells
-        # around a 32 m block of half-metre cells, the centre snapped to 2 * the base cell
-        # (1 m on the ground), clipped to the 4 km field. A number here that disagrees with
-        # TerrainPass.h means the CPU and the shader are drawing different rings.
+        # The pass reports the structure it built: nine rings of 64 x 64 cells around a 32 m
+        # block of half-metre cells, every ring snapped to 2 of its own cells and every hole
+        # cut around the ring inside it, clipped to the 4 km field. A number here that
+        # disagrees with TerrainPass.h means the CPU and the shader are drawing different
+        # rings.
         $expected = @(
-          'terrain: 9 concentric rings around a 32 m block of 50 cm cells, centre snapped to 2 * the base cell (1 m on the ground), the outer quarter of every ring morphed; solid, wireframe and landmark PSOs ready (G toggles, 1..4 pin the base level, L returns it to the altitude, B drops scale references)',
-          'terrain: rings 0 = 50 cm cells in 32 m, 1 = 1 m cells in 64 m, 2 = 2 m cells in 128 m, 3 = 4 m cells in 256 m, 4 = 8 m cells in 512 m, 5 = 16 m cells in 1024 m, 6 = 32 m cells in 2048 m, 7 = 64 m cells in 4096 m, 8 = 128 m cells in 8192 m, clipped to +-2048 m, one level per ring, the stack shifted by the altitude bias, morphed over the outer quarter of every ring',
+          'terrain: 9 rings around a 32 m block of 50 cm cells, each ring snapped to 2 of its own cells (1 m for the block on the ground, up to 256 m for the outermost), every hole cut around the ring inside it, the outer quarter of every ring morphed; solid, wireframe and landmark PSOs ready (G toggles, 1..4 pin the base level, L returns it to the altitude, B drops scale references)',
+          'terrain: rings 0 = 50 cm cells in 32 m, 1 = 1 m cells in 64 m, 2 = 2 m cells in 128 m, 3 = 4 m cells in 256 m, 4 = 8 m cells in 512 m, 5 = 16 m cells in 1024 m, 6 = 32 m cells in 2048 m, 7 = 64 m cells in 4096 m, 8 = 128 m cells in 8192 m, clipped to +-2048 m, one level and one snap grid per ring, every hole cut around the ring inside it, the stack shifted by the altitude bias, morphed over the outer quarter of every ring',
           # The ground is a texture, and this is the line that says which one: the grid,
           # the texel size, the relief and the binding (a root table at t1 plus a static
           # CLAMP sampler at s0). A run that fell back to the archipelago says so here.
@@ -1297,7 +1298,7 @@ jobs:
           # is why this is two substrings rather than one line: the level, the cells and the
           # triangle count are what the bias decides.
           'terrain: base LOD 0 - camera ',
-          '- cells 50/100/200/400/800/1600/3200/6400/12800 cm, 50752 tris',
+          '- cells 50/100/200/400/800/1600/3200/6400/12800 cm, 50624 tris',
           'pixels drawn ('
         )
         foreach ($needle in $expected) {
@@ -1363,39 +1364,43 @@ jobs:
         # Exact lines, not patterns: each one is a property, and a run that printed a
         # different number would be a run whose test no longer describes the clipmap.
         $expected = @(
-          'terrain-lod-test: clipmap - 9 concentric rings of 64x64 cells around a 32 m block, cells 50 cm..128 m doubling per ring, base level 0..3 by altitude, snapped to 2 * the base cell, clipped to +-2048 m',
+          'terrain-lod-test: clipmap - 9 rings of 64x64 cells around a 32 m block, cells 50 cm..128 m doubling per ring, base level 0..3 by altitude, each ring snapped to 2 of its own cells and its hole cut around the ring inside it, clipped to +-2048 m',
           # Both extreme corners: the field cuts the outer rings hardest there, and those are
           # the rectangles whose clip rounds outward to a 128 m grid from a 1 m snap.
-          'terrain-lod-test: centre - south-west corner, camera (-1904.0, -1904.0) snapped to (-1904.0, -1904.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: centre - south-west corner, camera (-1904.0, -1904.0) snapped to (-1904.0, -1904.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0, 9 ring(s) on their own grid',
           'terrain-lod-test: coverage - 45 rect(s) tile the 4096 m field exactly once at 315844 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
           'terrain-lod-test: seams - 58 stitched edge(s) over 45 rect(s), all on a ring boundary inside the field, 0 wrong',
-          'terrain-lod-test: centre - north-east corner, camera (1904.0, 1904.0) snapped to (1904.0, 1904.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: centre - north-east corner, camera (1904.0, 1904.0) snapped to (1904.0, 1904.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0, 9 ring(s) on their own grid',
           'terrain-lod-test: coverage - 45 rect(s) tile the 4096 m field exactly once at 315844 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
           'terrain-lod-test: seams - 58 stitched edge(s) over 45 rect(s), all on a ring boundary inside the field, 0 wrong',
           # The border itself: a camera on the south edge loses the far half of every ring.
-          'terrain-lod-test: centre - south edge, camera (0.0, -1990.0) snapped to (0.0, -1990.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: centre - south edge, camera (0.0, -1990.0) snapped to (0.0, -1990.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0, 9 ring(s) on their own grid',
           'terrain-lod-test: coverage - 43 rect(s) tile the 4096 m field exactly once at 315844 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
           'terrain-lod-test: seams - 56 stitched edge(s) over 43 rect(s), all on a ring boundary inside the field, 0 wrong',
-          'terrain-lod-test: centre - middle, camera (0.0, 0.0) snapped to (0.0, 0.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: centre - middle, camera (0.0, 0.0) snapped to (0.0, 0.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0, 9 ring(s) on their own grid',
           'terrain-lod-test: coverage - 57 rect(s) tile the 4096 m field exactly once at 315844 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
           'terrain-lod-test: seams - 76 stitched edge(s) over 57 rect(s), all on a ring boundary inside the field, 0 wrong',
-          'terrain-lod-test: centre - north-east edge, camera (1984.0, 1984.0) snapped to (1984.0, 1984.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0',
+          'terrain-lod-test: centre - north-east edge, camera (1984.0, 1984.0) snapped to (1984.0, 1984.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0, 9 ring(s) on their own grid',
           'terrain-lod-test: coverage - 35 rect(s) tile the 4096 m field exactly once at 315844 probe(s): 0 gap(s), 0 overlap(s), 0 level mismatch(es), 0 bad bounds',
           'terrain-lod-test: seams - 42 stitched edge(s) over 35 rect(s), all on a ring boundary inside the field, 0 wrong',
-          # One metre per step is exactly the snap now, so every one of the 3 800 steps is a
-          # step across a grid line - and the centre follows it one metre at a time instead of
-          # sixteen.
-          'terrain-lod-test: walk - 3801 step(s) of 1.0 m from (-1900.0, -1900.0) to (1900.0, 1900.0): 0 step(s) off the LOD 0 block, 0 wrong level(s), 0 coverage miss(es), 3800 centre move(s) of at most one 1.0 m cell',
-          # Pin the base, keep the rings: 51 330 / 45 186 / 39 042 / 32 898 triangles, strictly
+          # One metre per step is exactly the block's snap now, so every one of the 3 800
+          # steps is a step across a grid line - and the block follows it one metre at a time
+          # instead of sixteen.
+          # Every ring snaps to two of its own cells, so the ladder of moves is the fix
+          # stated as arithmetic: 3 800 moves for the block on its 1 m grid, halving each
+          # ring out to 14 for the 128 m one. A ring that moved once per metre again - the
+          # bug the far mountains showed - would report 3 800 for all nine and fail here.
+          'terrain-lod-test: walk - 3801 step(s) of 1.0 m from (-1900.0, -1900.0) to (1900.0, 1900.0): 0 step(s) off the LOD 0 block, 0 wrong level(s), 0 coverage miss(es), 3800 block move(s), rings moved 3800/1900/950/476/238/118/60/30/14 time(s), 1 cell hole offset at most, 0 ring violation(s)',
+          # Pin the base, keep the rings: 51 200 / 45 056 / 38 912 / 32 768 triangles, strictly
           # fewer at each step, and 'L' gives the base back to the altitude.
-          'terrain-lod-test: pinned - base LOD 0..3 over one camera: 51330 / 45186 / 39042 / 32898 tris in 60 / 52 / 44 / 36 rect(s), the rings kept and restitched, and L restored auto at base 0',
+          'terrain-lod-test: pinned - base LOD 0..3 over one camera: 51200 / 45056 / 38912 / 32768 tris in 57 / 49 / 41 / 33 rect(s), the rings kept and restitched, and L restored auto at base 0',
           # The altitude bias, on the same column as the launch view: 10, 60, 120 and 200 m
           # above the ground are the four bands, and the stack gets *cheaper* with each one
-          # (51 136 -> 44 992 -> 38 848 -> 32 576 triangles) because the three finest rings
+          # (51 008 -> 44 864 -> 38 720 -> 32 576 triangles) because the three finest rings
           # fall inside the block and are clipped away. The test also tiles the field exactly
           # once at every altitude and checks the seam bits, so the line is a claim about the
           # rectangles, not about the count.
-          'terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, 51136/44992/38848/32576 tris in 58/50/42/34 rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground',
+          'terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, 51008/44864/38720/32576 tris in 58/50/42/34 rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground',
           # The scale references: 64 sites of the 16 x 16 lattice are land above 2 m and under
           # a 0.34 slope, 48 of them trees with a 12..18 m trunk and a 4 m crown, 16 of them
           # 4 m blocks. A moved lattice, a dropped rule or a tree that shrank fails here, with
@@ -1420,13 +1425,14 @@ jobs:
 
         Write-Host "terrain clipmap regression OK: the block is under the camera and snapped to the grid, the 4 km field is tiled exactly once, seams exist only on ring boundaries, a 9-ring diagonal walk never leaves the block, pinning moves the base and keeps the rings, the altitude bias makes the stack cheaper the higher the eye, and the scale references stand on land"
 
-    # The terrain: nine concentric rings, every level at once, seams morphed 2:1.
+    # The terrain: nine rings with their own snap grids, every level at once, seams morphed
+    # 2:1.
     #
     # The cube draws are off by default now, so a plain --smoke run *is* the ground: no
     # --with-cubes, no occlusion behind it. The field is 4 096 m across at every level; a
     # level changes the cell inside a ring and never the field, so the four pinned runs
-    # below read the triangle count back from the pass - 50 752 triangles with the base on
-    # the ground down to 32 320 with the whole stack three levels up. Pinning moved the
+    # below read the triangle count back from the pass - 50 624 triangles with the base on
+    # the ground down to 32 192 with the whole stack three levels up. Pinning moved the
     # *base* of the stack when the world grew: one uniform level 0 grid over 4 km would be
     # 25 million vertices for a diagnostic. What must hold instead is that every pinned step
     # is strictly cheaper than the one below it, with the rings and their seams still there.
@@ -1437,7 +1443,7 @@ jobs:
     #
     # The sixth run is the default one: nine rings around a camera standing on the south
     # beach. Its line is quoted exactly, because it is the whole clipmap in one string: 58
-    # rectangles, 4096/3072/3072/3072/3072/3072/3072/2752/96 quads per level, 50 752
+    # rectangles, 4096/3072/3072/3072/3072/3072/3072/2688/96 quads per level, 50 624
     # triangles and 79 stitched edges. The level maps beneath it are the coverage: the finest
     # ring under the camera, level 7 out at 2 km, level 8 on the far border.
     - name: 'Run smoke test (terrain: four pinned base levels, clipmap rings, wireframe)'
@@ -1500,13 +1506,13 @@ jobs:
 
         # base level -> triangles and stitched edges for the same camera. Nine rings at every
         # base: what changes is the cell under the camera and therefore how much of the field
-        # the block covers - so the count strictly falls, 50 752 -> 32 320, and the seams stay
+        # the block covers - so the count strictly falls, 50 624 -> 32 192, and the seams stay
         # because the rings stayed.
         $levels = @(
-          @{ Lod = 0; Triangles = 50752; Edges = 79; Snap = '1.0' },
-          @{ Lod = 1; Triangles = 44608; Edges = 67; Snap = '2.0' },
-          @{ Lod = 2; Triangles = 38464; Edges = 55; Snap = '4.0' },
-          @{ Lod = 3; Triangles = 32320; Edges = 43; Snap = '8.0' }
+          @{ Lod = 0; Triangles = 50624; Edges = 79; Snap = '1.0' },
+          @{ Lod = 1; Triangles = 44480; Edges = 67; Snap = '2.0' },
+          @{ Lod = 2; Triangles = 38336; Edges = 55; Snap = '4.0' },
+          @{ Lod = 3; Triangles = 32192; Edges = 43; Snap = '8.0' }
         )
 
         $coverage = @{}
@@ -1573,7 +1579,7 @@ jobs:
           Stop-WithTrace "--smoke with no --terrain-lod exited with code $($auto.ExitCode)" $auto.Trace
         }
 
-        $autoLine = 'terrain: clipmap 58 rect(s) (0:4096 1:3072 2:3072 3:3072 4:3072 5:3072 6:3072 7:2752 8:96 quads) 50752 tris | 79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
+        $autoLine = 'terrain: clipmap 58 rect(s) (0:4096 1:3072 2:3072 3:3072 4:3072 5:3072 6:3072 7:2688 8:96 quads) 50624 tris | 79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
         if ($auto.Trace.IndexOf($autoLine) -lt 0) {
           Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoLine')" $auto.Trace
         }
@@ -1628,9 +1634,9 @@ jobs:
         if ($swRun.Trace.IndexOf('camera: terrain corner view - south-west corner') -lt 0) {
           Stop-WithTrace 'the south-west corner run did not report its viewpoint' $swRun.Trace
         }
-        $swLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:1056 6:928 7:864 8:765 quads) 36802 tris | 58 stitched edge(s) | centre (-1904.0, -1904.0) snapped to 1.0 m | camera (-1904.0, -34.0, -1904.0)'
+        $swLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 58 stitched edge(s) | centre (-1904.0, -1904.0) snapped to 1.0 m | camera (-1904.0, -34.0, -1904.0)'
         if ($swRun.Trace.IndexOf($swLine) -lt 0) {
-          Stop-WithTrace "the south-west run did not build its rings around (-128, -128) (expected '$swLine')" $swRun.Trace
+          Stop-WithTrace "the south-west run did not build its rings around (-1904, -1904) (expected '$swLine')" $swRun.Trace
         }
 
         $neRun = Invoke-Terrain 'corner-ne' @('--terrain-corner-ne')
@@ -1640,9 +1646,9 @@ jobs:
         if ($neRun.Trace.IndexOf('camera: terrain corner view - north-east corner') -lt 0) {
           Stop-WithTrace 'the north-east corner run did not report its viewpoint' $neRun.Trace
         }
-        $neLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:1056 6:928 7:864 8:765 quads) 36802 tris | 58 stitched edge(s) | centre (1904.0, 1904.0) snapped to 1.0 m | camera (1904.0, -34.0, 1904.0)'
+        $neLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 58 stitched edge(s) | centre (1904.0, 1904.0) snapped to 1.0 m | camera (1904.0, -34.0, 1904.0)'
         if ($neRun.Trace.IndexOf($neLine) -lt 0) {
-          Stop-WithTrace "the north-east run did not build its rings around (128, 128) (expected '$neLine')" $neRun.Trace
+          Stop-WithTrace "the north-east run did not build its rings around (1904, 1904) (expected '$neLine')" $neRun.Trace
         }
 
         $swLevels = @(Get-TerrainLevels $swRun.Trace)
@@ -1701,13 +1707,13 @@ jobs:
           Stop-WithTrace ("the two corner maps are not each other's 180 degree rotation (mirrored: {0}; north-east: {1}) - the rings are not symmetric about the origin" -f ($mirror -join ' '), ($neLevels -join ' ')) $neRun.Trace
         }
 
-        Write-Host ("::notice::terrain: pinned base 0 costs {0} tris and covers {1:N0} px, 1 {2} tris / {3:N0} px, 2 {4} / {5:N0}, 3 {6} / {7:N0}; wireframe at base 0 covers {8:N0} px; rings from the south beach: 58 rect(s) 50752 tris with 79 stitched edge(s)" -f `
+        Write-Host ("::notice::terrain: pinned base 0 costs {0} tris and covers {1:N0} px, 1 {2} tris / {3:N0} px, 2 {4} / {5:N0}, 3 {6} / {7:N0}; wireframe at base 0 covers {8:N0} px; rings from the south beach: 58 rect(s) 50624 tris with 79 stitched edge(s)" -f `
           $levels[0].Triangles, $coverage[0], $levels[1].Triangles, $coverage[1],
           $levels[2].Triangles, $coverage[2], $levels[3].Triangles, $coverage[3], $wireDrawn)
         Write-Host ("::notice::terrain corners: south-west ({0}); north-east ({1})" -f `
           ($swLevels -join ' '), ($neLevels -join ' '))
 
-        Write-Host "terrain OK: four pinned base levels each reporting its own triangles, wireframe distinct, and the rings - 58 rectangles, 50 752 triangles, 79 stitched edges on the beach and 45 rectangles at both opposite corners - rebuilt around the camera"
+        Write-Host "terrain OK: four pinned base levels each reporting its own triangles, wireframe distinct, and the rings - 58 rectangles, 50 624 triangles, 79 stitched edges on the beach and 45 rectangles at both opposite corners - rebuilt around the camera"
 
     # DRED in a build that does not arm it by default.
     #
