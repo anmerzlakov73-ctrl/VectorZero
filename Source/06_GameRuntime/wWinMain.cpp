@@ -550,7 +550,11 @@ namespace
         const VZ::u32 ring = rect.Lod - base;
         if (ring >= (VZ::TerrainPass::kLodCount - 1u)) return 0u;
 
-        const VZ::f32 half = VZ::TerrainDetail::RingHalfMetres(ring);
+        // The square this ring bounds is measured at the *level* it is drawn at: ring 0 at
+        // base 1 is 32 cells of 4 m, i.e. 128 m across, not 64. RingHalfMetres takes a level,
+        // so the level is what it is given - passing the ring index would be right only on
+        // the ground, which is exactly the kind of mistake this test exists to make loud.
+        const VZ::f32 half = VZ::TerrainDetail::RingHalfMetres(rect.Lod);
         const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
         const VZ::f32 maxX = rect.OriginX + (static_cast<VZ::f32>(rect.QuadsX) * rect.CellSize);
         const VZ::f32 maxZ = rect.OriginZ + (static_cast<VZ::f32>(rect.QuadsZ) * rect.CellSize);
@@ -1026,22 +1030,25 @@ namespace
             if (pinned.TriangleCount() != tris[0]) ++failures;
         }
 
-        wchar_t line[320] = {};
+        // 512, not 320: this line is the longest in the test (four bands, four triangle
+        // counts, four rectangle counts and the sentence that says what they mean), and a
+        // buffer that cuts it at "...the 8 ring" turns a passing test into a failing needle.
+        wchar_t line[512] = {};
         VZ::u32 length = 0;
-        AppendText(line, 320, length, L"terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, ");
+        AppendText(line, 512, length, L"terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, ");
         for (VZ::u32 band = 0u; band < 4u; ++band)
         {
-            if (band != 0u) AppendText(line, 320, length, L"/");
-            AppendUnsigned(line, 320, length, tris[band]);
+            if (band != 0u) AppendText(line, 512, length, L"/");
+            AppendUnsigned(line, 512, length, tris[band]);
         }
-        AppendText(line, 320, length, L" tris in ");
+        AppendText(line, 512, length, L" tris in ");
         for (VZ::u32 band = 0u; band < 4u; ++band)
         {
-            if (band != 0u) AppendText(line, 320, length, L"/");
-            AppendUnsigned(line, 320, length, rects[band]);
+            if (band != 0u) AppendText(line, 512, length, L"/");
+            AppendUnsigned(line, 512, length, rects[band]);
         }
-        AppendText(line, 320, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the 8 rings of the ground");
-        AppendText(line, 320, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+        AppendText(line, 512, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the 8 rings of the ground");
+        AppendText(line, 512, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
     }
