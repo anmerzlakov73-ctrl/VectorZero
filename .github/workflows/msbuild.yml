@@ -784,6 +784,21 @@ jobs:
           exit 1
         }
         Write-Host "::notice::streamed world: $entityCount entities in $chunkCount chunks, camera in chunk ($($Matches[3]), $($Matches[4]))"
+
+        # The same frame, from above. This view stands 110 m over the field, which is two
+        # bands up, so the ring stack starts at LOD 2: the block under the camera is drawn at
+        # 8 m and the rings at 16/32/64 m, and the ground costs 1 280 triangles instead of
+        # the 2 816 it costs at eye level. Checked on the frame whose culling numbers are
+        # measured here, not only in --terrain-lod-test, because the bias has to reach the
+        # draw list of a real camera to be worth anything.
+        if ($trace.IndexOf('terrain: base LOD 2 - camera ') -lt 0) {
+          Write-Host "::error::the cube view's terrain did not shift two levels up for a camera 110 m above the field - the altitude bias never reached the frame. trace: $trace"
+          exit 1
+        }
+        if ($trace.IndexOf('- cells 8/16/32/64 m, ') -lt 0) {
+          Write-Host "::error::the cube view's terrain is not drawn at 8/16/32/64 m cells. trace: $trace"
+          exit 1
+        }
         $telemetryLine = [regex]::Match($trace, 'telemetry: VectorZero.*ms').Value
         Write-Host "::notice::$telemetryLine"
 
@@ -1274,6 +1289,13 @@ jobs:
           'streaming off - the ground needs no entities',
           'cubes: hidden',
           'terrain: wireframe (--terrain-wire)',
+          # The altitude bias on the ground: the camera stands a few metres over a field of a
+          # few metres, so the block under it is drawn at the finest level and the line says
+          # so. The ground height itself is the baked field's and is not quoted here, which
+          # is why this is two substrings rather than one line: the level, the cells and the
+          # triangle count are what the bias decides.
+          'terrain: base LOD 0 - camera ',
+          '- cells 2/4/8/16 m, 2816 tris',
           'pixels drawn ('
         )
         foreach ($needle in $expected) {
@@ -1347,6 +1369,13 @@ jobs:
           'terrain-lod-test: seams - 16 stitched edge(s) over 17 rect(s), all on a ring boundary inside the field, 0 wrong',
           'terrain-lod-test: walk - 497 step(s) of 0.5 m from (-124.0, -124.0) to (124.0, 124.0): 0 step(s) off the LOD 0 block, 0 wrong level(s), 0 coverage miss(es), 16 centre move(s) of at most one 16 m cell',
           'terrain-lod-test: pinned - LOD 0..3 as one 256 m rectangle each, no seams: 32768 / 8192 / 2048 / 512 tris, and L restored 20 ring rectangles',
+          # The altitude bias, on the same column as the launch view: 10, 60, 120 and 200 m
+          # above the ground are the four bands, and the triangle count falls with each one
+          # (2 816 -> 2 048 -> 1 280 -> 512) because the block under the camera is drawn at
+          # 2, 4, 8, 16 m instead of always at 2. The test also tiles the field exactly once
+          # at every altitude and checks the seam bits, so the line is a claim about the
+          # rectangles, not about the count.
+          'terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, 2816/2048/1280/512 tris in 12/7/2/1 rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, and a pinned LOD 0 at 200 m still LOD 0',
           'terrain-lod-test:   01223333 11223333 22223333 22223333 33333333 33333333 33333333 33333333',
           'terrain-lod-test:   33333333 33333333 33333333 33333333 33332222 33332222 33332211 33332210',
           'terrain-lod-test: passed'
