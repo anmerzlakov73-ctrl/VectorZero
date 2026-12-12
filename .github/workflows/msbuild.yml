@@ -249,6 +249,27 @@ jobs:
         }
         Write-Host "::notice::cooked the unit-cube meshlet table: $meshletBytes bytes"
 
+        # The world height field is the terrain's only input: a 512 x 512 R32_FLOAT grid
+        # the vertex shader samples. If the cook silently stops writing it, the runtime
+        # falls back to the baked base field - ground, but not *the* ground - so the size
+        # and the magic are pinned here, where the reason is visible.
+        $heightmapFile = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Terrain/world.heightmap.bin"
+        if (-not (Test-Path $heightmapFile)) {
+          Write-Host "::error::the cooker did not write the world height map ($heightmapFile)"
+          exit 1
+        }
+        $heightmapBytes = (Get-Item $heightmapFile).Length
+        if ($heightmapBytes -ne 1048608) {
+          Write-Host "::error::world.heightmap.bin is $heightmapBytes bytes, expected 1048608 (32-byte header + 512*512 R32_FLOAT)"
+          exit 1
+        }
+        $magic = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($heightmapFile), 0, 4)
+        if ($magic -ne 'VZH1') {
+          Write-Host "::error::world.heightmap.bin does not start with 'VZH1' (found '$magic')"
+          exit 1
+        }
+        Write-Host "::notice::cooked the world height map: $heightmapBytes bytes, magic VZH1, 0.5 m texels over 256 m"
+
     # /WX is passed as an explicit compiler flag, not as /p:TreatWarningsAsErrors:
     # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
     # ClCompile (<TreatWarningAsErrors>), and a *property* of similar name never
@@ -1241,6 +1262,16 @@ jobs:
         $expected = @(
           'terrain: 4 concentric rings around a 64 m block, centre snapped to 16 m',
           'terrain: rings 0 = 2 m cells in 64 m, 1 = 4 m cells in 128 m, 2 = 8 m cells in 256 m, 3 = 16 m cells in 512 m, clipped to +-128 m, one level per ring',
+          # The ground is a texture, and this is the line that says which one: the grid,
+          # the texel size, the relief and the binding (a root table at t1 plus a static
+          # CLAMP sampler at s0). A run that fell back to the base field says so here.
+          'terrain: height field 512x512 R32_FLOAT, 50 cm texels over 256 m, from ',
+          'range ',
+          'sampler: t1 root table [2] + static linear CLAMP s0',
+          # No --with-cubes, so no streamed world at all: not "a world that drew nothing",
+          # an empty one, with the count in the line to prove it.
+          'world: 0 entities in 0 chunks',
+          'streaming off - the ground needs no entities',
           'cubes: hidden',
           'terrain: wireframe (--terrain-wire)',
           'pixels drawn ('

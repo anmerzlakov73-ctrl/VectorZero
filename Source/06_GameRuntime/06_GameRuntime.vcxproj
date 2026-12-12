@@ -182,10 +182,62 @@
     <VZ_CookerExe>$(OutDir)05_AssetCooker.exe</VZ_CookerExe>
     <VZ_ShaderSource>$(VZ_RootDir)Assets\Shaders</VZ_ShaderSource>
     <VZ_ShaderOutput>$(VZ_RootDir)Assets\Cooked\Shaders</VZ_ShaderOutput>
+    <VZ_TerrainSource>$(VZ_RootDir)Assets\Terrain</VZ_TerrainSource>
+    <VZ_TerrainOutput>$(VZ_RootDir)Assets\Cooked\Terrain</VZ_TerrainOutput>
   </PropertyGroup>
+
+  <!-- Everything the cooker reads and everything it writes, as item lists.
+
+       A hand-written list of sources went stale exactly the way a hand-written list
+       always does: it named four of the eight shaders, so editing Terrain.vs.hlsl or
+       TriangleCull.hlsl did not re-cook anything and the runtime kept loading the
+       previous build's blob. Both lists are derived now:
+
+         Inputs   every .hlsl and .hlsli in Assets\Shaders, the manifest that lists the
+                  entry points, the optional user height map in Assets\Terrain (a .f32,
+                  .r16 or .raw file - whichever exists, the newest one decides), the
+                  cooker itself (a rebuilt cooker must re-cook), and the cooker's own
+                  source header that defines the height map format.
+         Outputs  every .dxil the manifest produces plus the cooked height map and the
+                  meshlet table. One cooked blob is the target's stamp: if all of them
+                  are newer than every input, the cook is skipped.
+
+       The list of .dxil names is the one thing that cannot be globbed (the manifest is
+       the authority on entry points), so it is written out and kept in step with
+       shaders.manifest - the CI step "Cook shaders" asserts the exact set. -->
+  <ItemGroup>
+    <VZ_ShaderInput Include="$(VZ_ShaderSource)\*.hlsl" />
+    <VZ_ShaderInput Include="$(VZ_ShaderSource)\*.hlsli" />
+    <VZ_ShaderInput Include="$(VZ_ShaderSource)\shaders.manifest" />
+    <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.f32" Condition="Exists('$(VZ_TerrainSource)\heightmap.f32')" />
+    <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.r16" Condition="Exists('$(VZ_TerrainSource)\heightmap.r16')" />
+    <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.raw" Condition="Exists('$(VZ_TerrainSource)\heightmap.raw')" />
+    <VZ_ShaderInput Include="$(VZ_CookerExe)" />
+    <!-- One line per shaders.manifest row, in the manifest's order: 17 blobs. -->
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.vs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\MeshTriangles.vs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.ps.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\MeshTable.vs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\MeshTableTriangles.vs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\MeshTable.ps.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Cull.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\CullArgs.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\CullAgain.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\CullArgsAgain.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\ConeCull.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TriangleCull.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TriangleArgs.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Terrain.vs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Terrain.ps.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZ.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZMips.cs.dxil" />
+    <VZ_CookedOutput Include="$(VZ_TerrainOutput)\world.heightmap.bin" />
+    <VZ_CookedOutput Include="$(VZ_RootDir)Assets\Cooked\Meshes\unit_cube.meshlets.bin" />
+  </ItemGroup>
+
   <Target Name="CookShaders" BeforeTargets="ClCompile" DependsOnTargets="ResolveProjectReferences"
-          Inputs="$(VZ_ShaderSource)\Mesh.hlsl;$(VZ_ShaderSource)\MeshTable.hlsl;$(VZ_ShaderSource)\Cull.hlsl;$(VZ_ShaderSource)\shaders.manifest;$(VZ_CookerExe)"
-          Outputs="$(VZ_ShaderOutput)\Mesh.vs.dxil;$(VZ_ShaderOutput)\Mesh.ps.dxil;$(VZ_ShaderOutput)\MeshTable.vs.dxil;$(VZ_ShaderOutput)\MeshTable.ps.dxil;$(VZ_ShaderOutput)\Cull.cs.dxil;$(VZ_ShaderOutput)\CullArgs.cs.dxil">
+          Inputs="@(VZ_ShaderInput)"
+          Outputs="@(VZ_CookedOutput)">
     <Message Importance="high" Text="AssetCooker: compiling $(VZ_ShaderSource)\*.hlsl into $(VZ_ShaderOutput)" />
     <!-- 9009 is the least useful error MSBuild can give; say what is actually wrong. -->
     <Error Condition="!Exists('$(VZ_CookerExe)')"

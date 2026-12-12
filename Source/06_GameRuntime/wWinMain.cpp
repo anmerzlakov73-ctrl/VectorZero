@@ -498,7 +498,7 @@ namespace
     {
         VZ::u32 failures = 0u;
 
-        const VZ::f32 camera[3] = { probe.X, VZ::TerrainPass::TerrainHeightAt(probe.X, probe.Z) + 2.0f, probe.Z };
+        const VZ::f32 camera[3] = { probe.X, VZ::TerrainPass::SampleHeight(probe.X, probe.Z) + 2.0f, probe.Z };
         VZ::TerrainPass terrain;
         terrain.UpdateLods(camera);
 
@@ -564,7 +564,7 @@ namespace
 
     VZ::u32 RunTerrainLodCoverage(const TerrainLodProbe& probe) noexcept
     {
-        const VZ::f32 camera[3] = { probe.X, VZ::TerrainPass::TerrainHeightAt(probe.X, probe.Z) + 2.0f, probe.Z };
+        const VZ::f32 camera[3] = { probe.X, VZ::TerrainPass::SampleHeight(probe.X, probe.Z) + 2.0f, probe.Z };
         VZ::TerrainPass terrain;
         terrain.UpdateLods(camera);
 
@@ -639,7 +639,7 @@ namespace
 
     VZ::u32 RunTerrainLodSeams(const TerrainLodProbe& probe) noexcept
     {
-        const VZ::f32 camera[3] = { probe.X, VZ::TerrainPass::TerrainHeightAt(probe.X, probe.Z) + 2.0f, probe.Z };
+        const VZ::f32 camera[3] = { probe.X, VZ::TerrainPass::SampleHeight(probe.X, probe.Z) + 2.0f, probe.Z };
         VZ::TerrainPass terrain;
         terrain.UpdateLods(camera);
 
@@ -714,7 +714,7 @@ namespace
             const VZ::f32 t = static_cast<VZ::f32>(index) / static_cast<VZ::f32>(steps);
             const VZ::f32 x = start + ((finish - start) * t);
             const VZ::f32 z = x;
-            const VZ::f32 camera[3] = { x, VZ::TerrainPass::TerrainHeightAt(x, z) + 2.0f, z };
+            const VZ::f32 camera[3] = { x, VZ::TerrainPass::SampleHeight(x, z) + 2.0f, z };
             terrain.UpdateLods(camera);
 
             if (!terrain.CameraOverCentreBlock()) ++leftBlock;
@@ -781,7 +781,7 @@ namespace
     // each). 'L' must bring the rings back.
     VZ::u32 RunTerrainLodPinned() noexcept
     {
-        const VZ::f32 camera[3] = { 12.0f, VZ::TerrainPass::TerrainHeightAt(12.0f, -37.0f) + 2.0f, -37.0f };
+        const VZ::f32 camera[3] = { 12.0f, VZ::TerrainPass::SampleHeight(12.0f, -37.0f) + 2.0f, -37.0f };
         VZ::TerrainPass terrain;
         terrain.UpdateLods(camera);
 
@@ -889,7 +889,7 @@ namespace
             wchar_t east[128] = {};
             {
                 VZ::TerrainPass terrain;
-                const VZ::f32 camera[3] = { -120.0f, VZ::TerrainPass::TerrainHeightAt(-120.0f, -120.0f) + 2.0f, -120.0f };
+                const VZ::f32 camera[3] = { -120.0f, VZ::TerrainPass::SampleHeight(-120.0f, -120.0f) + 2.0f, -120.0f };
                 terrain.UpdateLods(camera);
                 // The map is built from LevelAt exactly like SceneRenderer does it.
                 const VZ::f32 block = VZ::TerrainPass::kTerrainMetres / 8.0f;
@@ -909,7 +909,7 @@ namespace
             }
             {
                 VZ::TerrainPass terrain;
-                const VZ::f32 camera[3] = { 120.0f, VZ::TerrainPass::TerrainHeightAt(120.0f, 120.0f) + 2.0f, 120.0f };
+                const VZ::f32 camera[3] = { 120.0f, VZ::TerrainPass::SampleHeight(120.0f, 120.0f) + 2.0f, 120.0f };
                 terrain.UpdateLods(camera);
                 const VZ::f32 block = VZ::TerrainPass::kTerrainMetres / 8.0f;
                 wchar_t* out = east;
@@ -1482,11 +1482,29 @@ int WINAPI wWinMain(
     if (!arena.Owns(g_ArenaMemory)) return 5;
 
     // --- Launch options -------------------------------------------------------
-    // No arguments: a visible window running the bindless vertex-pulling cube
-    // until the user closes it. `--smoke`: one frame, no window on screen, exit 0
-    // - the automation path (and the only way to leave the loop early).
+    // No arguments: a visible window drawing the terrain clipmap (and nothing else -
+    // see `streamingWorld` below) until the user closes it. `--smoke`: one frame, no
+    // window on screen, exit 0 - the automation path (and the only way to leave the
+    // loop early).
     const LaunchOptions options = ParseLaunchOptions(pCmdLine);
     const bool interactive = !options.SmokeTest;
+
+    // --- the streamed world: off unless a cube run asks for it ----------------
+    //
+    // The default picture is the ground, and the ground needs no entities: streaming
+    // 49 chunks of 20 000 cubes into an instance array that the default frame then
+    // extracts, uploads and culls to draw nothing is work that exists only to be
+    // discarded. So the world and its streamer are only *brought up* for a run that
+    // draws cubes:
+    //
+    //   --with-cubes   the cube picture, and every culling gate CI measures on it;
+    //   --stream-test  the headless streaming determinism walk, which is the streamer
+    //                  itself and therefore cannot skip it.
+    //
+    // Everything else - the terrain, 'G', '1'..'4', 'L', --terrain-lod-test, the
+    // --terrain-corner-* views - runs with an empty world: 0 entities, 0 chunks, an
+    // instance count of 0 per frame, and no CPU spent filling an array nobody reads.
+    const bool streamingWorld = options.WithCubes || options.StreamTest;
 
     // --- The world: SoA entity store + deterministic chunk streaming ----------
     //
@@ -1507,7 +1525,10 @@ int WINAPI wWinMain(
     }
 
     VZ::WorldStorage* const world = new (worldMemory) VZ::WorldStorage();
-    world->Initialize();                      // 20 000 entities, the streaming ceiling
+    if (streamingWorld)
+    {
+        world->Initialize();                  // 20 000 entities, the streaming ceiling
+    }
 
     void* const streamerMemory = arena.Allocate(sizeof(VZ::ChunkStreamer), 64);
     if (streamerMemory == nullptr)
@@ -1589,7 +1610,7 @@ int WINAPI wWinMain(
     cameraDesc.FastMultiplier = 15.0f;          // Shift: 900 m/s, a chunk every 0.28 s
     cameraDesc.FarZ = 12000.0f;
 
-    streamer->Update(cameraDesc.WorldPosition);
+    if (streamingWorld) streamer->Update(cameraDesc.WorldPosition);
     {
         wchar_t line[192] = {};
         const VZ::ChunkStreamer::ChunkCoord centre = streamer->CenterChunk();
@@ -1602,9 +1623,20 @@ int WINAPI wWinMain(
         AppendSigned(line, 192, length, centre.X);
         AppendText(line, 192, length, L", ");
         AppendSigned(line, 192, length, centre.Z);
-        AppendText(line, 192, length, L"), first stream ");
-        AppendFixed2(line, 192, length, static_cast<VZ::f32>(streamer->LastStreamMilliseconds()));
-        AppendText(line, 192, length, L" ms");
+        AppendText(line, 192, length, L")");
+        if (streamingWorld)
+        {
+            AppendText(line, 192, length, L", first stream ");
+            AppendFixed2(line, 192, length, static_cast<VZ::f32>(streamer->LastStreamMilliseconds()));
+            AppendText(line, 192, length, L" ms");
+        }
+        else
+        {
+            // Said out loud, with the number: an empty world is the intended default and
+            // not a streamer that failed to find its entities.
+            AppendText(line, 192, length, L", streaming off - the ground needs no entities "
+                                            L"(pass --with-cubes for the cube picture)");
+        }
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
     }
@@ -2264,33 +2296,42 @@ int WINAPI wWinMain(
         // the frame would draw a different set of entities than the one that was culled.
         // Pinning the streamer keeps the array's contents and order identical, so the
         // indices stay valid while the render camera flies wherever it likes.
-        const VZ::Vec3d& streamCentre = renderer->CullFrozen() ? renderer->CullAnchor()
-                                                               : camera.WorldPosition();
-        const VZ::ChunkStreamer::ChunkCoord previousChunk = streamer->CenterChunk();
-        streamer->Update(streamCentre);
-        const VZ::ChunkStreamer::ChunkCoord currentChunk = streamer->CenterChunk();
-
-        if ((currentChunk.X != previousChunk.X) || (currentChunk.Z != previousChunk.Z))
+        //
+        // With no streamed world there is nothing to stream and nothing to extract: the
+        // count is 0, the array is not touched, and the per-frame cost of the whole block
+        // is one predictable branch. That is the default picture - the ground - and it is
+        // the reason a terrain run does not pay for 20 000 cubes it will never draw.
+        VZ::u32 instanceCount = 0u;
+        if (streamingWorld)
         {
-            wchar_t line[192] = {};
-            VZ::u32 length = 0;
-            AppendText(line, 192, length, L"stream: chunk (");
-            AppendSigned(line, 192, length, currentChunk.X);
-            AppendText(line, 192, length, L", ");
-            AppendSigned(line, 192, length, currentChunk.Z);
-            AppendText(line, 192, length, L") | ");
-            AppendUnsigned(line, 192, length, streamer->ActiveChunkCount());
-            AppendText(line, 192, length, L" chunks | ");
-            AppendUnsigned(line, 192, length, world->Count());
-            AppendText(line, 192, length, L" entities | ");
-            AppendFixed2(line, 192, length, static_cast<VZ::f32>(streamer->LastStreamMilliseconds()));
-            AppendText(line, 192, length, L" ms");
-            VZ::StartupTrace::Write(line);
-            VZ::StartupTrace::Write(L"\n");
-        }
+            const VZ::Vec3d& streamCentre = renderer->CullFrozen() ? renderer->CullAnchor()
+                                                                   : camera.WorldPosition();
+            const VZ::ChunkStreamer::ChunkCoord previousChunk = streamer->CenterChunk();
+            streamer->Update(streamCentre);
+            const VZ::ChunkStreamer::ChunkCoord currentChunk = streamer->CenterChunk();
 
-        const VZ::u32 instanceCount = VZ::RenderExtraction::Extract(
-            *world, camera.WorldPosition(), instances, VZ::SceneRenderer::kMaxFrameObjects);
+            if ((currentChunk.X != previousChunk.X) || (currentChunk.Z != previousChunk.Z))
+            {
+                wchar_t line[192] = {};
+                VZ::u32 length = 0;
+                AppendText(line, 192, length, L"stream: chunk (");
+                AppendSigned(line, 192, length, currentChunk.X);
+                AppendText(line, 192, length, L", ");
+                AppendSigned(line, 192, length, currentChunk.Z);
+                AppendText(line, 192, length, L") | ");
+                AppendUnsigned(line, 192, length, streamer->ActiveChunkCount());
+                AppendText(line, 192, length, L" chunks | ");
+                AppendUnsigned(line, 192, length, world->Count());
+                AppendText(line, 192, length, L" entities | ");
+                AppendFixed2(line, 192, length, static_cast<VZ::f32>(streamer->LastStreamMilliseconds()));
+                AppendText(line, 192, length, L" ms");
+                VZ::StartupTrace::Write(line);
+                VZ::StartupTrace::Write(L"\n");
+            }
+
+            instanceCount = VZ::RenderExtraction::Extract(
+                *world, camera.WorldPosition(), instances, VZ::SceneRenderer::kMaxFrameObjects);
+        }
         if (!renderer->SetFrameObjects(reinterpret_cast<const VZ::GpuObject*>(instances), instanceCount))
         {
             VZ::StartupTrace::Write(L"world: the frame's instance array was rejected\n");
@@ -2354,13 +2395,24 @@ int WINAPI wWinMain(
             AppendFixed2(line, 192, length, maxRadius);
             AppendText(line, 192, length, L" m | larger than 200 m: ");
             AppendUnsigned(line, 192, length, giants);
-            AppendText(line, 192, length, L" | first centre (");
-            AppendFixed2(line, 192, length, instances[0].Center[0]);
-            AppendText(line, 192, length, L", ");
-            AppendFixed2(line, 192, length, instances[0].Center[1]);
-            AppendText(line, 192, length, L", ");
-            AppendFixed2(line, 192, length, instances[0].Center[2]);
-            AppendText(line, 192, length, L")");
+            // Only read when there is a first instance: with cubes off the array is
+            // never filled, and "first centre (0.00, 0.00, 0.00)" would be a number
+            // invented from uninitialised memory.
+            AppendText(line, 192, length, L" | first centre ");
+            if (instanceCount > 0u)
+            {
+                AppendText(line, 192, length, L"(");
+                AppendFixed2(line, 192, length, instances[0].Center[0]);
+                AppendText(line, 192, length, L", ");
+                AppendFixed2(line, 192, length, instances[0].Center[1]);
+                AppendText(line, 192, length, L", ");
+                AppendFixed2(line, 192, length, instances[0].Center[2]);
+                AppendText(line, 192, length, L")");
+            }
+            else
+            {
+                AppendText(line, 192, length, L"(none - no streamed world)");
+            }
             VZ::StartupTrace::Write(line);
             VZ::StartupTrace::Write(L"\n");
         }

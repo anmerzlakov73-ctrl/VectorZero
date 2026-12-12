@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>      // memcpy: the height map payload is copied as bytes, not as floats
 
 // The cube and the meshlet builder are the *same* code the runtime uses, by
 // design: the cooker bakes a table, the renderer validates it against these very
@@ -17,9 +18,11 @@
 // disagree about what a triangle is.
 #include "01_Core/Geometry/UnitCube.h"
 #include "01_Core/Geometry/Meshlets.h"
+#include "01_Core/Math/HeightField.h"
 
 using i32 = std::int32_t;
 using u32 = std::uint32_t;
+using i64 = std::int64_t;   // the height map's range line prints signed centimetres
 using u64 = std::uint64_t;
 
 //
@@ -39,6 +42,14 @@ using u64 = std::uint64_t;
 // with. The culling pass reads that file and nothing else, so the cluster split is
 // a build artifact: change the mesh or the clustering, re-run the cooker.
 //
+// And it bakes the ground: a 512 x 512 R32_FLOAT height map over the 256 m the
+// clipmap draws, written to <cookedDir>/../Terrain/world.heightmap.bin. The source
+// is a user heightmap in <shadersDir>/../Terrain/heightmap.f32 (metres),
+// heightmap.r16 or heightmap.raw (unsigned 16-bit, 0..65535 spanning -32..+32 m) -
+// or, when there is none, the gentle base field the terrain has always had. The
+// runtime uploads the blob as a texture and Terrain.vs.hlsl samples it; see
+// 01_Core/Math/HeightField.h for the grid and the header.
+//
 // usage:
 //   AssetCooker.exe [--dxc-dir <dir>] <shadersDir> <cookedDir>
 //
@@ -50,7 +61,8 @@ using u64 = std::uint64_t;
 //   5. the PATH
 //
 // Exit codes: 0 ok, 1 usage, 2 dxcompiler.dll not found, 3 compile failure,
-//             4 file system failure (including a mesh the builder refuses).
+//             4 file system failure (including a mesh the builder refuses, or a
+//               height map with the wrong size).
 //
 
 namespace
@@ -335,7 +347,78 @@ namespace
         return GetLastError() == ERROR_ALREADY_EXISTS;
     }
 
+    // "<the parent of `directory`>\<relative><fileName>".
+    //
+    // The cooked assets live in siblings of Assets\Cooked\Shaders - Meshes\, Terrain\ -
+    // and both the cooker and the runtime derive them the same way instead of passing a
+    // second directory on the command line. An empty `fileName` leaves the trailing
+    // separator, which is what a directory path wants.
+    bool SiblingPath(const wchar_t* directory, const wchar_t* relative,
+                     const wchar_t* fileName, wchar_t (&out)[kMaxPath]) noexcept
+    {
+        out[0] = L'\0';
+        if (directory == nullptr) return false;
+
+        i32 length = 0;
+        for (i32 i = 0; (directory[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+        {
+            out[length++] = directory[i];
+        }
+        out[length] = L'\0';
+
+        while ((length > 0) && ((out[length - 1] == L'\\') || (out[length - 1] == L'/')))
+        {
+            --length;
+        }
+        while ((length > 0) && (out[length - 1] != L'\\') && (out[length - 1] != L'/'))
+        {
+            --length;
+        }
+        if (length == 0)
+        {
+            out[0] = L'\0';
+            return false;
+        }
+
+        for (i32 i = 0; (relative != nullptr) && (relative[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+        {
+            out[length++] = relative[i];
+        }
+        for (i32 i = 0; (fileName != nullptr) && (fileName[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+        {
+            out[length++] = fileName[i];
+        }
+        out[length] = L'\0';
+        return true;
+    }
+
     // ---- text helpers --------------------------------------------------------
+    void AppendText(char*& out, char* const end, const char* text) noexcept
+    {
+        if (text == nullptr) return;
+        while ((*text != '\0') && (out < end)) *out++ = *text++;
+        *out = '\0';
+    }
+
+    void AppendNumber(char*& out, char* const end, i64 value) noexcept
+    {
+        char digits[24] = {};
+        i32 count = 0;
+        const bool negative = (value < 0);
+        u64 magnitude = negative ? (0ull - static_cast<u64>(value)) : static_cast<u64>(value);
+
+        do
+        {
+            digits[count++] = static_cast<char>('0' + (magnitude % 10ull));
+            magnitude /= 10ull;
+        }
+        while ((magnitude != 0ull) && (count < 23));
+
+        if (negative && (out < end)) *out++ = '-';
+        while ((count > 0) && (out < end)) *out++ = digits[--count];
+        *out = '\0';
+    }
+
     bool EqualsNoCase(const char* left, const char* right) noexcept
     {
         for (i32 i = 0;; ++i)
@@ -682,6 +765,210 @@ namespace
         OutputDebugStringA("\n");
         return 0;
     }
+
+    // ---- the world height field ---------------------------------------------
+    //
+    // <shadersDir>  ...\Assets\Shaders         -> reads ...\Assets\Terrain\heightmap.*
+    // <cookedDir>   ...\Assets\Cooked\Shaders  -> writes ...\Assets\Cooked\Terrain\
+    //                                                    world.heightmap.bin
+    //
+    // One 512 x 512 R32_FLOAT height map over the 256 m the clipmap draws, in the layout
+    // 01_Core/Math/HeightField.h defines: a 32-byte header and then the texels, row 0 at
+    // z = -128, x fastest. The runtime uploads it as a texture and its vertex shader
+    // samples it, so the file *is* the ground - there is no second description of it
+    // anywhere.
+    //
+    // The source is the first of these that exists:
+    //
+    //   heightmap.f32   512*512 little-endian floats, already in metres
+    //   heightmap.r16   512*512 unsigned 16-bit samples, 0..65535 spanning -32..+32 m
+    //   heightmap.raw   the same samples under the name tools usually give them
+    //
+    // and the base field (HeightField::BaseMetres) when none of them is there: the gentle
+    // 5 m relief the terrain has always been drawn with, so a fresh checkout has ground to
+    // sample instead of a plane at y = 0. Nothing here generates a world - no islands, no
+    // coastline, no noise octaves; a user heightmap replaces the base field wholesale.
+    //
+    // A source file that exists with the wrong size is a *failure*, not a fallback. A
+    // heightmap someone dropped in and believes is being used must never be silently
+    // replaced by the base field - that is a bug report nobody can reproduce.
+    i32 CookWorldHeightmap(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory) noexcept
+    {
+        using namespace VZ::HeightField;
+
+        wchar_t terrainDirectory[kMaxPath] = {};
+        if (!SiblingPath(cookedDirectory, L"Terrain\\", L"", terrainDirectory))
+        {
+            Fail("the cooked directory has no parent (cannot place Terrain)", cookedDirectory);
+            return 4;
+        }
+        if (!EnsureDirectory(terrainDirectory))
+        {
+            Fail("cannot create the cooked terrain directory", terrainDirectory);
+            return 4;
+        }
+
+        // The field itself, in a static buffer: 1 MiB of a fixed size, in a one-shot
+        // process that has no reason to allocate it.
+        static f32 heights[kSide * kSide] = {};
+
+        struct Source
+        {
+            const wchar_t* WideName;
+            const char*    AsciiName;       // for the trace line
+            bool           HalfPrecision;   // unsigned 16-bit samples rather than floats
+        };
+
+        const Source sources[3] = {
+            { L"heightmap.f32", "heightmap.f32", false },
+            { L"heightmap.r16", "heightmap.r16", true  },
+            { L"heightmap.raw", "heightmap.raw", true  },
+        };
+
+        const char* provenance = "the base field";
+        bool found = false;
+
+        for (i32 index = 0; (index < 3) && !found; ++index)
+        {
+            wchar_t path[kMaxPath] = {};
+            if (!SiblingPath(shadersDirectory, L"Terrain\\", sources[index].WideName, path)) break;
+
+            void* bytes = nullptr;
+            u64 size = 0;
+            if (!ReadWholeFile(path, bytes, size)) continue;    // not there: try the next name
+
+            const u64 expected = sources[index].HalfPrecision
+                                     ? (static_cast<u64>(kSide) * static_cast<u64>(kSide) * 2u)
+                                     : kPayloadBytes;
+            if (size != expected)
+            {
+                char message[192] = {};
+                char* out = message;
+                char* const end = message + sizeof(message) - 1;
+                AppendText(out, end, "a source height map has the wrong size: expected ");
+                AppendNumber(out, end, static_cast<i64>(expected));
+                AppendText(out, end, " bytes, got ");
+                AppendNumber(out, end, static_cast<i64>(size));
+                Fail(message, path);
+                (void)HeapFree(GetProcessHeap(), 0, bytes);
+                return 4;
+            }
+
+            const unsigned char* source = static_cast<const unsigned char*>(bytes);
+            if (sources[index].HalfPrecision)
+            {
+                // 0..65535 spans -32..+32 m: 65 535 steps over 64 m is 0.98 mm, finer
+                // than the 0.5 m texel it lands on, so the conversion costs nothing.
+                for (u32 texel = 0; texel < (kSide * kSide); ++texel)
+                {
+                    const u32 sample = static_cast<u32>(source[texel * 2u]) |
+                                       (static_cast<u32>(source[(texel * 2u) + 1u]) << 8u);
+                    heights[texel] = ((static_cast<f32>(sample) / 65535.0f) - 0.5f) * 64.0f;
+                }
+            }
+            else
+            {
+                for (u32 texel = 0; texel < (kSide * kSide); ++texel)
+                {
+                    const u32 word = static_cast<u32>(source[texel * 4u]) |
+                                     (static_cast<u32>(source[(texel * 4u) + 1u]) << 8u) |
+                                     (static_cast<u32>(source[(texel * 4u) + 2u]) << 16u) |
+                                     (static_cast<u32>(source[(texel * 4u) + 3u]) << 24u);
+                    f32 value = 0.0f;
+                    std::memcpy(&value, &word, sizeof(value));
+                    heights[texel] = value;
+                }
+            }
+
+            provenance = sources[index].AsciiName;
+            found = true;
+            (void)HeapFree(GetProcessHeap(), 0, bytes);
+        }
+
+        if (!found)
+        {
+            // The base field, sampled onto the grid in the header's orientation.
+            for (u32 row = 0; row < kSide; ++row)
+            {
+                const f32 z = -kHalfMetres + ((static_cast<f32>(row) + 0.5f) * kTexelMetres);
+                for (u32 column = 0; column < kSide; ++column)
+                {
+                    const f32 x = -kHalfMetres + ((static_cast<f32>(column) + 0.5f) * kTexelMetres);
+                    heights[(row * kSide) + column] = BaseMetres(x, z);
+                }
+            }
+        }
+
+        f32 minMetres = heights[0];
+        f32 maxMetres = heights[0];
+        for (u32 texel = 1; texel < (kSide * kSide); ++texel)
+        {
+            if (heights[texel] < minMetres) minMetres = heights[texel];
+            if (heights[texel] > maxMetres) maxMetres = heights[texel];
+        }
+
+        void* blob = HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(kBlobBytes));
+        if (blob == nullptr)
+        {
+            Fail("out of memory building the height map blob", nullptr);
+            return 4;
+        }
+
+        BlobHeader header{};
+        header.Magic = kMagic;
+        header.Version = kVersion;
+        header.Side = kSide;
+        header.Format = kFormatR32Float;
+        header.MinMetres = minMetres;
+        header.MaxMetres = maxMetres;
+
+        unsigned char* const payload = static_cast<unsigned char*>(blob);
+        std::memcpy(payload, &header, sizeof(header));
+        std::memcpy(payload + kHeaderBytes, heights, static_cast<std::size_t>(kPayloadBytes));
+
+        wchar_t path[kMaxPath] = {};
+        if (!SiblingPath(cookedDirectory, L"Terrain\\", L"world.heightmap.bin", path))
+        {
+            (void)HeapFree(GetProcessHeap(), 0, blob);
+            Fail("the cooked directory has no parent (cannot place Terrain)", cookedDirectory);
+            return 4;
+        }
+
+        const bool written = WriteWholeFile(path, blob, kBlobBytes);
+        (void)HeapFree(GetProcessHeap(), 0, blob);
+
+        if (!written)
+        {
+            Fail("cannot write the cooked height map", path);
+            return 4;
+        }
+
+        // One line of evidence, in the same shape as the shader and meshlet summaries: the
+        // CI step prints it, so "the ground changed because the height map changed" is a
+        // diff in the job log rather than a mystery in a screenshot.
+        char summary[224] = {};
+        char* out = summary;
+        char* const end = summary + sizeof(summary) - 1;
+        AppendText(out, end, "heightmap: ");
+        AppendNumber(out, end, static_cast<i64>(kSide));
+        AppendText(out, end, "x");
+        AppendNumber(out, end, static_cast<i64>(kSide));
+        AppendText(out, end, " R32_FLOAT, 0.5 m texels over 256 m, from ");
+        AppendText(out, end, provenance);
+        AppendText(out, end, ", range ");
+        AppendNumber(out, end, static_cast<i64>(minMetres * 100.0f));
+        AppendText(out, end, " .. ");
+        AppendNumber(out, end, static_cast<i64>(maxMetres * 100.0f));
+        AppendText(out, end, " cm, ");
+        AppendNumber(out, end, static_cast<i64>(kBlobBytes));
+        AppendText(out, end, " bytes");
+
+        (void)std::fputs(summary, stdout);
+        (void)std::fputs("\n", stdout);
+        OutputDebugStringA(summary);
+        OutputDebugStringA("\n");
+        return 0;
+    }
 }
 
 int main(int argc, char** argv)
@@ -877,6 +1164,14 @@ int main(int argc, char** argv)
     // geometry in place for the next one.
     const i32 meshStatus = CookUnitCubeMeshlets(cookedDirectory);
 
+    // ---- bake the ground -----------------------------------------------------
+    // Also independent of dxcompiler - it is a data conversion, not a compile - so a run
+    // that failed on one shader still leaves the height map the next launch needs. The
+    // shader that samples it is Terrain.vs.hlsl; the layout is
+    // 01_Core/Math/HeightField.h; the file lands in Assets\Cooked\Terrain, next to the
+    // shader and mesh directories the same run writes.
+    const i32 heightmapStatus = CookWorldHeightmap(shadersDirectory, cookedDirectory);
+
     // ---- summary -------------------------------------------------------------
     {
         char summary[160] = {};
@@ -897,5 +1192,6 @@ int main(int argc, char** argv)
 
     if (failed != 0) return 3;
     if (meshStatus != 0) return meshStatus;
+    if (heightmapStatus != 0) return heightmapStatus;
     return 0;
 }
