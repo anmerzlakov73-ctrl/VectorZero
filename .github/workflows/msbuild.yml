@@ -1503,10 +1503,10 @@ jobs:
         # the block covers - so the count strictly falls, 50 752 -> 32 320, and the seams stay
         # because the rings stayed.
         $levels = @(
-          @{ Lod = 0; Triangles = 50752; Edges = 79 },
-          @{ Lod = 1; Triangles = 44608; Edges = 67 },
-          @{ Lod = 2; Triangles = 38464; Edges = 55 },
-          @{ Lod = 3; Triangles = 32320; Edges = 43 }
+          @{ Lod = 0; Triangles = 50752; Edges = 79; Snap = '1.0' },
+          @{ Lod = 1; Triangles = 44608; Edges = 67; Snap = '2.0' },
+          @{ Lod = 2; Triangles = 38464; Edges = 55; Snap = '4.0' },
+          @{ Lod = 3; Triangles = 32320; Edges = 43; Snap = '8.0' }
         )
 
         $coverage = @{}
@@ -1522,7 +1522,9 @@ jobs:
           # The pinned base, the whole stack's triangles, the seams that survive pinning, and
           # the centre - which is still the camera's, snapped, because pinning moves the
           # levels and not the eye.
-          $line = "terrain: clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)"
+          # The snap follows the base: 1/2/4/8 m, so a pinned level reports a coarser grid
+          # than the ground run does, and the line says which one it actually used.
+          $line = "terrain: clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
           if ($run.Trace.IndexOf($line) -lt 0) {
             Stop-WithTrace "base $($level.Lod) did not report itself (expected '$line')" $run.Trace
           }
