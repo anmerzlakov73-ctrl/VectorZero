@@ -1322,6 +1322,12 @@ namespace
         // below are RenderCamera::Forward() verbatim, down to the order of the factors -
         // the numbers this test pins are the numbers a frame sees, and a differently
         // rounded forward vector could put a rectangle on the other side of a plane.
+        //
+        // The aspect is the window the app asks for, 16:9. A real frame's aspect is whatever
+        // its client area is (a hidden window falls back to GetClientRect, and the CI runner
+        // gets 1028 x 720), and the wedge's width decides how much of the clipmap survives -
+        // so the CI's own gate reads the ratio out of the frame it ran in, while this test,
+        // whose frustum is fixed here, keeps the 16:9 numbers.
         const VZ::f32 cosPitch = static_cast<VZ::f32>(std::cos(pitchRadians));
         const VZ::f32 sinPitch = static_cast<VZ::f32>(std::sin(pitchRadians));
         const VZ::f32 cosYaw = static_cast<VZ::f32>(std::cos(yawRadians));
@@ -1417,15 +1423,19 @@ namespace
         // the diagonal the corner view uses (yaw 45, seven degrees down) together with that
         // view turned 180 degrees.
         //
-        // Why the diagonal is where the forty per cent is asked for: the frustum is 91.5
-        // degrees wide horizontally, and the rings' rectangles are axis-aligned, eight to a
-        // ring. Looking north, three of each ring's eight are behind the camera and the two
-        // side pillars still reach into the wedge, so 58 rectangles can lose at most about
-        // a third of themselves - 21 of 58, which is what the launch view culls. Looking
-        // along a diagonal the wedge meets the rings corner-on and six of the eight are
-        // behind it, which is the 60 per cent below. Both are real views of the app; the
+        // Why the diagonal is where the forty per cent is asked for: at 16:9 the frustum is
+        // 91.5 degrees wide horizontally, and the rings' rectangles are axis-aligned, eight
+        // to a ring. Looking north, three of each ring's eight are behind the camera and the
+        // two side pillars still reach into the wedge, so 58 rectangles can lose at most
+        // about a third of themselves - 21 of 58, which is what the launch view culls here.
+        // Looking along a diagonal the wedge meets the rings corner-on and six of the eight
+        // are behind it, which is the 60 per cent below. Both are real views of the app; the
         // gate is applied to the one that can carry it, and the launch view is reported and
         // gated at a third so a regression in either shows up.
+        //
+        // Narrow the window and the pillars leave the wedge too: at the CI runner's 1.43:1
+        // the same launch view culls 35 of 58 (60 per cent), which is why the CI asserts the
+        // ratio of the frame it actually ran rather than either of these numbers.
         VZ::f32 planesLaunch[24] = {};
         VZ::f32 planesDiagonal[24] = {};
         VZ::f32 planesDiagonalBack[24] = {};

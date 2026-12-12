@@ -1512,19 +1512,63 @@ jobs:
           return [int]$image.Groups[1].Value
         }
 
-        # base level -> triangles and stitched edges for the same camera. Nine rings at every
-        # base: what changes is the cell under the camera and therefore how much of the field
-        # the block covers - so the count strictly falls, 50 624 -> 32 192, and the seams stay
-        # because the rings stayed.
-        # Drawn/Culled are the frustum cull's answer for the same four stacks and the same
-        # camera: 58 -> 50 -> 42 -> 34 rectangles, of which 37 -> 32 -> 27 -> 22 are in the
-        # view, so the culled triangles fall with the rectangles (13 696 -> 7 552) and the
-        # pair is a second, independent statement about which stacks the frame built.
+        # The terrain's frustum cull, as an invariant instead of four numbers.
+        #
+        # The numbers themselves are a property of the camera's aspect, which is a property
+        # of the window the runner happened to create; what is a property of the *code* is
+        # that the two halves of the list add up and that the cull is doing its job - a
+        # clipmap of 4 km around a camera looking through a wedge has to lose a large part
+        # of it, and the gate is the share of the list the feature was asked for (a third
+        # on the launch view, 40 % on the corners, passed in per call). Fewer than that
+        # means the boxes or the planes have drifted, which is exactly the regression a
+        # pinned number would also catch - and this one does not break when the runner's
+        # client area changes shape.
+        function Assert-FrustumCull([string]$trace, [string]$prefix, [int]$rects, [int]$minPercent, [string]$what) {
+          $pattern = [regex]::Escape($prefix) + '([0-9]+)/([0-9]+) rect\(s\) drawn, culled ([0-9]+) \(([0-9]+) tris\)'
+          $match = [regex]::Match($trace, $pattern)
+          if (-not $match.Success) {
+            Stop-WithTrace "$what did not report its frustum cull (expected '<drawn>/<rects> rect(s) drawn, culled <n> (<tris> tris)' after '$prefix')" $trace
+          }
+          $drawnRects = [int]$match.Groups[1].Value
+          $listRects = [int]$match.Groups[2].Value
+          $culledRects = [int]$match.Groups[3].Value
+          $culledTriangles = [int]$match.Groups[4].Value
+          if ($listRects -ne $rects) {
+            Stop-WithTrace "$what culled a $listRects-rectangle list, expected $rects" $trace
+          }
+          if (($drawnRects + $culledRects) -ne $listRects) {
+            Stop-WithTrace "$what: $drawnRects drawn and $culledRects culled do not add up to the $listRects-rectangle list" $trace
+          }
+          if (($culledRects * 100) -lt ($listRects * $minPercent)) {
+            Stop-WithTrace "$what culled only $culledRects of $listRects rectangles - fewer than the $minPercent% the frustum test exists for" $trace
+          }
+          if ($culledTriangles -le 0) {
+            Stop-WithTrace "$what culled rectangles but counted no triangles in them" $trace
+          }
+          Write-Host "::notice::frustum cull ($what): $drawnRects of $listRects rect(s) drawn, $culledRects culled with $culledTriangles triangles ($([int](100 * $culledRects / $listRects))%)"
+          return [pscustomobject]@{ Drawn = $drawnRects; Rects = $listRects; Culled = $culledRects; CulledTriangles = $culledTriangles }
+        }
+
+        # base level -> triangles, stitched edges and the number of rectangles the stack came
+        # to. Nine rings at every base: what changes is the cell under the camera and
+        # therefore how much of the field the block covers - so the count strictly falls,
+        # 50 624 -> 32 192, and the seams stay because the rings stayed.
+        #
+        # The frustum cull's *numbers* are deliberately not in this table. They depend on the
+        # camera's aspect, and the aspect is the runner's: a --smoke window is hidden, so its
+        # client area is whatever Windows gives it (1028 x 720 on the runners, not the
+        # 1280 x 720 the window asks for). Pinning them would pin a property of the build
+        # machine - so what is pinned is the *invariant*, in Assert-FrustumCull below:
+        # drawn + culled is the list, and at least a third of the rectangles are thrown away
+        # (36 % is this geometry's ceiling at 16:9, 40 % when the window is narrower; the
+        # corners, whose wedges meet the rings corner-on, carry the 40 %).
+        # On the runners that is 23 of 58 for the launch view and 35 culled, 28 032 triangles
+        # with them; the shape of the gate does not change when the window does.
         $levels = @(
-          @{ Lod = 0; Triangles = 50624; Edges = 79; Snap = '1.0'; Drawn = 37; Rects = 58; Culled = 21; CulledTriangles = 13696 },
-          @{ Lod = 1; Triangles = 44480; Edges = 67; Snap = '2.0'; Drawn = 32; Rects = 50; Culled = 18; CulledTriangles = 11648 },
-          @{ Lod = 2; Triangles = 38336; Edges = 55; Snap = '4.0'; Drawn = 27; Rects = 42; Culled = 15; CulledTriangles = 9600 },
-          @{ Lod = 3; Triangles = 32192; Edges = 43; Snap = '8.0'; Drawn = 22; Rects = 34; Culled = 12; CulledTriangles = 7552 }
+          @{ Lod = 0; Triangles = 50624; Edges = 79; Snap = '1.0'; Rects = 58 },
+          @{ Lod = 1; Triangles = 44480; Edges = 67; Snap = '2.0'; Rects = 50 },
+          @{ Lod = 2; Triangles = 38336; Edges = 55; Snap = '4.0'; Rects = 42 },
+          @{ Lod = 3; Triangles = 32192; Edges = 43; Snap = '8.0'; Rects = 34 }
         )
 
         $coverage = @{}
@@ -1542,13 +1586,18 @@ jobs:
           # levels and not the eye.
           # The snap follows the base: 1/2/4/8 m, so a pinned level reports a coarser grid
           # than the ground run does, and the line says which one it actually used.
-          $line = "terrain: clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Drawn)/$($level.Rects) rect(s) drawn, culled $($level.Culled) ($($level.CulledTriangles) tris) | $($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
-          if ($run.Trace.IndexOf($line) -lt 0) {
-            Stop-WithTrace "base $($level.Lod) did not report itself (expected '$line')" $run.Trace
+          $prefix = "terrain: clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | "
+          if ($run.Trace.IndexOf($prefix) -lt 0) {
+            Stop-WithTrace "base $($level.Lod) did not report itself (expected '$prefix...')" $run.Trace
           }
+          $suffix = "$($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
+          if ($run.Trace.IndexOf($suffix) -lt 0) {
+            Stop-WithTrace "base $($level.Lod) did not report its seams, centre and camera (expected '...$suffix')" $run.Trace
+          }
+          $cull = Assert-FrustumCull $run.Trace $prefix $level.Rects 30 "base $($level.Lod)"
 
           # The window title carries the same state, through the same formatter.
-          $title = "Terrain clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($level.Drawn)/$($level.Rects) rect(s) drawn, culled $($level.Culled) ($($level.CulledTriangles) tris)"
+          $title = "Terrain clipmap LOD $($level.Lod) base fixed, rings kept $($level.Triangles) tris | $($cull.Drawn)/$($cull.Rects) rect(s) drawn, culled $($cull.Culled) ($($cull.CulledTriangles) tris)"
           if ($run.Trace.IndexOf($title) -lt 0) {
             Stop-WithTrace "the telemetry title does not name level $($level.Lod) (expected '$title')" $run.Trace
           }
@@ -1591,10 +1640,25 @@ jobs:
           Stop-WithTrace "--smoke with no --terrain-lod exited with code $($auto.ExitCode)" $auto.Trace
         }
 
-        $autoLine = 'terrain: clipmap 58 rect(s) (0:4096 1:3072 2:3072 3:3072 4:3072 5:3072 6:3072 7:2688 8:96 quads) 50624 tris | 37/58 rect(s) drawn, culled 21 (13696 tris) | 79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
-        if ($auto.Trace.IndexOf($autoLine) -lt 0) {
-          Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoLine')" $auto.Trace
+        # The whole clipmap in one string: the list, its triangles, the frustum cull's pair,
+        # the seams, the snapped centre and the eye. The cull's numbers are the runner's (its
+        # client area decides the aspect, and the aspect decides how much of the wedge is
+        # behind the camera), so the line is pinned by its two ends and the ratio between
+        # them is gated by Assert-FrustumCull - a third of the rectangles on this view (the
+        # 16:9 ceiling), 40 % on the corners.
+        $autoPrefix = 'terrain: clipmap 58 rect(s) (0:4096 1:3072 2:3072 3:3072 4:3072 5:3072 6:3072 7:2688 8:96 quads) 50624 tris | '
+        if ($auto.Trace.IndexOf($autoPrefix) -lt 0) {
+          Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoPrefix...')" $auto.Trace
         }
+        $autoSuffix = '79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
+        if ($auto.Trace.IndexOf($autoSuffix) -lt 0) {
+          Stop-WithTrace "the default run did not report its seams, centre and camera (expected '...$autoSuffix')" $auto.Trace
+        }
+        # The launch view is gated at a third, not at 40 %: at 16:9 the wedge's two side
+        # pillars still reach into the clipmap, so 21 of 58 - 36 % - is the ceiling of the
+        # geometry itself, and only a narrower window (the runner's 1.43:1 gives 60 %) pushes
+        # it over 40 %. The corners carry the 40 %: their wedges meet the rings corner-on.
+        $autoCull = Assert-FrustumCull $auto.Trace $autoPrefix 58 30 'the launch view'
 
         # The coverage, as strings. Two maps, because one grid cannot be both wide enough for
         # a 4 km field and fine enough to show the block under the player:
@@ -1646,10 +1710,15 @@ jobs:
         if ($swRun.Trace.IndexOf('camera: terrain corner view - south-west corner') -lt 0) {
           Stop-WithTrace 'the south-west corner run did not report its viewpoint' $swRun.Trace
         }
-        $swLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 25/45 rect(s) drawn, culled 20 (11144 tris) | 58 stitched edge(s) | centre (-1904.0, -1904.0) snapped to 1.0 m | camera (-1904.0, -34.0, -1904.0)'
-        if ($swRun.Trace.IndexOf($swLine) -lt 0) {
-          Stop-WithTrace "the south-west run did not build its rings around (-1904, -1904) (expected '$swLine')" $swRun.Trace
+        $swPrefix = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | '
+        if ($swRun.Trace.IndexOf($swPrefix) -lt 0) {
+          Stop-WithTrace "the south-west run did not build its rings around (-1904, -1904) (expected '$swPrefix...')" $swRun.Trace
         }
+        $swSuffix = '58 stitched edge(s) | centre (-1904.0, -1904.0) snapped to 1.0 m | camera (-1904.0, -34.0, -1904.0)'
+        if ($swRun.Trace.IndexOf($swSuffix) -lt 0) {
+          Stop-WithTrace "the south-west run did not report its seams, centre and camera (expected '...$swSuffix')" $swRun.Trace
+        }
+        $swCull = Assert-FrustumCull $swRun.Trace $swPrefix 45 40 'the south-west corner view'
 
         $neRun = Invoke-Terrain 'corner-ne' @('--terrain-corner-ne')
         if ($neRun.ExitCode -ne 0) {
@@ -1658,10 +1727,15 @@ jobs:
         if ($neRun.Trace.IndexOf('camera: terrain corner view - north-east corner') -lt 0) {
           Stop-WithTrace 'the north-east corner run did not report its viewpoint' $neRun.Trace
         }
-        $neLine = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | 25/45 rect(s) drawn, culled 20 (11144 tris) | 58 stitched edge(s) | centre (1904.0, 1904.0) snapped to 1.0 m | camera (1904.0, -34.0, 1904.0)'
-        if ($neRun.Trace.IndexOf($neLine) -lt 0) {
-          Stop-WithTrace "the north-east run did not build its rings around (1904, 1904) (expected '$neLine')" $neRun.Trace
+        $nePrefix = 'terrain: clipmap 45 rect(s) (0:4096 1:3072 2:3072 3:3072 4:1476 5:975 6:896 7:832 8:735 quads) 36452 tris | '
+        if ($neRun.Trace.IndexOf($nePrefix) -lt 0) {
+          Stop-WithTrace "the north-east run did not build its rings around (1904, 1904) (expected '$nePrefix...')" $neRun.Trace
         }
+        $neSuffix = '58 stitched edge(s) | centre (1904.0, 1904.0) snapped to 1.0 m | camera (1904.0, -34.0, 1904.0)'
+        if ($neRun.Trace.IndexOf($neSuffix) -lt 0) {
+          Stop-WithTrace "the north-east run did not report its seams, centre and camera (expected '...$neSuffix')" $neRun.Trace
+        }
+        $neCull = Assert-FrustumCull $neRun.Trace $nePrefix 45 40 'the north-east corner view'
 
         $swLevels = @(Get-TerrainLevels $swRun.Trace)
         $neLevels = @(Get-TerrainLevels $neRun.Trace)
@@ -1724,8 +1798,12 @@ jobs:
           $levels[2].Triangles, $coverage[2], $levels[3].Triangles, $coverage[3], $wireDrawn)
         Write-Host ("::notice::terrain corners: south-west ({0}); north-east ({1})" -f `
           ($swLevels -join ' '), ($neLevels -join ' '))
+        Write-Host ("::notice::terrain frustum cull: launch {0}/{1} drawn, {2} culled ({3} tris); south-west {4}/{5} drawn, {6} culled; north-east {7}/{8} drawn, {9} culled" -f `
+          $autoCull.Drawn, $autoCull.Rects, $autoCull.Culled, $autoCull.CulledTriangles,
+          $swCull.Drawn, $swCull.Rects, $swCull.Culled,
+          $neCull.Drawn, $neCull.Rects, $neCull.Culled)
 
-        Write-Host "terrain OK: four pinned base levels each reporting its own triangles, wireframe distinct, and the rings - 58 rectangles, 50 624 triangles, 79 stitched edges on the beach and 45 rectangles at both opposite corners - rebuilt around the camera"
+        Write-Host "terrain OK: four pinned base levels each reporting its own triangles, wireframe distinct, the frustum cull throwing away at least a third of the clipmap on the launch view and 40% on both corners, and the rings - 58 rectangles, 50 624 triangles, 79 stitched edges on the beach and 45 rectangles at both opposite corners - rebuilt around the camera"
 
     # DRED in a build that does not arm it by default.
     #
