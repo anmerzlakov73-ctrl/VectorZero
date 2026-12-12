@@ -1429,6 +1429,17 @@ jobs:
         $exe = Join-Path $env:GITHUB_WORKSPACE "Build/Bin/${{ matrix.platform }}/${{ matrix.configuration }}/06_GameRuntime.exe"
         $tag = "${{ matrix.configuration }}"
 
+        # A step that dies without a word is a step nobody can fix. GitHub's pwsh wrapper runs
+        # with $ErrorActionPreference = 'Stop', so the first unexpected error takes the script
+        # down and leaves the log - which is not readable from outside the runner - as the only
+        # record. This trap turns any such death into an annotation that says what was running.
+        $ErrorActionPreference = 'Stop'
+        $current = 'setup'
+        trap {
+          Write-Host "::error::the terrain step aborted while running [$current]: $($_.Exception.Message)"
+          exit 1
+        }
+
         function Stop-WithTrace([string]$message, [string]$trace) {
           $tail = $trace
           if ($tail.Length -gt 1500) { $tail = $tail.Substring($tail.Length - 1500) }
@@ -1438,6 +1449,7 @@ jobs:
 
         function Invoke-Terrain {
           param([string]$name, [string[]]$extra)
+          $script:current = $name
           $traceFile = Join-Path $env:GITHUB_WORKSPACE "terrain-$name-$tag-trace.log"
           if (Test-Path $traceFile) { Remove-Item $traceFile -Force }
           $env:VZ_TRACE_FILE = $traceFile
@@ -1456,6 +1468,9 @@ jobs:
           if (Test-Path $traceFile) {
             $trace = ((Get-Content $traceFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) -join ' || '
           }
+          # One line per run, so that a step which fails somewhere in the middle still says
+          # how far it got and what the run under the failure produced.
+          Write-Host "::notice::terrain run $name (--smoke $($extra -join ' ')): exit $($process.ExitCode), $($trace.Length) trace chars"
           return [pscustomobject]@{ ExitCode = $process.ExitCode; Trace = $trace }
         }
 
