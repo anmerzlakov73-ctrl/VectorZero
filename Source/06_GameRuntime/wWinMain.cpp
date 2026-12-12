@@ -1,4 +1,5 @@
 #include <Windows.h>
+#include <cmath>        // sin/cos: a test camera looking along a yaw
 #include <cstddef>      // offsetof: the world/renderer instance layouts are pinned together
 #include <new>          // placement new: the renderer is constructed in arena memory
 #include <type_traits>  // is_trivially_copyable: the instance array is memcpy'd
@@ -391,35 +392,37 @@ namespace
     // stitched an internal edge draws a dent, and both would show up here.
     void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
     {
-        // 320 for the summary and 512 for the whole line: nine rings of histogram is
-        // "0:4096 1:3072 ... 8:96", twelve when the altitude bias has moved the base up.
-        wchar_t summary[320] = {};
-        (void)renderer.TerrainSummary(summary, 320);
+        // 384 for the summary and 640 for the whole line: nine rings of histogram is
+        // "0:4096 1:3072 ... 8:96", twelve when the altitude bias has moved the base up, and
+        // the summary now also carries the frustum cull's drawn/culled pair (about 50
+        // characters), which is what a 512-character line could no longer hold.
+        wchar_t summary[384] = {};
+        (void)renderer.TerrainSummary(summary, 384);
 
-        wchar_t line[512] = {};
+        wchar_t line[640] = {};
         VZ::u32 length = 0;
-        AppendText(line, 512, length, L"terrain: ");
-        AppendText(line, 512, length, summary);
-        AppendText(line, 512, length, L" | ");
-        AppendUnsigned(line, 512, length, renderer.TerrainStitchedEdgeCount());
-        AppendText(line, 512, length, L" stitched edge(s) | centre (");
-        AppendFixed1Signed(line, 512, length, renderer.TerrainCentreX());
-        AppendText(line, 512, length, L", ");
-        AppendFixed1Signed(line, 512, length, renderer.TerrainCentreZ());
+        AppendText(line, 640, length, L"terrain: ");
+        AppendText(line, 640, length, summary);
+        AppendText(line, 640, length, L" | ");
+        AppendUnsigned(line, 640, length, renderer.TerrainStitchedEdgeCount());
+        AppendText(line, 640, length, L" stitched edge(s) | centre (");
+        AppendFixed1Signed(line, 640, length, renderer.TerrainCentreX());
+        AppendText(line, 640, length, L", ");
+        AppendFixed1Signed(line, 640, length, renderer.TerrainCentreZ());
         // The snap is 2 * the base level's cell, so it travels with the base: 1 m on the
         // ground, 2/4/8 m at the three altitude bases. Printed from the base in force for
         // the same reason the ladder below is: pinning moves the grid as well as the cells.
-        AppendText(line, 512, length, L") snapped to ");
-        AppendFixed1Signed(line, 512, length,
+        AppendText(line, 640, length, L") snapped to ");
+        AppendFixed1Signed(line, 640, length,
                            2.0f * VZ::TerrainDetail::LodCellMetres(renderer.TerrainBaseLodOffset()));
-        AppendText(line, 512, length, L" m");
-        AppendText(line, 512, length, L" | camera (");
-        AppendFixed1Signed(line, 512, length, renderer.TerrainLodCameraX());
-        AppendText(line, 512, length, L", ");
-        AppendFixed1Signed(line, 512, length, renderer.TerrainLodCameraY());
-        AppendText(line, 512, length, L", ");
-        AppendFixed1Signed(line, 512, length, renderer.TerrainLodCameraZ());
-        AppendText(line, 512, length, L")");
+        AppendText(line, 640, length, L" m");
+        AppendText(line, 640, length, L" | camera (");
+        AppendFixed1Signed(line, 640, length, renderer.TerrainLodCameraX());
+        AppendText(line, 640, length, L", ");
+        AppendFixed1Signed(line, 640, length, renderer.TerrainLodCameraY());
+        AppendText(line, 640, length, L", ");
+        AppendFixed1Signed(line, 640, length, renderer.TerrainLodCameraZ());
+        AppendText(line, 640, length, L")");
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
 
@@ -1306,6 +1309,232 @@ namespace
         return failures;
     }
 
+    // ---- the frustum cull, from both ends of the launch view -------------------
+    //
+    // The terrain's culling is arithmetic on the CPU, so it is checked the way the clipmap
+    // itself is: without a device. The planes are built exactly as a frame builds them - a
+    // camera-relative view-projection through Mat4::FrustumPlanes - with the engine's
+    // camera (60 degrees vertical, 0.1 m to 10 km, the 1280 x 720 window's 16:9), so the
+    // numbers below are the numbers a frame sees from that eye and yaw.
+    void TerrainCullPlanes(VZ::f32 yawRadians, VZ::f32 pitchRadians, VZ::f32* outPlanes) noexcept
+    {
+        // Looking along +yaw in the engine's convention: yaw 0 faces +Z. The three lines
+        // below are RenderCamera::Forward() verbatim, down to the order of the factors -
+        // the numbers this test pins are the numbers a frame sees, and a differently
+        // rounded forward vector could put a rectangle on the other side of a plane.
+        //
+        // The aspect is the window the app asks for, 16:9. A real frame's aspect is whatever
+        // its client area is (a hidden window falls back to GetClientRect, and the CI runner
+        // gets 1028 x 720), and the wedge's width decides how much of the clipmap survives -
+        // so the CI's own gate reads the ratio out of the frame it ran in, while this test,
+        // whose frustum is fixed here, keeps the 16:9 numbers.
+        const VZ::f32 cosPitch = static_cast<VZ::f32>(std::cos(pitchRadians));
+        const VZ::f32 sinPitch = static_cast<VZ::f32>(std::sin(pitchRadians));
+        const VZ::f32 cosYaw = static_cast<VZ::f32>(std::cos(yawRadians));
+        const VZ::f32 sinYaw = static_cast<VZ::f32>(std::sin(yawRadians));
+        const VZ::Vec3 forward(cosPitch * sinYaw, sinPitch, cosPitch * cosYaw);
+        const VZ::Vec3 up(0.0f, 1.0f, 0.0f);
+        const VZ::Vec3 origin(0.0f, 0.0f, 0.0f);
+        const VZ::Mat4 projection =
+            VZ::Mat4::PerspectiveFovLH(VZ::Math::Radians(60.0f), 1280.0f / 720.0f, 0.1f, 10000.0f);
+        const VZ::Mat4 view = VZ::Mat4::LookToLH(origin, forward, up);
+        (projection * view).FrustumPlanes(outPlanes);
+    }
+
+    // Points of the ground that are inside the frustum and yet sit in a rectangle the cull
+    // pass threw away - i.e. holes. The field is sampled on a 96 x 96 grid over the whole
+    // 4 km, each point 1 m inside every plane so a point exactly on the edge of the view
+    // cannot be blamed on the cull, and each is looked up in the rectangle list. Zero is
+    // the only acceptable answer: a rectangle is kept unless its *box* is provably outside,
+    // and the box carries the field's real heights from the min/max grid.
+    VZ::u32 TerrainCullHoles(VZ::TerrainPass& terrain, const VZ::f32 eye[3],
+                             const VZ::f32* planes, VZ::u32& outProbes) noexcept
+    {
+        constexpr VZ::u32 kProbeSide = 96u;
+        const VZ::f32 step = VZ::TerrainPass::kTerrainMetres / static_cast<VZ::f32>(kProbeSide);
+
+        VZ::u32 probes = 0u;
+        VZ::u32 holes = 0u;
+        for (VZ::u32 row = 0u; row < kProbeSide; ++row)
+        {
+            const VZ::f32 z = -VZ::TerrainPass::kHalfExtent +
+                              ((static_cast<VZ::f32>(row) + 0.5f) * step);
+            for (VZ::u32 column = 0u; column < kProbeSide; ++column)
+            {
+                const VZ::f32 x = -VZ::TerrainPass::kHalfExtent +
+                                  ((static_cast<VZ::f32>(column) + 0.5f) * step);
+                const VZ::f32 y = VZ::TerrainPass::SampleHeight(x, z);
+
+                const VZ::f32 point[3] = { x - eye[0], y - eye[1], z - eye[2] };
+                bool inside = true;
+                for (VZ::u32 plane = 0u; plane < 6u; ++plane)
+                {
+                    const VZ::f32* p = planes + (plane * 4u);
+                    if (((p[0] * point[0]) + (p[1] * point[1]) + (p[2] * point[2]) + p[3]) < 1.0f)
+                    {
+                        inside = false;
+                        break;
+                    }
+                }
+                if (!inside) continue;
+
+                ++probes;
+
+                // The rectangle that draws this point - half-open, because a point on a
+                // shared edge is drawn by one of the two and both are tested.
+                for (VZ::u32 index = 0u; index < terrain.RectCount(); ++index)
+                {
+                    const VZ::TerrainPass::Rect& rect = terrain.GetRect(index);
+                    const VZ::f32 maxX = rect.OriginX + (static_cast<VZ::f32>(rect.QuadsX) * rect.CellSize);
+                    const VZ::f32 maxZ = rect.OriginZ + (static_cast<VZ::f32>(rect.QuadsZ) * rect.CellSize);
+                    if ((x < rect.OriginX) || (x > maxX) || (z < rect.OriginZ) || (z > maxZ)) continue;
+                    if (!terrain.RectVisible(index)) ++holes;
+                    break;
+                }
+            }
+        }
+
+        outProbes = probes;
+        return holes;
+    }
+
+    VZ::u32 RunTerrainCull() noexcept
+    {
+        VZ::u32 failures = 0u;
+
+        // The launch eye: on the south beach at the launch's Z, two metres over the ground
+        // the vertex shader draws.
+        const VZ::f32 eyeX = 0.0f;
+        const VZ::f32 eyeZ = -360.0f;
+        const VZ::f32 eye[3] = { eyeX, VZ::TerrainPass::SampleHeight(eyeX, eyeZ) + 2.0f, eyeZ };
+
+        VZ::TerrainPass terrain;
+        terrain.UpdateLods(eye);
+        const VZ::u32 rectCount = terrain.RectCount();
+        const VZ::u32 totalTriangles = terrain.TriangleCount();
+
+        // Nothing has been asked yet, so the whole list is drawn: the clipmap without a
+        // frustum is the clipmap the older tests pinned.
+        if (terrain.CullingActive()) ++failures;
+        if (terrain.VisibleRectCount() != rectCount) ++failures;
+        if (terrain.VisibleTriangleCount() != totalTriangles) ++failures;
+
+        // Three views of the same eye: the launch's own (yaw 0, three degrees down), and
+        // the diagonal the corner view uses (yaw 45, seven degrees down) together with that
+        // view turned 180 degrees.
+        //
+        // Why the diagonal is where the forty per cent is asked for: at 16:9 the frustum is
+        // 91.5 degrees wide horizontally, and the rings' rectangles are axis-aligned, eight
+        // to a ring. Looking north, three of each ring's eight are behind the camera and the
+        // two side pillars still reach into the wedge, so 58 rectangles can lose at most
+        // about a third of themselves - 21 of 58, which is what the launch view culls here.
+        // Looking along a diagonal the wedge meets the rings corner-on and six of the eight
+        // are behind it, which is the 60 per cent below. Both are real views of the app; the
+        // gate is applied to the one that can carry it, and the launch view is reported and
+        // gated at a third so a regression in either shows up.
+        //
+        // Narrow the window and the pillars leave the wedge too: at the CI runner's 1.43:1
+        // the same launch view culls 35 of 58 (60 per cent), which is why the CI asserts the
+        // ratio of the frame it actually ran rather than either of these numbers.
+        VZ::f32 planesLaunch[24] = {};
+        VZ::f32 planesDiagonal[24] = {};
+        VZ::f32 planesDiagonalBack[24] = {};
+        TerrainCullPlanes(0.0f, -0.05f, planesLaunch);
+        TerrainCullPlanes(0.7853982f, -0.12f, planesDiagonal);
+        TerrainCullPlanes(3.9269908f, -0.12f, planesDiagonalBack);
+
+        terrain.SetCullFrustum(eye, planesLaunch);
+        const VZ::u32 drawnLaunch = terrain.VisibleRectCount();
+        const VZ::u32 culledLaunch = terrain.CulledRectCount();
+        const VZ::u32 culledTrisLaunch = terrain.CulledTriangleCount();
+        if (!terrain.CullingActive()) ++failures;
+        if ((drawnLaunch + culledLaunch) != rectCount) ++failures;
+        if ((terrain.VisibleTriangleCount() + culledTrisLaunch) != totalTriangles) ++failures;
+        if (static_cast<VZ::u64>(culledLaunch) * 3ull < static_cast<VZ::u64>(rectCount)) ++failures;
+
+        VZ::u32 probesLaunch = 0u;
+        const VZ::u32 holesLaunch = TerrainCullHoles(terrain, eye, planesLaunch, probesLaunch);
+        if (holesLaunch != 0u) ++failures;
+        if (probesLaunch == 0u) ++failures;
+
+        terrain.SetCullFrustum(eye, planesDiagonal);
+        const VZ::u32 drawnDiagonal = terrain.VisibleRectCount();
+        const VZ::u32 culledDiagonal = terrain.CulledRectCount();
+        const VZ::u32 culledTrisDiagonal = terrain.CulledTriangleCount();
+        if ((drawnDiagonal + culledDiagonal) != rectCount) ++failures;
+        // The forty per cent, on the view whose wedge can cut it.
+        if ((static_cast<VZ::u64>(culledDiagonal) * 5ull) < (static_cast<VZ::u64>(rectCount) * 2ull)) ++failures;
+
+        VZ::u32 probesDiagonal = 0u;
+        const VZ::u32 holesDiagonal = TerrainCullHoles(terrain, eye, planesDiagonal, probesDiagonal);
+        if (holesDiagonal != 0u) ++failures;
+        if (probesDiagonal == 0u) ++failures;
+
+        // The same eye turned through 180 degrees: the opposite half is drawn, and a
+        // visible point still never lands in a culled rectangle.
+        bool drawnBefore[VZ::TerrainPass::kMaxRectangles] = {};
+        for (VZ::u32 index = 0u; index < rectCount; ++index) drawnBefore[index] = terrain.RectVisible(index);
+
+        terrain.SetCullFrustum(eye, planesDiagonalBack);
+        const VZ::u32 drawnBack = terrain.VisibleRectCount();
+        const VZ::u32 culledBack = terrain.CulledRectCount();
+        const VZ::u32 culledTrisBack = terrain.CulledTriangleCount();
+        if ((drawnBack + culledBack) != rectCount) ++failures;
+        if ((static_cast<VZ::u64>(culledBack) * 5ull) < (static_cast<VZ::u64>(rectCount) * 2ull)) ++failures;
+
+        VZ::u32 probesBack = 0u;
+        const VZ::u32 holesBack = TerrainCullHoles(terrain, eye, planesDiagonalBack, probesBack);
+        if (holesBack != 0u) ++failures;
+        if (probesBack == 0u) ++failures;
+
+        // Opposite halves, stated as a number: the two wedges meet along two lines through
+        // the eye, so only the rectangles the eye stands on can be drawn by both. An eighth
+        // of the list is already generous - the measured answer is one.
+        VZ::u32 drawnBoth = 0u;
+        for (VZ::u32 index = 0u; index < rectCount; ++index)
+        {
+            if (drawnBefore[index] && terrain.RectVisible(index)) ++drawnBoth;
+        }
+        if (static_cast<VZ::u64>(drawnBoth) * 8ull > static_cast<VZ::u64>(rectCount)) ++failures;
+        if (drawnBoth * 2u >= drawnDiagonal) ++failures;
+
+        wchar_t line[512] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 512, length, L"terrain-lod-test: cull - ");
+        AppendUnsigned(line, 512, length, rectCount);
+        AppendText(line, 512, length, L" rect(s), ");
+        AppendUnsigned(line, 512, length, totalTriangles);
+        AppendText(line, 512, length, L" tris: launch view (yaw 0) culls ");
+        AppendUnsigned(line, 512, length, culledLaunch);
+        AppendText(line, 512, length, L" rect(s) and ");
+        AppendUnsigned(line, 512, length, culledTrisLaunch);
+        AppendText(line, 512, length, L" tris, drawing ");
+        AppendUnsigned(line, 512, length, drawnLaunch);
+        AppendText(line, 512, length, L"; diagonal (yaw 45) culls ");
+        AppendUnsigned(line, 512, length, culledDiagonal);
+        AppendText(line, 512, length, L" and ");
+        AppendUnsigned(line, 512, length, culledTrisDiagonal);
+        AppendText(line, 512, length, L" tris, and 180 degrees from it ");
+        AppendUnsigned(line, 512, length, culledBack);
+        AppendText(line, 512, length, L" and ");
+        AppendUnsigned(line, 512, length, culledTrisBack);
+        AppendText(line, 512, length, L" tris, drawing ");
+        AppendUnsigned(line, 512, length, drawnDiagonal);
+        AppendText(line, 512, length, L" then ");
+        AppendUnsigned(line, 512, length, drawnBack);
+        AppendText(line, 512, length, L" rect(s); ");
+        AppendUnsigned(line, 512, length, drawnBoth);
+        AppendText(line, 512, length, L" rect(s) drawn both ways; ");
+        AppendUnsigned(line, 512, length, holesLaunch + holesDiagonal + holesBack);
+        AppendText(line, 512, length, L" hole(s) in ");
+        AppendUnsigned(line, 512, length, probesLaunch + probesDiagonal + probesBack);
+        AppendText(line, 512, length, L" visible probe(s)");
+        AppendText(line, 512, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+        VZ::StartupTrace::Write(line);
+
+        return failures;
+    }
+
     // The whole test, in the order the trace reads: the structure, then five cameras spread
     // over the field (both extreme corners, an edge, the middle, the launch view), then the
     // walk, then the pinned levels.
@@ -1355,6 +1584,7 @@ namespace
         failures += RunTerrainLodPinned();
         failures += RunTerrainAltitudeBias();
         failures += RunTerrainLandmarks();
+        failures += RunTerrainCull();
 
         // The level map is the one artifact both the trace and CI compare as a string, so it
         // is checked here too: from opposite corners the maps must differ (the fine block
@@ -3319,10 +3549,11 @@ int WINAPI wWinMain(
                 smoothedFrameMs += (frameMilliseconds - smoothedFrameMs) * (1.0f / 16.0f);
             }
 
-            // 384 characters: the title now carries the instance count *and* the
-            // triangle funnel, and a title clipped by a 256-character buffer would
-            // silently drop the number the geometry culling is judged on.
-            wchar_t title[512] = {};
+            // 384 characters of telemetry, and 768 for the whole title: the instance
+            // count, the triangle funnel, the terrain (nine rings of histogram plus the
+            // drawn/culled pair) and the debug-mode tags. A title clipped at 512 would
+            // silently drop the tail - and the tail is now the terrain's cull numbers.
+            wchar_t title[768] = {};
             const VZ::ChunkStreamer::ChunkCoord displayedChunk = streamer->CenterChunk();
             const bool refreshTitle = (telemetryWindow != nullptr) && ((framesPresented % 8u) == 0u);
             if (refreshTitle || (framesPresented == 1u))
@@ -3344,7 +3575,7 @@ int WINAPI wWinMain(
             if (refreshTitle || (framesPresented == 1u))
             {
                 VZ::u32 titleLength = 0;
-                while ((title[titleLength] != L'\0') && (titleLength < 511u)) ++titleLength;
+                while ((title[titleLength] != L'\0') && (titleLength < 767u)) ++titleLength;
 
                 // The terrain first: it is the default picture now, so which mode it is
                 // in, how many rectangles the rings came to, how the quads are split over
@@ -3357,18 +3588,18 @@ int WINAPI wWinMain(
                 // of the line silently, which is exactly the ring it is there to report.
                 wchar_t terrain[256] = {};
                 (void)renderer->TerrainSummary(terrain, 256);
-                AppendText(title, 512, titleLength, L" | Terrain ");
-                AppendText(title, 512, titleLength, terrain);
-                AppendText(title, 512, titleLength, L" | Wireframe: ");
-                AppendText(title, 512, titleLength, renderer->TerrainWireframe() ? L"ON" : L"OFF");
+                AppendText(title, 768, titleLength, L" | Terrain ");
+                AppendText(title, 768, titleLength, terrain);
+                AppendText(title, 768, titleLength, L" | Wireframe: ");
+                AppendText(title, 768, titleLength, renderer->TerrainWireframe() ? L"ON" : L"OFF");
 
-                if (!renderer->WorldDrawn()) AppendText(title, 512, titleLength, L" | cubes hidden");
-                if (!renderer->OcclusionEnabled()) AppendText(title, 512, titleLength, L" | occlusion off");
+                if (!renderer->WorldDrawn()) AppendText(title, 768, titleLength, L" | cubes hidden");
+                if (!renderer->OcclusionEnabled()) AppendText(title, 768, titleLength, L" | occlusion off");
                 if (!renderer->TriangleCullingEnabled())
                 {
-                    AppendText(title, 512, titleLength, L" | triangle culling off");
+                    AppendText(title, 768, titleLength, L" | triangle culling off");
                 }
-                if (renderer->CullFrozen()) AppendText(title, 512, titleLength, L" | cull frozen");
+                if (renderer->CullFrozen()) AppendText(title, 768, titleLength, L" | cull frozen");
             }
 
             if (refreshTitle) (void)SetWindowTextW(telemetryWindow, title);
