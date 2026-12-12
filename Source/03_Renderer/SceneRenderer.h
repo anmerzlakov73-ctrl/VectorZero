@@ -157,6 +157,23 @@ namespace VZ
         static constexpr u32 kProbeDepthOffset = kProbeOffset + kProbeRowPitch;
         static constexpr u32 kStatsBytes = kProbeDepthOffset + kProbeRowPitch;
 
+        // The pyramid's shadow for the terrain's occlusion test: one coarse mip copied
+        // into a readback slot on every frame that rebuilds the pyramid, so the CPU can
+        // ask "was that outer rectangle already behind nearer ground" without ever
+        // waiting on the GPU. The slot rides the swap chain's frame index, so the frame
+        // that maps a slot is the first whose BeginFrame has proven the frame that
+        // wrote it retired - three frames of age on this triple-buffered queue, which
+        // is exactly what the terrain's camera-motion slack pays for. Mip 5 of the
+        // 2048x1024 base is 64x32 texels; a 256-byte row pitch is both the D3D12
+        // placement alignment and 64 texels, so the slot needs no padding.
+        static constexpr u32 kHiZReadbackMip = 5u;
+        static constexpr u32 kHiZReadbackWidth = HiZPyramid::kBaseWidth >> kHiZReadbackMip;
+        static constexpr u32 kHiZReadbackHeight = HiZPyramid::kBaseHeight >> kHiZReadbackMip;
+        static constexpr u32 kHiZReadbackRowPitch = 256u;
+        static constexpr u32 kHiZReadbackSlotBytes = kHiZReadbackRowPitch * kHiZReadbackHeight;
+        static constexpr u32 kHiZReadbackSlots = Rhi::UploadRingBuffer::kFramesInFlight;
+        static constexpr u32 kHiZReadbackBytes = kHiZReadbackSlotBytes * kHiZReadbackSlots;
+
         // D3D12_DRAW_ARGUMENTS is four 32-bit fields.
         static constexpr u32 kArgumentBytes = 16u;
 
@@ -425,6 +442,12 @@ namespace VZ
         const u32* VisibleProbe() const noexcept { return m_VisibleProbe; }
         bool StatsAvailable() const noexcept { return m_StatsAvailable; }
 
+        // The terrain's cull split as of the last ResolveStats(): snapped with the GPU
+        // counters so the cull line describes one frame's worth of one frame, rather
+        // than whatever the live pass decided between the copy and the print.
+        u32 StatsTerrainFrustumCulledRects() const noexcept { return m_StatsTerrainFrustumCulled; }
+        u32 StatsTerrainHiZCulledRects() const noexcept { return m_StatsTerrainHiZCulled; }
+
         // ---- the triangle funnel (last frame that was read back) --------------
         //
         // Level 1: clusters of the visible instances that the normal cone tested, and
@@ -502,6 +525,14 @@ namespace VZ
         u32 TerrainRectsAtLod(u32 lod) const noexcept { return m_Terrain.RectanglesAtLod(lod); }
         u32 TerrainQuadsAtLod(u32 lod) const noexcept { return m_Terrain.QuadsAtLod(lod); }
         u32 TerrainStitchedEdgeCount() const noexcept { return m_Terrain.StitchedEdgeCount(); }
+
+        // The terrain's two cull tests, apart: what the frustum threw away and what the
+        // previous frame's pyramid proved hidden. CulledRectCount stays their sum - the
+        // number the drawn pair adds up to - and these are the split the summary prints.
+        u32 TerrainFrustumCulledRectCount() const noexcept { return m_Terrain.FrustumCulledRectCount(); }
+        u32 TerrainHiZCulledRectCount() const noexcept { return m_Terrain.HiZCulledRectCount(); }
+        u32 TerrainFrustumCulledTriangleCount() const noexcept { return m_Terrain.FrustumCulledTriangleCount(); }
+        u32 TerrainHiZCulledTriangleCount() const noexcept { return m_Terrain.HiZCulledTriangleCount(); }
 
         // How the altitude bias resolved this frame: the level the block under the camera is
         // drawn at (0..3), and the two numbers it came from - the camera's height above the
@@ -716,6 +747,20 @@ namespace VZ
         u32 m_StreamCapacity = 0;              // in entries, a multiple of 3
 
         ID3D12Resource* m_StatsBuffer = nullptr;    // READBACK heap, kCounterBytes
+
+        // The pyramid's shadow for the terrain (see kHiZReadback*): one buffer, three
+        // slots, and per-slot metadata pairing each copy with the matrix and eye the
+        // pyramid was *built* with - the pair is what makes a stale slot honest. Written
+        // when the copy is recorded, read when the slot is mapped three frames later;
+        // the swap chain's slot fence is what makes that read safe.
+        ID3D12Resource* m_HiZReadback = nullptr;    // READBACK heap, kHiZReadbackBytes
+        f32 m_HiZBuiltViewProjection[16] = {};
+        f32 m_HiZBuiltEye[3] = {};
+        bool m_HiZSlotValid[kHiZReadbackSlots] = {};
+        f32 m_HiZSlotViewProjection[kHiZReadbackSlots][16] = {};
+        f32 m_HiZSlotEye[kHiZReadbackSlots][3] = {};
+        u32 m_StatsTerrainFrustumCulled = 0;
+        u32 m_StatsTerrainHiZCulled = 0;
 
         u32 m_VertexSlot = Rhi::BindlessHeap::kInvalidSlot;
         u32 m_VisibleSlot = Rhi::BindlessHeap::kInvalidSlot;          // phase 1

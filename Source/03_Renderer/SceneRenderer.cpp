@@ -1027,6 +1027,20 @@ namespace VZ
             return FailIndirect(device, "telemetry readback buffer creation failed");
         }
 
+        // The terrain's pyramid shadow (see kHiZReadback*): the same readback heap and
+        // the same COPY_DEST state, three slots so the slot the swap chain's frame
+        // index names was written by a frame whose fence has already retired. One
+        // buffer rather than three: the slots are a placement, not a lifetime.
+        readbackDesc.Width = kHiZReadbackBytes;
+        if (FAILED(d3dDevice->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &readbackDesc,
+                                                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      IID_PPV_ARGS(&m_HiZReadback))) ||
+            (m_HiZReadback == nullptr))
+        {
+            m_HiZReadback = nullptr;
+            return FailIndirect(device, "Hi-Z terrain readback buffer creation failed");
+        }
+
         return true;
     }
 
@@ -1194,6 +1208,11 @@ namespace VZ
         {
             m_StatsBuffer->Release();
             m_StatsBuffer = nullptr;
+        }
+        if (m_HiZReadback != nullptr)
+        {
+            m_HiZReadback->Release();
+            m_HiZReadback = nullptr;
         }
         if (m_CommandSignature != nullptr)
         {
@@ -1897,6 +1916,122 @@ namespace VZ
         // builds one and gets to use it from the second frame on.
         const bool occlusionActive = m_OcclusionEnabled && historyValid;
 
+        // ---- the terrain MVP --------------------------------------------------
+        //
+        // Drawn FIRST, before the cull dispatches and before the pyramid is rebuilt
+        // from this frame's depth - the order the occlusion work exists for. The
+        // ground writes depth at the head of the frame, so BuildHiZ below folds it
+        // into the pyramid the next frame's phase 1 reads: the terrain becomes an
+        // occluder, which is what lets a distant ring rectangle be skipped when a
+        // near ridge already covers it. The same depth also meets the cube draws
+        // with LESS_EQUAL, exactly as it did when the pass ran last.
+        //
+        // No barrier: BeginFrame cleared the render target and left the depth buffer
+        // in DEPTH_WRITE, and this pass writes only those two - the states every
+        // later draw in this list finds them in.
+        if (m_Terrain.Enabled())
+        {
+            const Rhi::UploadRingBuffer::Allocation terrainConstants =
+                m_UploadRing.Allocate(sizeof(TerrainPass::FrameConstants),
+                                      Rhi::UploadRingBuffer::kDefaultAlignment);
+            if (!terrainConstants.IsValid())
+            {
+                char text[160] = {};
+                char* end = text + sizeof(text) - 1;
+                char* out = AppendText(text, end, "upload ring window is too small (terrain constants): ");
+                out = AppendNumber(out, end, sizeof(TerrainPass::FrameConstants));
+                out = AppendText(out, end, " bytes, window has ");
+                (void)AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
+                return WriteDiagnostic(text, nullptr);
+            }
+
+            // The camera position goes in as f32 metres - the shader subtracts it from
+            // each rectangle's absolute grid coordinates. The field is 4 km across, so
+            // that is still exact to better than a millimetre at the far corner (2^22 m is
+            // where f32 stops resolving one); the cubes keep their double-precision
+            // subtraction on the CPU because they are streamed at ten kilometres.
+            const Vec3d& eye = camera.WorldPosition();
+            const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
+                                            static_cast<f32>(eye.z) };
+
+            // ---- the previous frame's pyramid, for the outer rings -------------
+            //
+            // The slot this frame's index names was written three frames ago (the
+            // swap chain's fence proves its copy retired), paired with the matrix and
+            // eye that frame built its pyramid with. Both halves are needed: the
+            // matrix because the footprint has to land where that depth was
+            // rasterised, the eye because the slack grows with how far the camera has
+            // moved since. A slot never written - the first frames of a run, or a
+            // pyramid that has never been built - simply means the test does not run.
+            bool hiZMapped = false;
+            if (occlusionActive && (m_HiZReadback != nullptr) && m_HiZSlotValid[frameSlot])
+            {
+                const D3D12_RANGE readRange{ 0, kHiZReadbackBytes };
+                void* mapped = nullptr;
+                if (SUCCEEDED(m_HiZReadback->Map(0, &readRange, &mapped)) && (mapped != nullptr))
+                {
+                    const usize slotOffset = static_cast<usize>(frameSlot) * kHiZReadbackSlotBytes;
+                    const f32* slotData = reinterpret_cast<const f32*>(
+                        static_cast<const u8*>(mapped) + slotOffset);
+                    m_Terrain.SetHiZCull(slotData,
+                                         kHiZReadbackWidth, kHiZReadbackHeight,
+                                         static_cast<u32>(kHiZReadbackRowPitch / sizeof(f32)),
+                                         m_HiZ.BaseWidth(), m_HiZ.BaseHeight(),
+                                         m_HiZSlotViewProjection[frameSlot],
+                                         m_HiZSlotEye[frameSlot],
+                                         cameraPosition);
+                    hiZMapped = true;
+                }
+            }
+            if (!hiZMapped) m_Terrain.ClearHiZCull();
+
+            // The rings are built here, once per frame, before the draws are recorded:
+            // snap the camera to 2 * the base level's cell (1 m on the ground), append the
+            // block and the eight rings at level (ring + base), clip each rectangle to the
+            // field. It reads only the camera, which is why it cannot disagree with the
+            // picture it is about to make.
+            m_Terrain.UpdateLods(cameraPosition);
+
+            // ---- the terrain's cull camera ------------------------------------
+            //
+            // The ground culls against the same camera the objects do: the render
+            // camera, every frame, unless 'F' has stopped the cull camera - and then it
+            // is the *frozen* camera, the one whose planes were captured when the freeze
+            // began. That is what makes the debug view mean something: flying around a
+            // frozen decision in wireframe ('G') shows the ground sector that was kept
+            // and the one that was thrown away, exactly as it shows the objects.
+            //
+            // Captured rather than recomputed: a freeze keeps one set of planes for as
+            // long as it lasts, so the ground cannot creep back in as the render camera
+            // turns. On the frame the key is pressed the picture has not moved yet, so
+            // the planes taken *there* are the frame's own - which is why m_CullFrozen
+            // is what is tested here and not the local `frozen` above: a freeze whose
+            // history is still invalid still starts its camera on this frame.
+            if (!m_CullFrozen || !m_TerrainCullValid)
+            {
+                RenderCamera::ExtractFrustumPlanes(viewProjection, m_TerrainCullPlanes);
+                m_TerrainCullEye = camera.WorldPosition();
+                m_TerrainCullValid = true;
+            }
+            const f32 cullEye[3] = { static_cast<f32>(m_TerrainCullEye.x),
+                                     static_cast<f32>(m_TerrainCullEye.y),
+                                     static_cast<f32>(m_TerrainCullEye.z) };
+            m_Terrain.SetCullFrustum(cullEye, m_TerrainCullPlanes);
+
+            TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
+
+            const bool terrainRecorded = m_Terrain.Record(commandList, terrainConstants.Gpu);
+
+            // The slot's memory is only described while it is mapped; every path out
+            // of this block after the Map goes through here.
+            if (hiZMapped) m_HiZReadback->Unmap(0, nullptr);
+
+            if (!terrainRecorded)
+            {
+                return WriteDiagnostic("terrain: the draw could not be recorded", nullptr);
+            }
+        }
+
         // ---- the cull dispatch ------------------------------------------------
         //
         // Not while frozen. This is the whole mechanism of the debug view: the lists
@@ -2087,6 +2222,71 @@ namespace VZ
                 TransitionTo(commandList, depth, m_DepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
 
+            // ---- the pyramid's shadow for the terrain --------------------------
+            //
+            // One coarse mip into this frame's readback slot, paired with the matrix and
+            // the eye the pyramid was just built with - the pair is what makes a slot
+            // that is read three frames later honest. The terrain tests its outer
+            // rectangles against that data without ever waiting on the GPU: the swap
+            // chain's slot fence is what proves this copy retired before the frame that
+            // maps the slot begins, and the age that leaves is exactly what the
+            // terrain's camera-motion slack pays for.
+            //
+            // Slots that were never written get a copy of this same pyramid too. A slot
+            // that becomes valid only one frame in three would make the terrain's
+            // decision flicker at that duty cycle, and a frozen cull camera (which
+            // stops rebuilding the pyramid but not this copy) then keeps every slot
+            // paired with the freeze frame's matrix.
+            if ((m_HiZReadback != nullptr) && (m_HiZ.MipCount() > kHiZReadbackMip))
+            {
+                for (u32 index = 0u; index < 16u; ++index)
+                {
+                    m_HiZBuiltViewProjection[index] = viewProjection.m[index];
+                }
+                const Vec3d& builtEye = camera.WorldPosition();
+                m_HiZBuiltEye[0] = static_cast<f32>(builtEye.x);
+                m_HiZBuiltEye[1] = static_cast<f32>(builtEye.y);
+                m_HiZBuiltEye[2] = static_cast<f32>(builtEye.z);
+
+                TransitionTo(commandList, m_HiZ.Resource(), m_HiZState,
+                             D3D12_RESOURCE_STATE_COPY_SOURCE);
+                FlushBarriers();
+
+                D3D12_TEXTURE_COPY_LOCATION source{};
+                source.pResource = m_HiZ.Resource();
+                source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                source.SubresourceIndex = kHiZReadbackMip;
+
+                for (u32 slot = 0u; slot < kHiZReadbackSlots; ++slot)
+                {
+                    if ((slot != frameSlot) && m_HiZSlotValid[slot]) continue;
+
+                    D3D12_TEXTURE_COPY_LOCATION destination{};
+                    destination.pResource = m_HiZReadback;
+                    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    destination.PlacedFootprint.Offset =
+                        static_cast<UINT64>(slot) * static_cast<UINT64>(kHiZReadbackSlotBytes);
+                    destination.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+                    destination.PlacedFootprint.Footprint.Width = kHiZReadbackWidth;
+                    destination.PlacedFootprint.Footprint.Height = kHiZReadbackHeight;
+                    destination.PlacedFootprint.Footprint.Depth = 1;
+                    destination.PlacedFootprint.Footprint.RowPitch = kHiZReadbackRowPitch;
+                    commandList->CopyTextureRegion(&destination, 0u, 0u, 0u, &source, nullptr);
+
+                    m_HiZSlotValid[slot] = true;
+                    for (u32 index = 0u; index < 16u; ++index)
+                    {
+                        m_HiZSlotViewProjection[slot][index] = m_HiZBuiltViewProjection[index];
+                    }
+                    for (u32 index = 0u; index < 3u; ++index)
+                    {
+                        m_HiZSlotEye[slot][index] = m_HiZBuiltEye[index];
+                    }
+                }
+                // Left in COPY_SOURCE on purpose: the transition below is the block's
+                // own exit, and the batch folds the two into one barrier.
+            }
+
             // The pyramid is sampled by the culling dispatch of this frame and of
             // every frame until it is rebuilt, so it ends the build readable.
             TransitionTo(commandList, m_HiZ.Resource(), m_HiZState,
@@ -2192,83 +2392,6 @@ namespace VZ
             FlushBarriers();
             RecordDraw(commandList, m_ArgumentsPhase2.Resource(), m_VisiblePhase2Slot, objectSlot,
                        constants.Gpu);
-        }
-
-        // ---- the terrain MVP --------------------------------------------------
-        //
-        // Drawn last, after both cube draws, for a reason that is worth stating: the
-        // pyramid above is built from the depth buffer *before* this point, so the
-        // ground deliberately does not participate in occlusion culling yet. Drawing it
-        // first would make the ground an occluder (nice, but it changes what the
-        // culling statistics mean, and those are what the CI gates read); drawing it
-        // last keeps the pass additive. It is still depth-tested against the cubes,
-        // because it uses the same depth buffer with LESS_EQUAL.
-        //
-        // No barrier: the pass writes only the render target and the depth buffer,
-        // both already in their target states after the mesh draws.
-        if (m_Terrain.Enabled())
-        {
-            const Rhi::UploadRingBuffer::Allocation terrainConstants =
-                m_UploadRing.Allocate(sizeof(TerrainPass::FrameConstants),
-                                      Rhi::UploadRingBuffer::kDefaultAlignment);
-            if (!terrainConstants.IsValid())
-            {
-                char text[160] = {};
-                char* end = text + sizeof(text) - 1;
-                char* out = AppendText(text, end, "upload ring window is too small (terrain constants): ");
-                out = AppendNumber(out, end, sizeof(TerrainPass::FrameConstants));
-                out = AppendText(out, end, " bytes, window has ");
-                (void)AppendNumber(out, end, m_UploadRing.FrameWindowBytes());
-                return WriteDiagnostic(text, nullptr);
-            }
-
-            // The camera position goes in as f32 metres - the shader subtracts it from
-            // each rectangle's absolute grid coordinates. The field is 4 km across, so
-            // that is still exact to better than a millimetre at the far corner (2^22 m is
-            // where f32 stops resolving one); the cubes keep their double-precision
-            // subtraction on the CPU because they are streamed at ten kilometres.
-            const Vec3d& eye = camera.WorldPosition();
-            const f32 cameraPosition[3] = { static_cast<f32>(eye.x), static_cast<f32>(eye.y),
-                                            static_cast<f32>(eye.z) };
-            // The rings are built here, once per frame, before the draws are recorded:
-            // snap the camera to 2 * the base level's cell (1 m on the ground), append the
-            // block and the eight rings at level (ring + base), clip each rectangle to the
-            // field. It reads only the camera, which is why it cannot disagree with the
-            // picture it is about to make.
-            m_Terrain.UpdateLods(cameraPosition);
-
-            // ---- the terrain's cull camera ------------------------------------
-            //
-            // The ground culls against the same camera the objects do: the render
-            // camera, every frame, unless 'F' has stopped the cull camera - and then it
-            // is the *frozen* camera, the one whose planes were captured when the freeze
-            // began. That is what makes the debug view mean something: flying around a
-            // frozen decision in wireframe ('G') shows the ground sector that was kept
-            // and the one that was thrown away, exactly as it shows the objects.
-            //
-            // Captured rather than recomputed: a freeze keeps one set of planes for as
-            // long as it lasts, so the ground cannot creep back in as the render camera
-            // turns. On the frame the key is pressed the picture has not moved yet, so
-            // the planes taken *there* are the frame's own - which is why m_CullFrozen
-            // is what is tested here and not the local `frozen` above: a freeze whose
-            // history is still invalid still starts its camera on this frame.
-            if (!m_CullFrozen || !m_TerrainCullValid)
-            {
-                RenderCamera::ExtractFrustumPlanes(viewProjection, m_TerrainCullPlanes);
-                m_TerrainCullEye = camera.WorldPosition();
-                m_TerrainCullValid = true;
-            }
-            const f32 cullEye[3] = { static_cast<f32>(m_TerrainCullEye.x),
-                                     static_cast<f32>(m_TerrainCullEye.y),
-                                     static_cast<f32>(m_TerrainCullEye.z) };
-            m_Terrain.SetCullFrustum(cullEye, m_TerrainCullPlanes);
-
-            TerrainPass::WriteFrameConstants(terrainConstants.Cpu, viewProjection.m, cameraPosition);
-
-            if (!m_Terrain.Record(commandList, terrainConstants.Gpu))
-            {
-                return WriteDiagnostic("terrain: the draw could not be recorded", nullptr);
-            }
         }
 
         // The matrix the pyramid was just built with becomes "previous" for the next
@@ -2513,6 +2636,21 @@ namespace VZ
             out = AppendWideText(out, end, L" (");
             out = AppendWideNumber(out, end, m_Terrain.CulledTriangleCount());
             out = AppendWideText(out, end, L" tris)");
+
+            // Which test threw those rectangles away. The frustum is the view; the Hi-Z
+            // is the previous frame's pyramid, and a line that only said "culled" could
+            // not tell a narrow window from a hidden hollow. The pair adds up to the
+            // total above by construction - CullRects counts each rectangle into
+            // exactly one of them.
+            out = AppendWideText(out, end, L" | frustum ");
+            out = AppendWideNumber(out, end, m_Terrain.FrustumCulledRectCount());
+            out = AppendWideText(out, end, L" (");
+            out = AppendWideNumber(out, end, m_Terrain.FrustumCulledTriangleCount());
+            out = AppendWideText(out, end, L" tris), Hi-Z ");
+            out = AppendWideNumber(out, end, m_Terrain.HiZCulledRectCount());
+            out = AppendWideText(out, end, L" (");
+            out = AppendWideNumber(out, end, m_Terrain.HiZCulledTriangleCount());
+            out = AppendWideText(out, end, L" tris)");
         }
         return static_cast<u32>(out - buffer);
     }
@@ -2551,6 +2689,13 @@ namespace VZ
         const auto* probe = reinterpret_cast<const u32*>(
             static_cast<const u8*>(mapped) + kCounterBytes);
         for (u32 index = 0; index < kVisibleProbeEntries; ++index) m_VisibleProbe[index] = probe[index];
+
+        // The terrain's cull split is resolved here too, though its counters live on
+        // the CPU: this is the moment a frame's numbers become reportable, and
+        // snapping the two counts alongside the GPU's means the cull line reads one
+        // frame's worth of one frame instead of whatever the pass decided since.
+        m_StatsTerrainFrustumCulled = m_Terrain.FrustumCulledRectCount();
+        m_StatsTerrainHiZCulled = m_Terrain.HiZCulledRectCount();
 
         const auto* pyramidRow = reinterpret_cast<const f32*>(
             static_cast<const u8*>(mapped) + kProbePyramidOffset);

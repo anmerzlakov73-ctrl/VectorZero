@@ -806,6 +806,13 @@ namespace VZ
         // stack shifts and adjacent rings stay exactly 2:1. Each rectangle is clipped to the
         // field around its own ring's centre, so nothing outside [-2048, +2048] is ever drawn
         // and the shader never has to clamp.
+        //
+        // The order is also the *submission* order: the list is appended block first and
+        // rings 1..8 outward, Record() draws it front to back, and with LESS_EQUAL depth
+        // and hardware early-Z the near ground fills the depth buffer first so the pixels
+        // of everything behind it are rejected before Terrain.ps.hlsl runs. The tests pin
+        // the order (block at index 0, rings never decreasing), because a reordering would
+        // be invisible in every number except the frame time.
         const u32 base = m_BaseLodOffset;
         {
             const TerrainDetail::RectCells block = TerrainDetail::BlockRect();
@@ -923,6 +930,10 @@ namespace VZ
         m_CulledRects = 0u;
         m_VisibleTriangles = 0u;
         m_CulledTriangles = 0u;
+        m_CulledFrustumRects = 0u;
+        m_CulledFrustumTriangles = 0u;
+        m_CulledHiZRects = 0u;
+        m_CulledHiZTriangles = 0u;
 
         for (u32 index = 0u; index < m_RectCount; ++index)
         {
@@ -930,6 +941,7 @@ namespace VZ
             const u32 triangles = rect.QuadsX * rect.QuadsZ * TerrainDetail::kTrianglesPerQuad;
 
             bool visible = true;
+            bool hiZCulled = false;
             if (m_CullActive)
             {
                 // The box in the *cull camera's* space: the planes are camera-relative, the
@@ -944,6 +956,16 @@ namespace VZ
                 visible = TerrainDetail::BoxInsideFrustum(m_CullPlanes, boxMin, boxMax);
             }
 
+            // Second test, only for what the first one kept: the outer rings against the
+            // previous frame's pyramid. Ring 0 and ring 1 - the block under the camera and
+            // the ring around it - are never asked, so the ground the player stands on
+            // cannot be cut by a stale depth.
+            if (visible && m_HiZCullValid && (rect.Ring >= 2u) && HiZOccluded(rect))
+            {
+                visible = false;
+                hiZCulled = true;
+            }
+
             rect.Visible = visible;
             if (visible)
             {
@@ -954,8 +976,187 @@ namespace VZ
             {
                 ++m_CulledRects;
                 m_CulledTriangles += triangles;
+                if (hiZCulled)
+                {
+                    ++m_CulledHiZRects;
+                    m_CulledHiZTriangles += triangles;
+                }
+                else
+                {
+                    ++m_CulledFrustumRects;
+                    m_CulledFrustumTriangles += triangles;
+                }
             }
         }
+    }
+
+    void TerrainPass::SetHiZCull(const f32* mipData, u32 mipWidth, u32 mipHeight, u32 rowPitchTexels,
+                                 u32 baseWidth, u32 baseHeight,
+                                 const f32 viewProjection[16], const f32 pyramidEye[3],
+                                 const f32 testEye[3]) noexcept
+    {
+        // A short mip or a null pointer is a caller that could not describe the pyramid;
+        // the test simply does not run rather than reading past the slot. The base extent
+        // has to be the *whole* screen's, because that is the space the footprint is
+        // computed in - a mip without its base cannot say where on the screen it sits.
+        if ((mipData == nullptr) || (viewProjection == nullptr) ||
+            (pyramidEye == nullptr) || (testEye == nullptr) ||
+            (mipWidth == 0u) || (mipHeight == 0u) || (rowPitchTexels < mipWidth) ||
+            (baseWidth < mipWidth) || (baseHeight < mipHeight))
+        {
+            ClearHiZCull();
+            return;
+        }
+
+        m_HiZData = mipData;
+        m_HiZWidth = mipWidth;
+        m_HiZHeight = mipHeight;
+        m_HiZRowPitch = rowPitchTexels;
+        m_HiZBaseWidth = baseWidth;
+        m_HiZBaseHeight = baseHeight;
+        for (u32 index = 0u; index < 16u; ++index) m_HiZViewProjection[index] = viewProjection[index];
+        for (u32 index = 0u; index < 3u; ++index)
+        {
+            m_HiZEye[index] = pyramidEye[index];
+            m_HiZTestEye[index] = testEye[index];
+        }
+        m_HiZCullValid = true;
+    }
+
+    // True only when the pyramid proves the rectangle's whole box hidden. Every branch
+    // that cannot prove it returns false - the draw then happens, which costs a rectangle
+    // and never a hole.
+    //
+    // The slack is where the "previous frame" part is paid for. The pyramid and its
+    // matrix describe the world as seen from m_HiZEye; the rectangles are judged for
+    // m_HiZTestEye. A move of d metres can change any camera-to-surface distance by at
+    // most d, so a separation that still exceeds the base slack by 2 * d after the move
+    // is a separation that held - which is the margin, in metres, converted to depth at
+    // this rectangle's own distance the same way Cull.hlsl converts it. Past a hard cap
+    // the camera has gone somewhere the pyramid says nothing about, and the test stands
+    // down entirely.
+    bool TerrainPass::HiZOccluded(const Rect& rect) const noexcept
+    {
+        if ((m_HiZData == nullptr) || !m_HiZCullValid) return false;
+
+        const f64 dx = static_cast<f64>(m_HiZTestEye[0]) - static_cast<f64>(m_HiZEye[0]);
+        const f64 dy = static_cast<f64>(m_HiZTestEye[1]) - static_cast<f64>(m_HiZEye[1]);
+        const f64 dz = static_cast<f64>(m_HiZTestEye[2]) - static_cast<f64>(m_HiZEye[2]);
+        const f64 moved = std::sqrt((dx * dx) + (dy * dy) + (dz * dz));
+        constexpr f64 kMaxCameraJumpMetres = 1024.0;
+        if (moved > kMaxCameraJumpMetres) return false;
+
+        const f32 boxMin[3] = { rect.OriginX, rect.MinY, rect.OriginZ };
+        const f32 boxMax[3] = {
+            rect.OriginX + (static_cast<f32>(rect.QuadsX) * rect.CellSize),
+            rect.MaxY,
+            rect.OriginZ + (static_cast<f32>(rect.QuadsZ) * rect.CellSize)
+        };
+
+        // Project all eight corners with the pyramid's own matrix. A corner at or behind
+        // the eye plane (w <= 0) means the box straddles the camera, whose silhouette is
+        // not the hull of its corners any more - keep the rectangle in that case.
+        f32 minNdcX = 0.0f;
+        f32 maxNdcX = 0.0f;
+        f32 minNdcY = 0.0f;
+        f32 maxNdcY = 0.0f;
+        f32 nearestDepth = 0.0f;
+        f32 nearestW = 0.0f;
+        bool first = true;
+        for (u32 corner = 0u; corner < 8u; ++corner)
+        {
+            const f32 x = ((corner & 1u) != 0u) ? boxMax[0] : boxMin[0];
+            const f32 y = ((corner & 2u) != 0u) ? boxMax[1] : boxMin[1];
+            const f32 z = ((corner & 4u) != 0u) ? boxMax[2] : boxMin[2];
+            const f32* m = m_HiZViewProjection;
+            const f32 clipX = (m[0] * x) + (m[1] * y) + (m[2] * z) + m[3];
+            const f32 clipY = (m[4] * x) + (m[5] * y) + (m[6] * z) + m[7];
+            const f32 clipZ = (m[8] * x) + (m[9] * y) + (m[10] * z) + m[11];
+            const f32 clipW = (m[12] * x) + (m[13] * y) + (m[14] * z) + m[15];
+            if (!(clipW > 0.0f)) return false;
+
+            const f32 ndcX = clipX / clipW;
+            const f32 ndcY = clipY / clipW;
+            const f32 ndcZ = clipZ / clipW;
+            if (first)
+            {
+                minNdcX = ndcX;
+                maxNdcX = ndcX;
+                minNdcY = ndcY;
+                maxNdcY = ndcY;
+                nearestDepth = ndcZ;
+                nearestW = clipW;
+                first = false;
+            }
+            else
+            {
+                if (ndcX < minNdcX) minNdcX = ndcX;
+                if (ndcX > maxNdcX) maxNdcX = ndcX;
+                if (ndcY < minNdcY) minNdcY = ndcY;
+                if (ndcY > maxNdcY) maxNdcY = ndcY;
+                // Depth is monotonic along every axis of a box in front of the camera,
+                // so the minimum over the corners *is* the box's nearest depth.
+                if (ndcZ < nearestDepth) { nearestDepth = ndcZ; nearestW = clipW; }
+            }
+        }
+        // Straddling the near plane, or a box the depth range does not describe: keep it.
+        if (!(nearestDepth > 0.0f)) return false;
+
+        // The footprint in mip texels, NDC y mirrored because texture row 0 is the top
+        // row of the screen - the same mirror Cull.hlsl learned the hard way. Clamped to
+        // the mip: a footprint that runs off the screen samples the edge texels, whose
+        // maximum can only be larger, never smaller.
+        const f32 toMipX = static_cast<f32>(m_HiZWidth) / static_cast<f32>(m_HiZBaseWidth);
+        const f32 toMipY = static_cast<f32>(m_HiZHeight) / static_cast<f32>(m_HiZBaseHeight);
+        const f32 u0 = (minNdcX * 0.5f + 0.5f) * static_cast<f32>(m_HiZBaseWidth);
+        const f32 u1 = (maxNdcX * 0.5f + 0.5f) * static_cast<f32>(m_HiZBaseWidth);
+        const f32 v0 = (0.5f - maxNdcY * 0.5f) * static_cast<f32>(m_HiZBaseHeight);
+        const f32 v1 = (0.5f - minNdcY * 0.5f) * static_cast<f32>(m_HiZBaseHeight);
+
+        i32 lowX = static_cast<i32>(std::floor(u0 * toMipX));
+        i32 highX = static_cast<i32>(std::ceil(u1 * toMipX)) - 1;
+        i32 lowY = static_cast<i32>(std::floor(v0 * toMipY));
+        i32 highY = static_cast<i32>(std::ceil(v1 * toMipY)) - 1;
+        const i32 maxX = static_cast<i32>(m_HiZWidth) - 1;
+        const i32 maxY = static_cast<i32>(m_HiZHeight) - 1;
+        if (lowX < 0) lowX = 0;
+        if (lowY < 0) lowY = 0;
+        if (highX > maxX) highX = maxX;
+        if (highY > maxY) highY = maxY;
+        if (highX < lowX) highX = lowX;
+        if (highY < lowY) highY = lowY;
+        if (highX > maxX) highX = maxX;
+        if (highY > maxY) highY = maxY;
+        if ((lowX > maxX) || (lowY > maxY)) return false;
+
+        // The farthest surface the footprint's texels saw. A slot of exact zeros is a
+        // copy that never landed (a device that went away mid-frame): depth 0 means
+        // "everything at the near plane", which no field ever produces, so the guard
+        // sends the rectangle down the keep path instead of behind a phantom wall.
+        f32 farthest = 0.0f;
+        for (i32 y = lowY; y <= highY; ++y)
+        {
+            const f32* row = m_HiZData + (static_cast<u32>(y) * m_HiZRowPitch);
+            for (i32 x = lowX; x <= highX; ++x)
+            {
+                const f32 value = row[x];
+                if (value > farthest) farthest = value;
+            }
+        }
+        if (!(farthest > 0.0f)) return false;
+
+        // Slack in metres, then in depth units at this rectangle's near point:
+        // d(depth)/dw = |B| / w^2, evaluated there so the slack only grows with distance.
+        // B is row 2, column 3 of the view-projection - the constant column, the one a
+        // pitched camera cannot fold anything into.
+        const f32 depthBias = m_HiZViewProjection[11];
+        const f32 slackMetres = 4.0f + (2.0f * static_cast<f32>(moved));
+        const f32 depthPerMetre = std::abs(depthBias) / (nearestW * nearestW);
+        f32 slack = depthPerMetre * slackMetres;
+        constexpr f32 kDepthFloor = 1.0e-7f;
+        if (slack < kDepthFloor) slack = kDepthFloor;
+
+        return nearestDepth > (farthest + slack);
     }
 
     u32 TerrainPass::LevelAt(f32 x, f32 z) const noexcept
@@ -1077,9 +1278,12 @@ namespace VZ
         {
             const Rect& rect = m_Rects[index];
 
-            // Outside the frustum: neither the fourteen root constants nor the draw, which
-            // is the whole saving. The list itself keeps every rectangle, because the trace
-            // and the tests read the list and the frame reads the flags.
+            // Outside the frustum, or proved hidden behind nearer ground by the Hi-Z
+            // test: neither the fourteen root constants nor the draw, which is the whole
+            // saving. The list itself keeps every rectangle, because the trace and the
+            // tests read the list and the frame reads the flags. The list order is the
+            // clipmap's own - the block first, rings outward - so this loop submits near
+            // to far without sorting anything.
             if (!rect.Visible) continue;
 
             DrawConstants draw{};

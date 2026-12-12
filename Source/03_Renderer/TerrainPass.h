@@ -1339,6 +1339,28 @@ namespace VZ
         void ClearCullFrustum() noexcept;
         bool CullingActive() const noexcept { return m_CullActive; }
 
+        // ---- the previous frame's depth pyramid, for the outer rings -------------
+        //
+        // SceneRenderer copies one coarse mip of the Hi-Z pyramid into a readback slot
+        // each frame and hands it here before UpdateLods runs. CullRects then asks, for
+        // every frustum-visible rectangle of ring 2 and outward, whether the pyramid
+        // proves the *whole* box hidden behind something nearer - and drops only those.
+        //
+        // Everything about the test leans conservative, because a false "hidden" is a
+        // hole in the ground: the box is projected with the matrix the pyramid was
+        // built with (so the footprint lands where the depth was rasterised), the
+        // footprint takes the maximum over every mip texel it touches (a larger
+        // farthest can only make culling harder), and the slack grows with how far the
+        // camera has moved since that pyramid was built - twice the distance, which is
+        // the bound on how much a move of d metres can change a separation. The ring 0
+        // block and ring 1 are never tested: the ground under the camera is the ground
+        // the player is standing on, and cutting it is never a saving.
+        void SetHiZCull(const f32* mipData, u32 mipWidth, u32 mipHeight, u32 rowPitchTexels,
+                        u32 baseWidth, u32 baseHeight,
+                        const f32 viewProjection[16], const f32 pyramidEye[3],
+                        const f32 testEye[3]) noexcept;
+        void ClearHiZCull() noexcept { m_HiZCullValid = false; }
+
         // ---- what the last update decided ---------------------------------------
         u32 RectCount() const noexcept { return m_RectCount; }
         const Rect& GetRect(u32 index) const noexcept
@@ -1360,6 +1382,15 @@ namespace VZ
         u32 CulledRectCount() const noexcept { return m_CulledRects; }
         u32 VisibleTriangleCount() const noexcept { return m_VisibleTriangles; }
         u32 CulledTriangleCount() const noexcept { return m_CulledTriangles; }
+        // The two tests that threw a rectangle away, kept apart: the frustum knows the
+        // view, the Hi-Z test knows what was already drawn in front of it. The summary
+        // prints both splits, while CulledRectCount stays the *total* - the number the
+        // drawn pair has to add up to.
+        u32 FrustumCulledRectCount() const noexcept { return m_CulledFrustumRects; }
+        u32 HiZCulledRectCount() const noexcept { return m_CulledHiZRects; }
+        u32 FrustumCulledTriangleCount() const noexcept { return m_CulledFrustumTriangles; }
+        u32 HiZCulledTriangleCount() const noexcept { return m_CulledHiZTriangles; }
+        bool HiZCullActive() const noexcept { return m_HiZCullValid; }
         bool RectVisible(u32 index) const noexcept
         {
             return (index < m_RectCount) ? m_Rects[index].Visible : false;
@@ -1432,6 +1463,7 @@ namespace VZ
         void AppendRect(const TerrainDetail::ClippedRect& clipped, u32 ring, u32 lod) noexcept;
         void RefreshCounters() noexcept;
         void CullRects() noexcept;
+        bool HiZOccluded(const Rect& rect) const noexcept;
 
         // The world height field on the GPU: an R32_FLOAT texture, and the one-descriptor
         // table (the bindless heap slot) root parameter [2] points at. The sampler is not
@@ -1471,9 +1503,28 @@ namespace VZ
         f32 m_CullPlanes[24] = {};                 // left, right, bottom, top, near, far
         bool m_CullActive = false;
         u32 m_VisibleRects = 0;
-        u32 m_CulledRects = 0;
+        u32 m_CulledRects = 0;                     // total: frustum + Hi-Z
         u32 m_VisibleTriangles = 0;
         u32 m_CulledTriangles = 0;
+        u32 m_CulledFrustumRects = 0;
+        u32 m_CulledFrustumTriangles = 0;
+        u32 m_CulledHiZRects = 0;
+        u32 m_CulledHiZTriangles = 0;
+
+        // The pyramid shadow the Hi-Z test reads: one mip, the matrix and eye it was
+        // built with, and the eye the current frame's rectangles are judged from. The
+        // pointer only lives between SetHiZCull and the end of the frame's CullRects -
+        // it names the mapped readback slot, which is unmapped before the frame ends.
+        const f32* m_HiZData = nullptr;
+        u32 m_HiZWidth = 0u;
+        u32 m_HiZHeight = 0u;
+        u32 m_HiZRowPitch = 0u;                    // texels, not bytes
+        u32 m_HiZBaseWidth = 0u;                   // the screen extent the mip came from
+        u32 m_HiZBaseHeight = 0u;
+        f32 m_HiZViewProjection[16] = {};
+        f32 m_HiZEye[3] = {};
+        f32 m_HiZTestEye[3] = {};
+        bool m_HiZCullValid = false;
 
         f32 m_CentreX = 0.0f;                                  // ring 0's centre
         f32 m_CentreZ = 0.0f;
