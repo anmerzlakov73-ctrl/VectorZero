@@ -33,8 +33,10 @@ struct TerrainFrame
 {
     row_major float4x4 ViewProjection;
     float4 CameraPosition;
-    float4 BaseColor;   // the ground's one colour
-    float4 WaveParams;
+    float4 BaseColor;   // the ground's one colour - and the last field there is: the
+                        // ground's *shape* is a texture at t1 in the vertex shader, not a
+                        // constant, so this block is 96 bytes and the two shaders agree
+                        // on it (TerrainPass::FrameConstants static_asserts the same size)
 };
 
 ConstantBuffer<TerrainConstants> g_Terrain : register(b0);

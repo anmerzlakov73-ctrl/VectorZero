@@ -59,6 +59,32 @@ namespace VZ
                                        bool withRootConstantBuffer,
                                        const wchar_t* debugName) noexcept
         {
+            return Create(device, mode, rootConstantCount, withRootConstantBuffer,
+                          false, debugName);
+        }
+
+        bool RootSignature::InitializeWithHeightmap(ID3D12Device* device,
+                                                    BindingMode mode,
+                                                    u32 rootConstantCount,
+                                                    bool withRootConstantBuffer,
+                                                    const wchar_t* debugName) noexcept
+        {
+            // The terrain's signature: everything the other passes have, plus one SRV at
+            // t1 and a static linear CLAMP sampler at s0 (see the header). Create() starts
+            // with Shutdown(), so the flag has to be set from its result, not before it.
+            const bool created = Create(device, mode, rootConstantCount, withRootConstantBuffer,
+                                        true, debugName);
+            m_HasHeightmapTexture = created;
+            return created;
+        }
+
+        bool RootSignature::Create(ID3D12Device* device,
+                                   BindingMode mode,
+                                   u32 rootConstantCount,
+                                   bool withRootConstantBuffer,
+                                   bool withHeightmapTexture,
+                                   const wchar_t* debugName) noexcept
+        {
             Shutdown();
 
             m_LastError[0] = '\0';
@@ -70,16 +96,25 @@ namespace VZ
 #if !defined(_MSC_VER)
             (void)mode;
             (void)withRootConstantBuffer;
+            (void)withHeightmapTexture;
             (void)debugName;
             return false;
 #else
-            const u32 parameterCount = withRootConstantBuffer
-                                           ? ((mode == BindingMode::DescriptorTable) ? 3u : 2u)
-                                           : ((mode == BindingMode::DescriptorTable) ? 2u : 1u);
+            // The unbounded t0 table and the height field's t1 range are mutually
+            // exclusive, and not for want of a slot: an unbounded range starting at t0
+            // claims the rest of register space 0, so a one-descriptor range at t1 in the
+            // same space *overlaps* it. The serializer accepts that and the PSO then
+            // fails with E_INVALIDARG (0x80070057) - measured, not guessed. The terrain
+            // never reads t0, so its signature simply does not carry the unbounded table.
+            const bool unboundedTable = (mode == BindingMode::DescriptorTable) && !withHeightmapTexture;
+            const u32 parameterCount = 1u + (withRootConstantBuffer ? 1u : 0u) +
+                                       (withHeightmapTexture ? 1u : 0u) +
+                                       (unboundedTable ? 1u : 0u);
 
             // ---- 1.1 description (used by the first attempt) --------------------
-            D3D12_ROOT_PARAMETER1 parameters11[3] = {};
+            D3D12_ROOT_PARAMETER1 parameters11[4] = {};
             D3D12_DESCRIPTOR_RANGE1 tableRange11{};
+            D3D12_DESCRIPTOR_RANGE1 heightRange11{};
 
             u32 parameterIndex = 0;
 
@@ -102,8 +137,32 @@ namespace VZ
                 ++parameterIndex;
             }
 
-            // [2] unbounded SRV table (descriptor-table mode only).
-            if (mode == BindingMode::DescriptorTable)
+            // [2] the height field: one SRV at t1/space0 and its static sampler.
+            //
+            // [2] in *both* binding modes, and before the optional t0 table - so a draw
+            // binds it at the same root index whichever mode the process is running in.
+            // It is a separate range at t1 rather than a slot inside the unbounded t0
+            // table because the terrain vertex shader is one vs_6_0 blob used by both
+            // modes: it cannot index a heap directly, and a table it can name is the only
+            // way one blob samples a texture in either mode.
+            if (withHeightmapTexture)
+            {
+                heightRange11.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                heightRange11.NumDescriptors = 1;
+                heightRange11.BaseShaderRegister = 1;        // t1
+                heightRange11.RegisterSpace = 0;
+                heightRange11.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+                heightRange11.OffsetInDescriptorsFromTableStart = 0;
+
+                parameters11[parameterIndex].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                parameters11[parameterIndex].DescriptorTable.NumDescriptorRanges = 1;
+                parameters11[parameterIndex].DescriptorTable.pDescriptorRanges = &heightRange11;
+                parameters11[parameterIndex].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                ++parameterIndex;
+            }
+
+            // [3] unbounded SRV table (descriptor-table mode, no height field).
+            if (unboundedTable)
             {
                 tableRange11.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 tableRange11.NumDescriptors = UINT_MAX;      // unbounded
@@ -133,28 +192,49 @@ namespace VZ
             //     EXECUTION ERROR #1419: SetDescriptorHeaps must be called to bind a
             //     sampler descriptor before setting a root signature with
             //     D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.
-            // If a sampled texture ever arrives, the sampler heap and this flag come
-            // back together - one without the other is exactly the bug above.
+            // A sampled texture has arrived (the terrain's height field) and the flag
+            // still stays off: its sampler is *static* in the signature, which needs no
+            // sampler heap and therefore cannot trip #1419. A sampler heap plus this flag
+            // would come back together - one without the other is exactly the bug above.
             const D3D12_ROOT_SIGNATURE_FLAGS flags =
                 (mode == BindingMode::DirectHeapIndexing)
                     ? static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(
                           D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
                     : D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
+            // The terrain's sampler, static in the signature: linear filtering with
+            // CLAMP addressing, so a sample outside the field is the edge texel rather
+            // than a wrap into the other side of the map. s0, the first sampler register.
+            D3D12_STATIC_SAMPLER_DESC heightSampler{};
+            heightSampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            heightSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            heightSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            heightSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            heightSampler.MipLODBias = 0.0f;
+            heightSampler.MaxAnisotropy = 1u;
+            heightSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            heightSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+            heightSampler.MinLOD = 0.0f;
+            heightSampler.MaxLOD = D3D12_FLOAT32_MAX;
+            heightSampler.ShaderRegister = 0;                    // s0
+            heightSampler.RegisterSpace = 0;
+            heightSampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
             D3D12_VERSIONED_ROOT_SIGNATURE_DESC versionedDesc{};
             versionedDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
             versionedDesc.Desc_1_1.NumParameters = parameterCount;
             versionedDesc.Desc_1_1.pParameters = parameters11;
-            versionedDesc.Desc_1_1.NumStaticSamplers = 0;
-            versionedDesc.Desc_1_1.pStaticSamplers = nullptr;
+            versionedDesc.Desc_1_1.NumStaticSamplers = withHeightmapTexture ? 1u : 0u;
+            versionedDesc.Desc_1_1.pStaticSamplers = withHeightmapTexture ? &heightSampler : nullptr;
             versionedDesc.Desc_1_1.Flags = flags;
 
             // ---- 1.0 description (second attempt) -------------------------------
             // Same logical layout, expressed with the types version 1.0 knows: the
             // volatile flag is a 1.1 refinement (it only relaxes renaming rules for
             // the driver), so dropping it keeps the description valid.
-            D3D12_ROOT_PARAMETER parameters10[3] = {};
+            D3D12_ROOT_PARAMETER parameters10[4] = {};
             D3D12_DESCRIPTOR_RANGE tableRange10{};
+            D3D12_DESCRIPTOR_RANGE heightRange10{};
 
             parameterIndex = 0;
 
@@ -174,7 +254,22 @@ namespace VZ
                 ++parameterIndex;
             }
 
-            if (mode == BindingMode::DescriptorTable)
+            if (withHeightmapTexture)
+            {
+                heightRange10.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                heightRange10.NumDescriptors = 1;
+                heightRange10.BaseShaderRegister = 1;        // t1
+                heightRange10.RegisterSpace = 0;
+                heightRange10.OffsetInDescriptorsFromTableStart = 0;
+
+                parameters10[parameterIndex].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                parameters10[parameterIndex].DescriptorTable.NumDescriptorRanges = 1;
+                parameters10[parameterIndex].DescriptorTable.pDescriptorRanges = &heightRange10;
+                parameters10[parameterIndex].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                ++parameterIndex;
+            }
+
+            if (unboundedTable)
             {
                 tableRange10.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                 tableRange10.NumDescriptors = UINT_MAX;
@@ -192,8 +287,8 @@ namespace VZ
             D3D12_ROOT_SIGNATURE_DESC desc10{};
             desc10.NumParameters = parameterCount;
             desc10.pParameters = parameters10;
-            desc10.NumStaticSamplers = 0;
-            desc10.pStaticSamplers = nullptr;
+            desc10.NumStaticSamplers = withHeightmapTexture ? 1u : 0u;
+            desc10.pStaticSamplers = withHeightmapTexture ? &heightSampler : nullptr;
             desc10.Flags = flags;
 
             // ---- serialize: 1.1 first, 1.0 second ------------------------------
@@ -276,6 +371,7 @@ namespace VZ
             }
             m_RootConstantCount = 0;
             m_HasRootConstantBuffer = false;
+            m_HasHeightmapTexture = false;
         }
     }
 }

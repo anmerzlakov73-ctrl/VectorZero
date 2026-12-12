@@ -48,6 +48,9 @@
     <ClInclude Include="Math\Matrix.h">
       <Filter>Math</Filter>
     </ClInclude>
+    <ClInclude Include="Math\HeightField.h">
+      <Filter>Math</Filter>
+    </ClInclude>
     <ClInclude Include="Math\Simd.h">
       <Filter>Math</Filter>
     </ClInclude>

@@ -169,6 +169,40 @@ namespace VZ
                 return out;
             }
 
+            // "<the parent of the shader directory>\Terrain\world.heightmap.bin".
+            //
+            // The same derivation 05_AssetCooker and MeshletAsset use, for the same reason:
+            // the cooker writes the blob next to the blobs it compiled, and the runtime
+            // finds it there without an environment variable. Returns false when the
+            // directory has no parent, i.e. the caller has no path to hand the pass.
+            bool DeriveTerrainAssetPath(const wchar_t* shaderDirectory,
+                                        const wchar_t* fileName,
+                                        wchar_t (&out)[512]) noexcept
+            {
+                out[0] = L'\0';
+                if ((shaderDirectory == nullptr) || (shaderDirectory[0] == L'\0')) return false;
+
+                u32 length = 0;
+                while ((shaderDirectory[length] != L'\0') && (length < 511u))
+                {
+                    out[length] = shaderDirectory[length];
+                    ++length;
+                }
+                while ((length > 0u) && ((out[length - 1u] == L'\\') || (out[length - 1u] == L'/'))) --length;
+                while ((length > 0u) && (out[length - 1u] != L'\\') && (out[length - 1u] != L'/')) --length;
+                if (length == 0u)
+                {
+                    out[0] = L'\0';
+                    return false;
+                }
+
+                const wchar_t* tail = L"Terrain\\";
+                for (u32 index = 0; (tail[index] != L'\0') && (length < 511u); ++index) out[length++] = tail[index];
+                for (u32 index = 0; (fileName[index] != L'\0') && (length < 511u); ++index) out[length++] = fileName[index];
+                out[length] = L'\0';
+                return true;
+            }
+
             wchar_t* AppendWideNumber(wchar_t* out, wchar_t* end, u64 value) noexcept
             {
                 wchar_t digits[21] = {};
@@ -189,6 +223,17 @@ namespace VZ
                 *out = L'\0';
                 return out;
             }
+
+            // Signed decimal, for the one line that prints a height range: "-563 .. 561
+            // cm" says more than "0 .. 1124 cents above the floor" ever would.
+            wchar_t* AppendWideSignedNumber(wchar_t* out, wchar_t* end, i64 value) noexcept
+            {
+                if ((value < 0) && (out < end)) *out++ = L'-';
+                const u64 magnitude = (value < 0) ? (0ull - static_cast<u64>(value))
+                                                 : static_cast<u64>(value);
+                return AppendWideNumber(out, end, magnitude);
+            }
+
 
             char* AppendHex(char* out, char* end, unsigned long value) noexcept
             {
@@ -420,8 +465,18 @@ namespace VZ
         // after a key press is a PSO no automated run ever validates.
         failedStage = InitStage::PipelineState;
         VZ::StartupTrace::Write(L"  stage 53: terrain pipeline state (solid + wireframe)\n");
+
+        // The world height field the terrain's vertex shader samples: the cooked blob next
+        // to the shaders. A missing or malformed one is not a launch failure - the pass
+        // bakes the base field into the same texture - but it is always reported, because
+        // "the ground is flat because the file was not there" must never be a guess.
+        wchar_t terrainPath[512] = {};
+        const bool haveTerrainPath = DeriveTerrainAssetPath(m_Shaders.Directory(),
+                                                            L"world.heightmap.bin", terrainPath);
         if (!m_Terrain.Initialize(device.Device(), m_Shaders, Binding(),
                                   swapChain.RenderTargetFormat(), swapChain.DepthStencilFormat(),
+                                  m_Bindless, device.CommandQueue(),
+                                  haveTerrainPath ? terrainPath : nullptr,
                                   L"VectorZero Terrain"))
         {
             m_LastStage = failedStage;
@@ -452,6 +507,51 @@ namespace VZ
             out = AppendWideNumber(out, end, static_cast<u64>(TerrainPass::kSnapMetres));
             out = AppendWideText(out, end,
                                  L" m; solid and wireframe PSOs ready (G toggles, 1..4 pin a level, L returns to the rings)\n");
+            (void)out;
+            VZ::StartupTrace::Write(line);
+        }
+
+        {
+            // The height field, quoted from the pass: the grid, where it came from, the
+            // relief it actually contains, and how the vertex shader reaches it. This line
+            // is what separates "the ground is flat" (the base field, or a file that did
+            // not load) from "the ground is flat because someone cooked a flat file".
+            wchar_t line[512] = {};
+            wchar_t* out = line;
+            wchar_t* end = line + 511;
+            out = AppendWideText(out, end, L"  terrain: height field ");
+            out = AppendWideNumber(out, end, HeightField::kSide);
+            out = AppendWideText(out, end, L"x");
+            out = AppendWideNumber(out, end, HeightField::kSide);
+            out = AppendWideText(out, end, L" R32_FLOAT, ");
+            out = AppendWideNumber(out, end, 50u);        // one texel per 0.5 m = 50 cm
+            out = AppendWideText(out, end, L" cm texels over ");
+            out = AppendWideNumber(out, end, static_cast<u64>(HeightField::kMetres));
+            out = AppendWideText(out, end, L" m, ");
+
+            if (TerrainPass::HeightmapFromFile())
+            {
+                out = AppendWideText(out, end, L"from ");
+                out = AppendWideText(out, end, haveTerrainPath ? terrainPath : L"the cooked blob");
+            }
+            else
+            {
+                out = AppendWideText(out, end, L"from the base field (");
+                out = AppendWideText(out, end,
+                                     (TerrainPass::LastHeightmapProblem() != nullptr)
+                                         ? TerrainPass::LastHeightmapProblem()
+                                         : L"no cooked blob");
+                out = AppendWideText(out, end, L")");
+            }
+
+            out = AppendWideText(out, end, L", range ");
+            out = AppendWideSignedNumber(out, end,
+                                         static_cast<i64>(TerrainPass::HeightmapMinMetres() * 100.0f));
+            out = AppendWideText(out, end, L" .. ");
+            out = AppendWideSignedNumber(out, end,
+                                         static_cast<i64>(TerrainPass::HeightmapMaxMetres() * 100.0f));
+            out = AppendWideText(out, end,
+                                 L" cm, sampler: t1 root table [2] + static linear CLAMP s0\n");
             (void)out;
             VZ::StartupTrace::Write(line);
         }
@@ -1572,12 +1672,17 @@ namespace VZ
         const GpuObject* objectSource = m_FrameObjects;
         const u32 frameObjectCount = (m_FrameObjects != nullptr) ? m_FrameObjectCount : GpuScene::kObjectCount;
 
-        if ((objectSource == nullptr) || (frameObjectCount == 0u))
+        if (objectSource == nullptr)
         {
             return WriteDiagnostic("scene rejected the object buffer", nullptr);
         }
 
-        const u64 frameObjectBytes = static_cast<u64>(frameObjectCount) * static_cast<u64>(sizeof(GpuObject));
+        // A frame with no streamed world (the default: the ground needs no entities) has
+        // no records to copy - but the cull chain is bound *somewhere*, so the window is
+        // one zeroed record: the smallest descriptor D3D12 accepts, and one no dispatch
+        // reads, because every pass sees GpuObjectCount = 0 and loops zero times.
+        const u32 uploadedObjectCount = (frameObjectCount != 0u) ? frameObjectCount : 1u;
+        const u64 frameObjectBytes = static_cast<u64>(uploadedObjectCount) * static_cast<u64>(sizeof(GpuObject));
         const Rhi::UploadRingBuffer::Allocation objects =
             m_UploadRing.Allocate(frameObjectBytes, Rhi::UploadRingBuffer::kDefaultAlignment);
         if (!objects.IsValid())
@@ -1591,7 +1696,14 @@ namespace VZ
             return WriteDiagnostic(out, nullptr);
         }
 
-        std::memcpy(objects.Cpu, objectSource, static_cast<usize>(frameObjectBytes));
+        if (frameObjectCount != 0u)
+        {
+            std::memcpy(objects.Cpu, objectSource, static_cast<usize>(frameObjectBytes));
+        }
+        else
+        {
+            std::memset(objects.Cpu, 0, static_cast<usize>(sizeof(GpuObject)));
+        }
 
         // Re-point *this frame's* descriptor at this frame's segment. The slice is the
         // slot's: the frame that used it last has retired (BeginFrame waited for its

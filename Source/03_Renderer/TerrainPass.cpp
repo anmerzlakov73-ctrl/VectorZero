@@ -2,7 +2,7 @@
 
 #if defined(_MSC_VER)
 #include <windows.h>        // HRESULT/E_FAIL, and the same order PipelineState.cpp uses
-#include <cmath>            // sinf/cosf: the CPU copy of the shader's height field
+#include <cstring>          // memcpy: the height field is copied as the bytes that were cooked
 #endif
 
 #pragma comment(lib, "d3d12.lib")
@@ -28,11 +28,239 @@
 
 namespace VZ
 {
+    namespace
+    {
+        // -----------------------------------------------------------------------
+        // The world height field.
+        //
+        // One buffer, one lifetime: LoadHeightmap() fills it from the cooked blob (or from
+        // the base field when there is no blob), the upload sends exactly these bytes to
+        // the GPU, and SampleHeight() reads them back with the same bilinear, clamped
+        // filter the shader's sampler applies. There is no second copy of the ground
+        // anywhere in the process, which is what keeps "the camera 2 m above the surface"
+        // and "the surface the vertex shader draws" the same surface.
+        //
+        // File-scope rather than a member because SampleHeight is static: the grid belongs
+        // to the process, not to one pass, and --terrain-lod-test builds three passes on
+        // the stack - a 1 MiB member would be a 1 MiB stack frame per pass.
+        // -----------------------------------------------------------------------
+        constexpr u32 kHeightSide = HeightField::kSide;
+        constexpr u32 kHeightTexels = kHeightSide * kHeightSide;
+
+        f32 s_Heights[kHeightTexels] = {};
+        bool s_HeightsReady = false;            // the buffer holds *something* valid
+        bool s_HeightsFromFile = false;         // ... namely the cooked blob, not the base field
+        f32 s_HeightMin = 0.0f;
+        f32 s_HeightMax = 0.0f;
+        const wchar_t* s_HeightProblem = nullptr;
+
+        void RecomputeHeightRange() noexcept
+        {
+            f32 minimum = s_Heights[0];
+            f32 maximum = s_Heights[0];
+            for (u32 index = 1u; index < kHeightTexels; ++index)
+            {
+                if (s_Heights[index] < minimum) minimum = s_Heights[index];
+                if (s_Heights[index] > maximum) maximum = s_Heights[index];
+            }
+            s_HeightMin = minimum;
+            s_HeightMax = maximum;
+        }
+
+        // The base field, sampled onto the grid in the header's orientation: row 0 at
+        // z = -128, x fastest. Same loop, same numbers as the cooker's fallback, so a
+        // runtime with no cooked assets draws the ground a cooked run would have drawn.
+        void FillBaseField() noexcept
+        {
+            for (u32 row = 0u; row < kHeightSide; ++row)
+            {
+                const f32 z = -HeightField::kHalfMetres +
+                              ((static_cast<f32>(row) + 0.5f) * HeightField::kTexelMetres);
+                for (u32 column = 0u; column < kHeightSide; ++column)
+                {
+                    const f32 x = -HeightField::kHalfMetres +
+                                  ((static_cast<f32>(column) + 0.5f) * HeightField::kTexelMetres);
+                    s_Heights[(row * kHeightSide) + column] = HeightField::BaseMetres(x, z);
+                }
+            }
+
+            s_HeightsFromFile = false;
+            s_HeightsReady = true;
+            RecomputeHeightRange();
+        }
+
+#if defined(_MSC_VER)
+        // Reads exactly `bytes` into `destination`, looping over whatever the file system
+        // hands back. A short read is a truncated file, not a retry.
+        bool ReadFully(HANDLE file, void* destination, u64 bytes) noexcept
+        {
+            unsigned char* cursor = static_cast<unsigned char*>(destination);
+            u64 remaining = bytes;
+            while (remaining > 0ull)
+            {
+                const DWORD chunk = (remaining > 0x00800000ull) ? 0x00800000u
+                                                                : static_cast<DWORD>(remaining);
+                DWORD read = 0;
+                if ((ReadFile(file, cursor, chunk, &read, nullptr) == FALSE) || (read == 0u))
+                {
+                    return false;
+                }
+                cursor += read;
+                remaining -= read;
+            }
+            return true;
+        }
+#endif
+
+        // The height field's texture upload: a load-time-only, blocking copy into a DEFAULT
+        // heap texture, the same shape as GpuBuffer::UploadSync (staging resource, one-shot
+        // command list, fence, bounded wait) because the RHI has no texture uploader of its
+        // own and this is the only texture the engine uploads.
+        bool UploadHeightmap(ID3D12Device* device,
+                             ID3D12CommandQueue* queue,
+                             ID3D12Resource* texture,
+                             const void* texels) noexcept
+        {
+#if !defined(_MSC_VER)
+            (void)device; (void)queue; (void)texture; (void)texels;
+            return false;
+#else
+            if ((device == nullptr) || (queue == nullptr) || (texture == nullptr) || (texels == nullptr))
+            {
+                return false;
+            }
+
+            D3D12_RESOURCE_DESC desc = texture->GetDesc();
+
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+            UINT64 totalBytes = 0ull;
+            UINT rowCount = 0u;
+            UINT64 rowBytes = 0ull;
+            device->GetCopyableFootprints(&desc, 0u, 1u, 0ull, &footprint, &rowCount, &rowBytes, &totalBytes);
+
+            // 512 x 512 R32_FLOAT with a 256-byte-aligned row pitch comes back as exactly
+            // one row of the cooked file, so the payload is one memcpy and the same bytes
+            // the CPU samples are the bytes the GPU sees.
+            if ((totalBytes == 0ull) || (rowCount != kHeightSide) ||
+                (rowBytes != (static_cast<UINT64>(kHeightSide) * HeightField::kTexelBytes)))
+            {
+                return false;
+            }
+
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            uploadHeap.CreationNodeMask = 1;
+            uploadHeap.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC stagingDesc{};
+            stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            stagingDesc.Width = totalBytes;
+            stagingDesc.Height = 1;
+            stagingDesc.DepthOrArraySize = 1;
+            stagingDesc.MipLevels = 1;
+            stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
+            stagingDesc.SampleDesc.Count = 1;
+            stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            ID3D12Resource* staging = nullptr;
+            if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                       IID_PPV_ARGS(&staging))))
+            {
+                return false;
+            }
+
+            void* mapped = nullptr;
+            const D3D12_RANGE readRange{ 0, 0 };        // the CPU never reads this buffer
+            if (FAILED(staging->Map(0, &readRange, &mapped)) || (mapped == nullptr))
+            {
+                staging->Release();
+                return false;
+            }
+            std::memcpy(mapped, texels, static_cast<std::size_t>(rowBytes * rowCount));
+            staging->Unmap(0, nullptr);
+
+            bool ok = false;
+            ID3D12CommandAllocator* allocator = nullptr;
+            ID3D12GraphicsCommandList* list = nullptr;
+            ID3D12Fence* fence = nullptr;
+            HANDLE event = nullptr;
+
+            do
+            {
+                if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          IID_PPV_ARGS(&allocator)))) break;
+                if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                                                     nullptr, IID_PPV_ARGS(&list)))) break;
+
+                // The texture is created in COPY_DEST, so the copy needs no barrier before
+                // it - only the one after, which is what the next draw expects.
+                D3D12_TEXTURE_COPY_LOCATION destination{};
+                destination.pResource = texture;
+                destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                destination.SubresourceIndex = 0u;
+
+                D3D12_TEXTURE_COPY_LOCATION source{};
+                source.pResource = staging;
+                source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                source.PlacedFootprint = footprint;
+
+                list->CopyTextureRegion(&destination, 0u, 0u, 0u, &source, nullptr);
+
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Transition.pResource = texture;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                list->ResourceBarrier(1u, &barrier);
+
+                if (FAILED(list->Close())) break;
+
+                ID3D12CommandList* lists[] = { list };
+                queue->ExecuteCommandLists(1u, lists);
+
+                if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) break;
+
+                event = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
+                if (event == nullptr) break;
+
+                constexpr u64 kSignalValue = 1ull;
+                if (FAILED(queue->Signal(fence, kSignalValue))) break;
+
+                if (fence->GetCompletedValue() < kSignalValue)
+                {
+                    if (FAILED(fence->SetEventOnCompletion(kSignalValue, event))) break;
+                    // Bounded, like the cube's upload: a queue that never makes progress
+                    // must fail the load, not hang the process.
+                    constexpr DWORD kTimeoutMilliseconds = 30000u;
+                    if (WaitForSingleObject(event, kTimeoutMilliseconds) != WAIT_OBJECT_0) break;
+                }
+
+                ok = true;
+            }
+            while (false);
+
+            if (event != nullptr) (void)CloseHandle(event);
+            if (fence != nullptr) fence->Release();
+            if (list != nullptr) list->Release();
+            if (allocator != nullptr) allocator->Release();
+            staging->Release();
+
+            return ok;
+#endif
+        }
+    }
+
     bool TerrainPass::Initialize(ID3D12Device* device,
                                  const ShaderCache& shaders,
                                  Rhi::RootSignature::BindingMode mode,
                                  DXGI_FORMAT renderTargetFormat,
                                  DXGI_FORMAT depthStencilFormat,
+                                 Rhi::BindlessHeap& bindlessHeap,
+                                 ID3D12CommandQueue* uploadQueue,
+                                 const wchar_t* heightmapPath,
                                  const wchar_t* debugName) noexcept
     {
         Shutdown();
@@ -54,13 +282,26 @@ namespace VZ
         // ---- root signature ---------------------------------------------------
         //
         // The same two-parameter shape the mesh pass uses (b0 root constants, b1 root
-        // CBV), through the same helper, so the terrain cannot end up with a binding
-        // layout that only works in one of the two binding modes. In
-        // DescriptorTable mode the helper also adds the unbounded SRV table at [2];
-        // this shader never reads it, and an unbound, unused root parameter is legal.
-        if (!m_RootSignature.Initialize(device, mode, kRootConstantCount, true, debugName))
+        // CBV) plus one parameter of its own: [2], a single-descriptor SRV table at t1
+        // and its static linear CLAMP sampler at s0 - the world height field. It is
+        // [2] in both binding modes, so a draw binds it at the same index whichever mode
+        // the process runs in. The unbounded t0 table the other passes get is deliberately
+        // absent here: an unbounded range from t0 claims the rest of space 0 and would
+        // overlap this t1 range (the PSO then fails with E_INVALIDARG), and this shader
+        // reads nothing at t0.
+        if (!m_RootSignature.InitializeWithHeightmap(device, mode, kRootConstantCount, true, debugName))
         {
             m_LastResult = m_RootSignature.LastResult();
+            return false;
+        }
+
+        // ---- the world height field -------------------------------------------
+        //
+        // Loaded, uploaded and registered before the PSOs, so a signature the shader
+        // cannot sample from fails here instead of at the first draw.
+        if (!CreateHeightmapTexture(device, uploadQueue, bindlessHeap, heightmapPath))
+        {
+            m_RootSignature.Shutdown();
             return false;
         }
 
@@ -108,6 +349,19 @@ namespace VZ
         m_Wireframe.Shutdown();
         m_Solid.Shutdown();
         m_RootSignature.Shutdown();
+
+        if (m_HeightmapTexture != nullptr)
+        {
+            m_HeightmapTexture->Release();
+            m_HeightmapTexture = nullptr;
+        }
+        if (m_BindlessHeap != nullptr)
+        {
+            m_BindlessHeap->Release(m_HeightmapSlot);
+            m_BindlessHeap = nullptr;
+        }
+        m_HeightmapSlot = 0u;
+        m_HeightmapTable = D3D12_GPU_DESCRIPTOR_HANDLE{};
         m_WireframeEnabled = false;
         m_Enabled = true;
         m_AutoLod = true;
@@ -175,12 +429,184 @@ namespace VZ
         RefreshCounters();
     }
 
-    f32 TerrainPass::TerrainHeightAt(f32 x, f32 z) noexcept
+    // ---- the world height field, on the CPU -------------------------------------
+    //
+    // The GPU samples the same bytes through t1; these functions are how the CPU answers
+    // "how high is the ground here" without a device - placing a test camera, tracing a
+    // position - and they answer it the way the sampler does: bilinear between texel
+    // centres, clamped at the field border.
+    bool TerrainPass::LoadHeightmap(const wchar_t* path) noexcept
     {
-        // Mirrors TerrainHeight() in Terrain.vs.hlsl:
-        //   amplitude * sin(x * fx) * cos(z * fz) + diagonal * sin((x + z) * 2 * fx)
-        return (kAmplitude * std::sin(x * kFrequencyX) * std::cos(z * kFrequencyZ)) +
-               (kDiagonalAmplitude * std::sin((x + z) * (kFrequencyX * 2.0f)));
+        s_HeightProblem = nullptr;
+
+#if !defined(_MSC_VER)
+        (void)path;
+        s_HeightProblem = L"cooked height maps need a Windows build";
+        FillBaseField();
+        return false;
+#else
+        if ((path == nullptr) || (path[0] == L'\0'))
+        {
+            // Not an error worth failing a launch over: a run from a directory with no
+            // cooked assets still has to draw ground, and the base field is that ground.
+            s_HeightProblem = L"no cooked height map was named";
+            FillBaseField();
+            return false;
+        }
+
+        const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            s_HeightProblem = L"the cooked height map could not be opened";
+            FillBaseField();
+            return false;
+        }
+
+        LARGE_INTEGER size{};
+        HeightField::BlobHeader header{};
+        const wchar_t* problem = nullptr;
+
+        if ((GetFileSizeEx(file, &size) == FALSE) ||
+            (size.QuadPart != static_cast<LONGLONG>(HeightField::kBlobBytes)))
+        {
+            problem = L"the cooked height map is not the size of a 512x512 field";
+        }
+        else if ((ReadFully(file, &header, static_cast<u64>(sizeof(header))) == false))
+        {
+            problem = L"the cooked height map ended inside its header";
+        }
+        else if ((header.Magic != HeightField::kMagic) || (header.Version != HeightField::kVersion) ||
+                 (header.Side != HeightField::kSide) || (header.Format != HeightField::kFormatR32Float))
+        {
+            problem = L"the cooked height map is not a 512x512 R32_FLOAT field";
+        }
+        else if (ReadFully(file, s_Heights, HeightField::kPayloadBytes) == false)
+        {
+            problem = L"the cooked height map ended inside its texels";
+        }
+
+        (void)CloseHandle(file);
+
+        if (problem != nullptr)
+        {
+            s_HeightProblem = problem;
+            FillBaseField();
+            return false;
+        }
+
+        s_HeightsFromFile = true;
+        s_HeightsReady = true;
+        RecomputeHeightRange();
+        return true;
+#endif
+    }
+
+    const wchar_t* TerrainPass::LastHeightmapProblem() noexcept { return s_HeightProblem; }
+    bool TerrainPass::HeightmapFromFile() noexcept { return s_HeightsFromFile; }
+    f32 TerrainPass::HeightmapMinMetres() noexcept { return s_HeightMin; }
+    f32 TerrainPass::HeightmapMaxMetres() noexcept { return s_HeightMax; }
+
+    f32 TerrainPass::SampleHeight(f64 x, f64 z) noexcept
+    {
+        if (!s_HeightsReady) FillBaseField();
+
+        // Continuous texel coordinates, clamped to [0, kSide - 1]: the same mapping the
+        // shader performs (uv * kSide - 0.5) and the same border rule CLAMP addressing
+        // gives the sampler there.
+        const f32 maximum = static_cast<f32>(kHeightSide - 1u);
+        f32 u = HeightField::TexelCoordinate(static_cast<f32>(x));
+        f32 v = HeightField::TexelCoordinate(static_cast<f32>(z));
+        u = (u > 0.0f) ? ((u > maximum) ? maximum : u) : 0.0f;
+        v = (v > 0.0f) ? ((v > maximum) ? maximum : v) : 0.0f;
+
+        const u32 column0 = static_cast<u32>(u);
+        const u32 row0 = static_cast<u32>(v);
+        const u32 column1 = ((column0 + 1u) < kHeightSide) ? (column0 + 1u) : column0;
+        const u32 row1 = ((row0 + 1u) < kHeightSide) ? (row0 + 1u) : row0;
+        const f32 tu = u - static_cast<f32>(column0);
+        const f32 tv = v - static_cast<f32>(row0);
+
+        const f32 h00 = s_Heights[(row0 * kHeightSide) + column0];
+        const f32 h10 = s_Heights[(row0 * kHeightSide) + column1];
+        const f32 h01 = s_Heights[(row1 * kHeightSide) + column0];
+        const f32 h11 = s_Heights[(row1 * kHeightSide) + column1];
+
+        const f32 low = h00 + ((h10 - h00) * tu);
+        const f32 high = h01 + ((h11 - h01) * tu);
+        return low + ((high - low) * tv);
+    }
+
+    bool TerrainPass::CreateHeightmapTexture(ID3D12Device* device,
+                                             ID3D12CommandQueue* uploadQueue,
+                                             Rhi::BindlessHeap& bindlessHeap,
+                                             const wchar_t* path) noexcept
+    {
+#if !defined(_MSC_VER)
+        (void)device; (void)uploadQueue; (void)bindlessHeap; (void)path;
+        return false;
+#else
+        if ((device == nullptr) || (uploadQueue == nullptr) || !bindlessHeap.IsValid())
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        // The software fallback is not an error path: a missing blob bakes the base field
+        // into the same texture, so the draw always has a t1 to sample and never needs a
+        // branch, and the trace says which of the two it got.
+        (void)LoadHeightmap(path);
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = 1;
+        heap.VisibleNodeMask = 1;
+
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = kHeightSide;
+        desc.Height = kHeightSide;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        // COPY_DEST on creation: it is filled once, and the upload's own barrier is what
+        // moves it to a shader-read state before the first draw.
+        HRESULT result = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&m_HeightmapTexture));
+        m_LastResult = static_cast<long>(result);
+        if (FAILED(result) || (m_HeightmapTexture == nullptr))
+        {
+            m_HeightmapTexture = nullptr;
+            return false;
+        }
+        (void)m_HeightmapTexture->SetName(L"VectorZero World Heightmap");
+
+        if (!UploadHeightmap(device, uploadQueue, m_HeightmapTexture, s_Heights))
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        // One slot in the shared bindless heap, and the GPU handle the root table is set
+        // from. Not a heap-indexed read: the same descriptor is reached through root
+        // parameter [2], which both binding modes have.
+        m_HeightmapSlot = bindlessHeap.CreateTextureSrv(m_HeightmapTexture, DXGI_FORMAT_R32_FLOAT, 0u, 1u);
+        if (m_HeightmapSlot == Rhi::BindlessHeap::kInvalidSlot)
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        m_BindlessHeap = &bindlessHeap;
+        m_HeightmapTable = bindlessHeap.GpuHandleFor(m_HeightmapSlot);
+        return true;
+#endif
     }
 
     void TerrainPass::AppendRect(const TerrainDetail::ClippedRect& clipped, u32 lod) noexcept
@@ -351,10 +777,8 @@ namespace VZ
         frame->BaseColor[2] = kBaseColor[2];
         frame->BaseColor[3] = 1.0f;
 
-        frame->WaveParams[0] = kAmplitude;
-        frame->WaveParams[1] = kFrequencyX;
-        frame->WaveParams[2] = kFrequencyZ;
-        frame->WaveParams[3] = kDiagonalAmplitude;
+        // Nothing else to write: the ground's shape is not a frame constant any more. It is
+        // the texture bound at root parameter [2], uploaded once at load.
     }
 
     bool TerrainPass::Record(ID3D12GraphicsCommandList* commandList,
@@ -367,6 +791,12 @@ namespace VZ
         if (!IsValid() || (frameConstantsGpu == 0ull)) return false;
 
         const Rhi::PipelineState& state = m_WireframeEnabled ? m_Wireframe : m_Solid;
+
+        // The height field's descriptor lives in the shared bindless heap, so that heap has
+        // to be bound on this command list before root parameter [2] is set. Done here
+        // rather than assumed: in a terrain-only frame the cube draws never run, and they
+        // are what used to bind it.
+        if (m_BindlessHeap != nullptr) m_BindlessHeap->Bind(commandList);
 
         commandList->SetPipelineState(state.Get());
         commandList->SetGraphicsRootSignature(m_RootSignature.Get());
@@ -387,6 +817,10 @@ namespace VZ
         // bound outside the loop; everything that differs between rectangles is in b0.
         // Twenty-five draws is the most a frame can have: the block and three rings.
         commandList->SetGraphicsRootConstantBufferView(1, frameConstantsGpu);
+
+        // [2] once: the height field. One descriptor out of the shared bindless heap, and
+        // the same root index in both binding modes - see RootSignature.
+        commandList->SetGraphicsRootDescriptorTable(2, m_HeightmapTable);
 
         for (u32 index = 0; index < m_RectCount; ++index)
         {
