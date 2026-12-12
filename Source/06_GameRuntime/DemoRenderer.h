@@ -141,6 +141,32 @@ namespace VZ
         VZ::u32 TerrainRectsAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainRectsAtLod(lod); }
         VZ::u32 TerrainQuadsAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainQuadsAtLod(lod); }
         VZ::u32 TerrainStitchedEdgeCount() const noexcept { return m_Scene.TerrainStitchedEdgeCount(); }
+        // The terrain's two cull tests, apart: the frustum's share and the previous
+        // frame's pyramid's. CulledRectCount stays their sum; these are the split the
+        // summary prints next to it.
+        VZ::u32 TerrainFrustumCulledRectCount() const noexcept
+        {
+            return m_Scene.TerrainFrustumCulledRectCount();
+        }
+
+        VZ::u32 TerrainHiZCulledRectCount() const noexcept { return m_Scene.TerrainHiZCulledRectCount(); }
+        VZ::u32 TerrainFrustumCulledTriangleCount() const noexcept
+        {
+            return m_Scene.TerrainFrustumCulledTriangleCount();
+        }
+
+        VZ::u32 TerrainHiZCulledTriangleCount() const noexcept
+        {
+            return m_Scene.TerrainHiZCulledTriangleCount();
+        }
+
+        // The same split as of the last stats resolve - what the cull line reports.
+        VZ::u32 StatsTerrainFrustumCulledRects() const noexcept
+        {
+            return m_Scene.StatsTerrainFrustumCulledRects();
+        }
+
+        VZ::u32 StatsTerrainHiZCulledRects() const noexcept { return m_Scene.StatsTerrainHiZCulledRects(); }
         // The altitude bias, as the frame resolved it: the base level the rings were built
         // with (0 under 40 m above the ground, 3 over 180), the camera's height over the
         // ground under it, and that ground height - the three numbers the trace prints.

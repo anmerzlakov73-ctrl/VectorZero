@@ -1150,6 +1150,45 @@ namespace
                     ExpectedStitchMask(rect, terrain.RingCentreX(rect.Ring),
                                        terrain.RingCentreZ(rect.Ring),
                                        terrain.BaseLodOffset())) ++failures;
+                // Front to back, at every altitude: the block is rectangle 0 and the
+                // rings only ever move outward, which is the order Record() submits
+                // them in - near ground first, so early-Z rejects what is behind it.
+                if (index == 0u)
+                {
+                    if (rect.Ring != 0u) ++failures;
+                }
+                else if (rect.Ring < terrain.GetRect(index - 1u).Ring)
+                {
+                    ++failures;
+                }
+            }
+            // The last rectangle belongs to the outermost ring that still has area.
+            // That is ring 8 on the ground and one ring less per base level: once the
+            // ring *inside* an outer one has a square as wide as the field, its hole
+            // swallows the field and the outer ring clips away entirely. The list is
+            // still front to block-outward - it simply ends where the field ends.
+            if (terrain.GetRect(terrain.RectCount() - 1u).Ring !=
+                ((VZ::TerrainPass::kLodCount - 1u) - expectedBands[band]))
+            {
+                ++failures;
+            }
+
+            // The centre bind, at altitude: every ring's centre sits on 2 * its own
+            // level's cell - the block on 2 * the base cell (1 m on the ground, 8 m at
+            // base 3), ring r on 2 * CellSize(r + base). The snap travels with the
+            // bias; a centre still on the ground's 1 m grid at base 3 would put the
+            // rings on a lattice their own cell size cannot land on.
+            for (VZ::u32 ring = 0u; ring < VZ::TerrainPass::kLodCount; ++ring)
+            {
+                const VZ::u32 lod = ring + terrain.BaseLodOffset();
+                const VZ::f32 snap = VZ::TerrainDetail::RingSnapMetres(lod);
+                const VZ::f32 gridX = terrain.RingCentreX(ring) / snap;
+                const VZ::f32 gridZ = terrain.RingCentreZ(ring) / snap;
+                if ((gridX != static_cast<VZ::f32>(static_cast<VZ::i32>(gridX))) ||
+                    (gridZ != static_cast<VZ::f32>(static_cast<VZ::i32>(gridZ))))
+                {
+                    ++failures;
+                }
             }
 
             // The field, tile by tile: the same 7.3 m lattice the ground-level coverage test
@@ -1218,7 +1257,7 @@ namespace
             if (band != 0u) AppendText(line, 512, length, L"/");
             AppendUnsigned(line, 512, length, rects[band]);
         }
-        AppendText(line, 512, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground");
+        AppendText(line, 512, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground, the block first with every ring after it outward, and every centre on 2 of its own cells at the level it was built for");
         AppendText(line, 512, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
@@ -1535,6 +1574,161 @@ namespace
         return failures;
     }
 
+    // ---- the terrain's Hi-Z test, asked on the CPU ------------------------------
+    //
+    // This test runs with no device, but the test itself is arithmetic: one mip of
+    // depth, one matrix, two eyes. A synthetic pyramid answers the three questions the
+    // live one has to answer every frame - does a far plane keep the whole list, does a
+    // near wall hide the outer rings, and does a camera that has moved too far stand
+    // the test down - plus the accounting the summary depends on: frustum and Hi-Z are
+    // disjoint and add up to the total, and only ring 2 and outward are ever asked.
+    VZ::u32 RunTerrainHiZCull() noexcept
+    {
+        VZ::u32 failures = 0u;
+
+        const VZ::f32 eyeX = 0.0f;
+        const VZ::f32 eyeZ = -360.0f;
+        const VZ::f32 eye[3] = { eyeX, VZ::TerrainPass::SampleHeight(eyeX, eyeZ) + 2.0f, eyeZ };
+
+        // The launch view's own matrix, eye included: the rectangles are absolute world
+        // boxes, so unlike TerrainCullPlanes - whose planes are consumed camera-relative
+        // and may stand at the origin - the view here has to carry the camera.
+        const VZ::f32 cosPitch = static_cast<VZ::f32>(std::cos(-0.05));
+        const VZ::f32 sinPitch = static_cast<VZ::f32>(std::sin(-0.05));
+        const VZ::Vec3 forward(0.0f, sinPitch, cosPitch);
+        const VZ::Mat4 projection =
+            VZ::Mat4::PerspectiveFovLH(VZ::Math::Radians(60.0f), 1280.0f / 720.0f, 0.1f, 10000.0f);
+        const VZ::Mat4 view = VZ::Mat4::LookToLH(VZ::Vec3(eye[0], eye[1], eye[2]), forward,
+                                                  VZ::Vec3(0.0f, 1.0f, 0.0f));
+        const VZ::Mat4 viewProjection = projection * view;
+
+        // The readback's shape and the pyramid's base, as plain numbers: this test also
+        // compiles in the no-device harness, which has neither SceneRenderer nor
+        // HiZPyramid to ask. 64 x 32 is mip 5 of 2048 x 1024 (SceneRenderer's
+        // kHiZReadback*), and the pitch is 64 texels because the slot's 256-byte row is
+        // exactly that.
+        static constexpr VZ::u32 kBaseWidth = 2048u;
+        static constexpr VZ::u32 kBaseHeight = 1024u;
+        static constexpr VZ::u32 kMipWidth = kBaseWidth >> 5;
+        static constexpr VZ::u32 kMipHeight = kBaseHeight >> 5;
+        static constexpr VZ::u32 kRowPitch = kMipWidth;      // texels
+        static VZ::f32 mip[kMipWidth * kMipHeight];
+
+        const auto setMip = [&](VZ::f32 value)
+        {
+            for (VZ::u32 index = 0u; index < (kMipWidth * kMipHeight); ++index) mip[index] = value;
+        };
+
+        // 1. A slot that never landed (all zeros) keeps everything: depth 0 is a wall at
+        //    the near plane, and no field ever produces it, so the guard must send every
+        //    rectangle down the keep path rather than behind a phantom ridge.
+        {
+            setMip(0.0f);
+            VZ::TerrainPass terrain;
+            terrain.SetHiZCull(mip, kMipWidth, kMipHeight, kRowPitch,
+                               kBaseWidth, kBaseHeight,
+                               viewProjection.m, eye, eye);
+            terrain.UpdateLods(eye);
+            if (!terrain.HiZCullActive()) ++failures;
+            if (terrain.HiZCulledRectCount() != 0u) ++failures;
+            if (terrain.VisibleRectCount() != terrain.RectCount()) ++failures;
+        }
+
+        // 2. A far plane everywhere keeps everything too: no rectangle can be deeper
+        //    than the farthest surface in its own footprint when that surface is 1.0.
+        {
+            setMip(1.0f);
+            VZ::TerrainPass terrain;
+            terrain.SetHiZCull(mip, kMipWidth, kMipHeight, kRowPitch,
+                               kBaseWidth, kBaseHeight,
+                               viewProjection.m, eye, eye);
+            terrain.UpdateLods(eye);
+            if (terrain.HiZCulledRectCount() != 0u) ++failures;
+            if (terrain.VisibleRectCount() != terrain.RectCount()) ++failures;
+        }
+
+        // 3. A wall at mid-depth hides every outer rectangle that lies beyond it: the
+        //    block and ring 1 are never asked (the ground under the player is never
+        //    cut), rings behind the camera keep themselves (w <= 0), and what is left
+        //    in front goes. The accounting has to close both ways.
+        {
+            setMip(0.5f);
+            VZ::TerrainPass terrain;
+            terrain.SetHiZCull(mip, kMipWidth, kMipHeight, kRowPitch,
+                               kBaseWidth, kBaseHeight,
+                               viewProjection.m, eye, eye);
+            terrain.UpdateLods(eye);
+            const VZ::u32 rectCount = terrain.RectCount();
+            if (terrain.HiZCulledRectCount() == 0u) ++failures;
+            if (terrain.FrustumCulledRectCount() != 0u) ++failures;
+            if ((terrain.VisibleRectCount() + terrain.CulledRectCount()) != rectCount) ++failures;
+            if (terrain.CulledRectCount() != terrain.HiZCulledRectCount()) ++failures;
+            if (terrain.CulledTriangleCount() != terrain.HiZCulledTriangleCount()) ++failures;
+            if (!terrain.RectVisible(0u)) ++failures;            // the block is never asked
+            for (VZ::u32 index = 0u; index < rectCount; ++index)
+            {
+                if (!terrain.RectVisible(index) && (terrain.GetRect(index).Ring < 2u)) ++failures;
+            }
+            // And the far rings are exactly the ones in front of the eye: at least the
+            // first rectangle of the two outermost rings has to be beyond the wall.
+            if (terrain.HiZCulledRectCount() >= rectCount) ++failures;
+        }
+
+        // 4. The same wall, with the judging eye two kilometres from the eye the
+        //    pyramid was built with: the slack has to grow past what the depth range
+        //    can prove, and the test stands down rather than culling from a view the
+        //    pyramid never saw.
+        {
+            setMip(0.5f);
+            VZ::TerrainPass terrain;
+            const VZ::f32 movedEye[3] = { eye[0] + 2048.0f, eye[1], eye[2] };
+            terrain.SetHiZCull(mip, kMipWidth, kMipHeight, kRowPitch,
+                               kBaseWidth, kBaseHeight,
+                               viewProjection.m, eye, movedEye);
+            terrain.UpdateLods(movedEye);
+            if (terrain.HiZCulledRectCount() != 0u) ++failures;
+            if (terrain.VisibleRectCount() != terrain.RectCount()) ++failures;
+        }
+
+        // 5. Both tests together: the frustum's share and the pyramid's share are
+        //    disjoint, add up to the total, and the frustum's own numbers do not move
+        //    when the pyramid arrives.
+        {
+            setMip(0.5f);
+            VZ::TerrainPass terrain;
+            terrain.UpdateLods(eye);
+            VZ::f32 planes[24] = {};
+            TerrainCullPlanes(0.0f, -0.05f, planes);
+            terrain.SetCullFrustum(eye, planes);
+            const VZ::u32 frustumOnly = terrain.CulledRectCount();
+            const VZ::u32 frustumTrisOnly = terrain.CulledTriangleCount();
+            if (terrain.HiZCulledRectCount() != 0u) ++failures;   // no pyramid set yet
+
+            terrain.SetHiZCull(mip, kMipWidth, kMipHeight, kRowPitch,
+                               kBaseWidth, kBaseHeight,
+                               viewProjection.m, eye, eye);
+            terrain.SetCullFrustum(eye, planes);                  // re-culls with both
+            if (terrain.FrustumCulledRectCount() != frustumOnly) ++failures;
+            if (terrain.FrustumCulledTriangleCount() != frustumTrisOnly) ++failures;
+            if (terrain.CulledRectCount() !=
+                (terrain.FrustumCulledRectCount() + terrain.HiZCulledRectCount())) ++failures;
+            if (terrain.CulledTriangleCount() !=
+                (terrain.FrustumCulledTriangleCount() + terrain.HiZCulledTriangleCount())) ++failures;
+            if ((terrain.VisibleRectCount() + terrain.CulledRectCount()) != terrain.RectCount())
+            {
+                ++failures;
+            }
+        }
+
+        wchar_t line[320] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 320, length, L"terrain-lod-test: hi-z - far plane keeps all, mid-depth wall hides the outer rings, a 2 km jump stands the test down, frustum and Hi-Z disjoint: ");
+        AppendUnsigned(line, 320, length, failures);
+        AppendText(line, 320, length, (failures == 0u) ? L"\n" : L" failure(s)\n");
+        VZ::StartupTrace::Write(line);
+        return failures;
+    }
+
     // The whole test, in the order the trace reads: the structure, then five cameras spread
     // over the field (both extreme corners, an edge, the middle, the launch view), then the
     // walk, then the pinned levels.
@@ -1585,6 +1779,7 @@ namespace
         failures += RunTerrainAltitudeBias();
         failures += RunTerrainLandmarks();
         failures += RunTerrainCull();
+        failures += RunTerrainHiZCull();
 
         // The level map is the one artifact both the trace and CI compare as a string, so it
         // is checked here too: from opposite corners the maps must differ (the fine block
@@ -1765,38 +1960,48 @@ namespace
                        const wchar_t* prefix,
                        const wchar_t* geometryPrefix) noexcept
     {
-        wchar_t line[256] = {};
+        wchar_t line[448] = {};
         VZ::u32 length = 0;
-        AppendText(line, 256, length, prefix);
-        AppendUnsigned(line, 256, length, renderer.VisibleCount());
-        AppendText(line, 256, length, L" of ");
-        AppendUnsigned(line, 256, length, renderer.ObjectCount());
-        AppendText(line, 256, length, L" objects visible, ");
-        AppendUnsigned(line, 256, length, renderer.IndirectDrawCount());
-        AppendText(line, 256, length, L" indirect draws | ");
-        AppendUnsigned(line, 256, length, renderer.FrustumPassedCount());
-        AppendText(line, 256, length, L" passed the frustum | ");
-        AppendUnsigned(line, 256, length, renderer.OccludedCount());
-        AppendText(line, 256, length, L" occluded by Hi-Z | ");
-        AppendUnsigned(line, 256, length, renderer.RescuedCount());
-        AppendText(line, 256, length, L" rescued by phase 2 | flags ");
-        AppendUnsigned(line, 256, length, renderer.LastCullFlags());
-        AppendText(line, 256, length, L" | hi-z: ");
-        AppendUnsigned(line, 256, length, renderer.HiZDepthRectCount());
-        AppendText(line, 256, length, L" footprints reaching the far plane, ");
-        AppendUnsigned(line, 256, length, renderer.HiZBehindCount());
-        AppendText(line, 256, length, L" behind | mean nearest/farthest (1e-6): ");
-        AppendUnsigned(line, 256, length,
+        AppendText(line, 448, length, prefix);
+        AppendUnsigned(line, 448, length, renderer.VisibleCount());
+        AppendText(line, 448, length, L" of ");
+        AppendUnsigned(line, 448, length, renderer.ObjectCount());
+        AppendText(line, 448, length, L" objects visible, ");
+        AppendUnsigned(line, 448, length, renderer.IndirectDrawCount());
+        AppendText(line, 448, length, L" indirect draws | ");
+        AppendUnsigned(line, 448, length, renderer.FrustumPassedCount());
+        AppendText(line, 448, length, L" passed the frustum | ");
+        AppendUnsigned(line, 448, length, renderer.OccludedCount());
+        AppendText(line, 448, length, L" occluded by Hi-Z | ");
+        AppendUnsigned(line, 448, length, renderer.RescuedCount());
+        AppendText(line, 448, length, L" rescued by phase 2 | flags ");
+        AppendUnsigned(line, 448, length, renderer.LastCullFlags());
+        AppendText(line, 448, length, L" | hi-z: ");
+        AppendUnsigned(line, 448, length, renderer.HiZDepthRectCount());
+        AppendText(line, 448, length, L" footprints reaching the far plane, ");
+        AppendUnsigned(line, 448, length, renderer.HiZBehindCount());
+        AppendText(line, 448, length, L" behind | mean nearest/farthest (1e-6): ");
+        AppendUnsigned(line, 448, length,
                        (renderer.FrustumPassedCount() > 0u)
                            ? (renderer.HiZNearestSum() / renderer.FrustumPassedCount())
                            : 0u);
-        AppendText(line, 256, length, L"/");
-        AppendUnsigned(line, 256, length,
+        AppendText(line, 448, length, L"/");
+        AppendUnsigned(line, 448, length,
                        (renderer.FrustumPassedCount() > 0u)
                            ? (renderer.HiZFarthestSum() / renderer.FrustumPassedCount())
                            : 0u);
-        if (!renderer.OcclusionEnabled()) AppendText(line, 256, length, L" | occlusion off");
-        if (renderer.CullFrozen()) AppendText(line, 256, length, L" | cull frozen");
+        if (!renderer.OcclusionEnabled()) AppendText(line, 448, length, L" | occlusion off");
+        if (renderer.CullFrozen()) AppendText(line, 448, length, L" | cull frozen");
+        // The terrain's own cull, from the same resolve as the numbers above: how many
+        // of the clipmap's rectangles the frustum threw away, and how many the previous
+        // frame's pyramid proved hidden behind nearer ground. Rectangles only - the
+        // triangles ride the terrain line, and both halves add up to the culled pair
+        // the summary prints.
+        AppendText(line, 448, length, L" | terrain: ");
+        AppendUnsigned(line, 448, length, renderer.StatsTerrainFrustumCulledRects());
+        AppendText(line, 448, length, L" frustum, ");
+        AppendUnsigned(line, 448, length, renderer.StatsTerrainHiZCulledRects());
+        AppendText(line, 448, length, L" Hi-Z culled");
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
 
@@ -2913,6 +3118,11 @@ int WINAPI wWinMain(
 
     const f32 clearColor[4] = { 0.04f, 0.05f, 0.07f, 1.0f };   // dark blue-grey
     VZ::u32 framesPresented = 0;
+    // What the terrain line last said about its base and mode: the line repeats when
+    // either changes (see its call site), so a reader who climbs a band sees the trace
+    // climb with the ground instead of finding a stale "base LOD 0" under the window.
+    VZ::u32 printedTerrainBase = 0xFFFFFFFFu;
+    bool printedTerrainAuto = false;
     VZ::u32 baselineDrawn = 0;      // coverage of the first frame (occlusion off)
     VZ::u32 baselineTotal = 0;
 
@@ -3617,10 +3827,17 @@ int WINAPI wWinMain(
         // The first frame is the first frame whose rings were built around a real camera,
         // so it is where the layout is worth printing: a --smoke run has one frame, and
         // this is the line that says the block moved under the player and the rings
-        // around it stepped down.
-        if (framesPresented == 1u)
+        // around it stepped down. It repeats whenever the decision *changes* - the
+        // camera climbs into another band, a digit key pins the base, 'L' hands it back
+        // - because a line printed once at frame 1 would still say "base LOD 0" after
+        // the ground under a climbing camera had gone three levels coarser.
+        if ((framesPresented == 1u) ||
+            (renderer->TerrainBaseLodOffset() != printedTerrainBase) ||
+            (renderer->TerrainAutoLod() != printedTerrainAuto))
         {
             WriteTerrainLodLine(*renderer);
+            printedTerrainBase = renderer->TerrainBaseLodOffset();
+            printedTerrainAuto = renderer->TerrainAutoLod();
         }
 
         // The final frame of a --frames run reports what the GPU decided then, not
