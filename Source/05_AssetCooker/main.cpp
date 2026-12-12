@@ -22,6 +22,7 @@
 
 using i32 = std::int32_t;
 using u32 = std::uint32_t;
+using i64 = std::int64_t;   // the height map's range line prints signed centimetres
 using u64 = std::uint64_t;
 
 //
