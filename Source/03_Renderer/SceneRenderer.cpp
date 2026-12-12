@@ -2368,6 +2368,9 @@ namespace VZ
         // It is anchored to the *snapped* centre and not to the raw camera position: the map
         // must not flicker with sub-cell motion, or the trace line would differ between two
         // frames that drew the same rectangles.
+        //
+        // (No local here may be called `near` or `far`: windows.h defines both as empty
+        // macros, which would leave the declaration without a name.)
         wchar_t* out = buffer;
         const wchar_t* end = buffer + capacity - 1;
         const u32 perSide = 8u;

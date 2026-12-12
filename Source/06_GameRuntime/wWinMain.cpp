@@ -470,12 +470,14 @@ namespace
         // because "the finest ring is under the player" is the property a 512 m block cannot
         // show. Together the two lines are the whole claim: the stack is fine where the eye is
         // and coarse where it is not, and it follows the eye.
-        wchar_t near[128] = {};
-        (void)renderer.TerrainNearGrid(near, 128);
+        // Not `near`: windows.h still defines `near` and `far` as empty macros for the sake
+        // of 16-bit source, so a local called near is a local with no name at all.
+        wchar_t nearGrid[128] = {};
+        (void)renderer.TerrainNearGrid(nearGrid, 128);
         wchar_t nearLine[192] = {};
         VZ::u32 nearLength = 0;
         AppendText(nearLine, 192, nearLength, L"terrain: near ");
-        AppendText(nearLine, 192, nearLength, near);
+        AppendText(nearLine, 192, nearLength, nearGrid);
         AppendText(nearLine, 192, nearLength, L" (camera window, 32 m blocks, south row first, -x to +x)");
         VZ::StartupTrace::Write(nearLine);
         VZ::StartupTrace::Write(L"\n");
