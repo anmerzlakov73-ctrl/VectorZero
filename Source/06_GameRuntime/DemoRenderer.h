@@ -134,6 +134,12 @@ namespace VZ
         VZ::u32 TerrainRectsAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainRectsAtLod(lod); }
         VZ::u32 TerrainQuadsAtLod(VZ::u32 lod) const noexcept { return m_Scene.TerrainQuadsAtLod(lod); }
         VZ::u32 TerrainStitchedEdgeCount() const noexcept { return m_Scene.TerrainStitchedEdgeCount(); }
+        // The altitude bias, as the frame resolved it: the base level the rings were built
+        // with (0 under 40 m above the ground, 3 over 180), the camera's height over the
+        // ground under it, and that ground height - the three numbers the trace prints.
+        VZ::u32 TerrainBaseLodOffset() const noexcept { return m_Scene.TerrainBaseLodOffset(); }
+        VZ::f32 TerrainAltitudeMetres() const noexcept { return m_Scene.TerrainAltitudeMetres(); }
+        VZ::f32 TerrainGroundMetres() const noexcept { return m_Scene.TerrainGroundMetres(); }
         VZ::f32 TerrainCentreX() const noexcept { return m_Scene.TerrainCentreX(); }
         VZ::f32 TerrainCentreZ() const noexcept { return m_Scene.TerrainCentreZ(); }
         bool TerrainCameraOverCentreBlock() const noexcept { return m_Scene.TerrainCameraOverCentreBlock(); }
