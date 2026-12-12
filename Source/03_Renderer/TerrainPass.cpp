@@ -644,6 +644,30 @@ namespace VZ
             m_LodCamera[2] = 0.0f;
         }
 
+        // ---- how high is the camera above the ground? --------------------------
+        //
+        // Measured from the *ground under the camera*, not from y = 0: 6 m over a 5 m hill
+        // is 1 m up, and 6 m over a valley is 9 m up. The level follows the camera, not the
+        // plane - and the height comes from the same baked field the vertex shader samples,
+        // so "40 m above the ground" means 40 m above the ground that is drawn.
+        if (cameraWorldPosition != nullptr)
+        {
+            m_GroundMetres = SampleHeight(static_cast<f64>(cameraWorldPosition[0]),
+                                          static_cast<f64>(cameraWorldPosition[2]));
+            const f32 altitude = cameraWorldPosition[1] - m_GroundMetres;
+            m_AltitudeMetres = (altitude > 0.0f) ? altitude : 0.0f;   // and NaN falls here too
+        }
+        else
+        {
+            m_GroundMetres = 0.0f;
+            m_AltitudeMetres = 0.0f;
+        }
+
+        // Pinned levels ('1'..'4', and the whole CI sweep through them) are an explicit
+        // statement about the whole field, so they ignore the bias - the altitude is still
+        // reported, and the offset it would have chosen is simply not applied.
+        m_BaseLodOffset = m_AutoLod ? TerrainDetail::LodOffsetForAltitude(m_AltitudeMetres) : 0u;
+
         if (!m_AutoLod)
         {
             // Pinned: one uniform grid over the field, no rings.
@@ -654,17 +678,20 @@ namespace VZ
         if (cameraWorldPosition == nullptr)
         {
             // No camera, no centre: the block under the origin is the honest default - it
-            // is what the ground looks like when nothing has been decided yet.
+            // is what the ground looks like when nothing has been decided yet. No camera
+            // also means no altitude, so this is always the unbiased stack.
             m_CentreX = 0.0f;
             m_CentreZ = 0.0f;
             m_CameraOverBlock = false;
             m_RectCount = 0u;
-            AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, 0.0f, 0.0f), 0u);
-            for (u32 lod = 1u; lod < kLodCount; ++lod)
+            AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, 0u, 0.0f, 0.0f), 0u);
+            for (u32 ring = 1u; ring < kLodCount; ++ring)
             {
                 for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
                 {
-                    AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), lod, 0.0f, 0.0f), lod);
+                    AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), ring, ring,
+                                                       0.0f, 0.0f),
+                               ring);
                 }
             }
             RefreshCounters();
@@ -682,21 +709,31 @@ namespace VZ
 
         const f32 offsetX = cameraWorldPosition[0] - m_CentreX;
         const f32 offsetZ = cameraWorldPosition[2] - m_CentreZ;
-        const f32 blockHalf = kCentreSquareMetres * 0.5f;
+        // The block's half-extent is a property of the *level* it is drawn at: 32 m on the
+        // ground, 64 m at offset 1, 512 m at offset 3 - which is why the bias makes the
+        // block cheaper and wider at the same time.
+        const f32 blockHalf = TerrainDetail::RingHalfMetres(m_BaseLodOffset);
         m_CameraOverBlock = ((offsetX >= -blockHalf) && (offsetX <= blockHalf) &&
                              (offsetZ >= -blockHalf) && (offsetZ <= blockHalf));
 
         m_RectCount = 0u;
 
-        // The block, then the rings around it. Each rectangle is clipped to the field
-        // before it is kept, so nothing outside [-128, +128] is ever drawn and the shader
-        // never has to clamp.
-        AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, m_CentreX, m_CentreZ), 0u);
-        for (u32 lod = 1u; lod < kLodCount; ++lod)
+        // The block, then the rings around it - ring i drawn at level i + offset, so the
+        // whole stack shifts and adjacent rings stay exactly 2:1. Each rectangle is clipped
+        // to the field before it is kept, so nothing outside [-128, +128] is ever drawn and
+        // the shader never has to clamp; at high offsets that is what removes the outer
+        // rings entirely (their squares start beyond the field).
+        const u32 base = m_BaseLodOffset;
+        AppendRect(TerrainDetail::ClipRect(TerrainDetail::BlockRect(), 0u, base, m_CentreX, m_CentreZ),
+                   base);
+        for (u32 ring = 1u; ring < kLodCount; ++ring)
         {
+            const u32 lod = ring + base;
             for (u32 index = 0u; index < TerrainDetail::kRingRectangles; ++index)
             {
-                AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), lod, m_CentreX, m_CentreZ), lod);
+                AppendRect(TerrainDetail::ClipRect(TerrainDetail::RingRect(index), ring, lod,
+                                                   m_CentreX, m_CentreZ),
+                           lod);
             }
         }
 
@@ -705,7 +742,7 @@ namespace VZ
 
     void TerrainPass::RefreshCounters() noexcept
     {
-        for (u32 lod = 0u; lod < kLodCount; ++lod)
+        for (u32 lod = 0u; lod <= kMaxLod; ++lod)
         {
             m_RectsAtLod[lod] = 0u;
             m_QuadsAtLod[lod] = 0u;
@@ -722,7 +759,7 @@ namespace VZ
             quads += rectQuads;
             vertices += rect.VertexCount;
             triangles += rectQuads * TerrainDetail::kTrianglesPerQuad;
-            if (rect.Lod < kLodCount)
+            if (rect.Lod <= kMaxLod)
             {
                 ++m_RectsAtLod[rect.Lod];
                 m_QuadsAtLod[rect.Lod] += rectQuads;
@@ -746,7 +783,11 @@ namespace VZ
         // middle of the field at every pinned level - a level nothing is drawn at. The map the
         // trace prints and the level the draw uses have to be the same question.
         if (!m_AutoLod) return m_PinnedLod;
-        return TerrainDetail::LevelCovering(x, z, m_CentreX, m_CentreZ);
+        // The ring the point falls, plus the bias the rings were built with: with the
+        // altitude at 40 m the block under the camera is ring 0 drawn at level 1, and the
+        // map has to say 1 - it is the level the draw uses, not the ring's index.
+        return TerrainDetail::LevelCovering(x, z, m_CentreX, m_CentreZ, m_BaseLodOffset) +
+               m_BaseLodOffset;
     }
 
     void TerrainPass::WriteFrameConstants(void* destination,

@@ -2360,10 +2360,15 @@ namespace VZ
             // The distribution is the point of the rings: if every rectangle were at the
             // same level, the camera would not be deciding anything. The numbers are quads
             // per level *after* the clip, i.e. the cells this frame actually drew.
+            // Levels 0..(offset + 3): with the altitude bias the rings carry the *levels*
+            // above the offset, so a histogram that stopped at 3 would leave the coarsest
+            // rings out of the tally it is meant to explain. On the ground the offset is 0
+            // and this is 0..3, exactly as before.
             out = AppendWideText(out, end, L"clipmap ");
             out = AppendWideNumber(out, end, m_Terrain.RectCount());
             out = AppendWideText(out, end, L" rect(s) (");
-            for (u32 lod = 0; lod < TerrainPass::kLodCount; ++lod)
+            const u32 highestLod = m_Terrain.BaseLodOffset() + (TerrainPass::kLodCount - 1u);
+            for (u32 lod = 0; lod <= highestLod; ++lod)
             {
                 if (lod != 0u) out = AppendWideText(out, end, L" ");
                 out = AppendWideNumber(out, end, lod);

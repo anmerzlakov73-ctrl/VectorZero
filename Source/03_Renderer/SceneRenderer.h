@@ -496,6 +496,14 @@ namespace VZ
         u32 TerrainQuadsAtLod(u32 lod) const noexcept { return m_Terrain.QuadsAtLod(lod); }
         u32 TerrainStitchedEdgeCount() const noexcept { return m_Terrain.StitchedEdgeCount(); }
 
+        // How the altitude bias resolved this frame: the level the block under the camera is
+        // drawn at (0..3), and the two numbers it came from - the camera's height above the
+        // ground under it, and that ground height. Printed as one line so "the camera is high
+        // and the ground got cheaper" is readable in the trace next to the triangle count.
+        u32 TerrainBaseLodOffset() const noexcept { return m_Terrain.BaseLodOffset(); }
+        f32 TerrainAltitudeMetres() const noexcept { return m_Terrain.AltitudeMetres(); }
+        f32 TerrainGroundMetres() const noexcept { return m_Terrain.GroundMetres(); }
+
         // The snapped centre the rings are built around, in world metres.
         f32 TerrainCentreX() const noexcept { return m_Terrain.CentreX(); }
         f32 TerrainCentreZ() const noexcept { return m_Terrain.CentreZ(); }

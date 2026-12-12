@@ -407,6 +407,50 @@ namespace
         VZ::StartupTrace::Write(line);
         VZ::StartupTrace::Write(L"\n");
 
+        // The altitude bias, one line below the summary and above the map: how high the
+        // camera is over the ground it is looking down at, the base level that bought, and
+        // the cell size each ring ended up with. Printed on every run - a frame that did not
+        // bias (camera on the ground, pinned level, height field missing and the base field
+        // standing in) says so here, in the same place the other frames report the bias.
+        {
+            wchar_t altitudeLine[288] = {};
+            VZ::u32 altitudeLength = 0;
+            const bool autoLod = renderer.TerrainAutoLod();
+            AppendText(altitudeLine, 288, altitudeLength, L"terrain: base LOD ");
+            AppendUnsigned(altitudeLine, 288, altitudeLength, renderer.TerrainBaseLodOffset());
+            AppendText(altitudeLine, 288, altitudeLength, autoLod ? L" - camera " : L" (pinned) - camera ");
+            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainAltitudeMetres());
+            AppendText(altitudeLine, 288, altitudeLength, L" m above a ");
+            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainGroundMetres());
+            AppendText(altitudeLine, 288, altitudeLength, L" m ground at (");
+            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainLodCameraX());
+            AppendText(altitudeLine, 288, altitudeLength, L", ");
+            AppendFixed1Signed(altitudeLine, 288, altitudeLength, renderer.TerrainLodCameraZ());
+            if (autoLod)
+            {
+                AppendText(altitudeLine, 288, altitudeLength, L") - cells ");
+                for (VZ::u32 ring = 0u; ring < VZ::TerrainPass::kLodCount; ++ring)
+                {
+                    if (ring != 0u) AppendText(altitudeLine, 288, altitudeLength, L"/");
+                    AppendUnsigned(altitudeLine, 288, altitudeLength,
+                                   static_cast<VZ::u32>(VZ::TerrainDetail::LodCellMetres(
+                                       renderer.TerrainBaseLodOffset() + ring)));
+                }
+            }
+            else
+            {
+                AppendText(altitudeLine, 288, altitudeLength, L") - one level over the field, cells ");
+                AppendUnsigned(altitudeLine, 288, altitudeLength,
+                               static_cast<VZ::u32>(VZ::TerrainDetail::LodCellMetres(
+                                   renderer.TerrainPinnedLod())));
+            }
+            AppendText(altitudeLine, 288, altitudeLength, L" m, ");
+            AppendUnsigned(altitudeLine, 288, altitudeLength, renderer.TerrainTriangleCount());
+            AppendText(altitudeLine, 288, altitudeLength, L" tris");
+            VZ::StartupTrace::Write(altitudeLine);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
         // The map itself, one line below the summary: the ring that covers each of the 64
         // 32 m blocks of the field, row by row from the southern edge. This is what makes
         // "the fine block sits under the camera" checkable - by a person reading two lines,
@@ -477,10 +521,15 @@ namespace
     // from the pass: an edge is stitched exactly when it lies on the square that bounds this
     // ring, a coarser ring exists outside it, and that edge is inside the field (a clip cut
     // at the field border is not a seam - there is no neighbour out there).
-    VZ::u32 ExpectedStitchMask(const VZ::TerrainPass::Rect& rect, VZ::f32 centreX, VZ::f32 centreZ) noexcept
+    // `highestLevel` is the coarsest level in the stack this frame - 3 on the ground, 4..6
+    // once the altitude bias has shifted the rings up - so "the outermost ring has nobody
+    // outside it" stays a statement about the stack and not about the number 3.
+    VZ::u32 ExpectedStitchMask(const VZ::TerrainPass::Rect& rect, VZ::f32 centreX, VZ::f32 centreZ,
+                               VZ::u32 highestLevel) noexcept
     {
-        if ((rect.Lod + 1u) >= VZ::TerrainPass::kLodCount) return 0u;
+        if (rect.Lod >= highestLevel) return 0u;
 
+        // rect.Lod *is* the level, so its ring's outer square is this level's square.
         const VZ::f32 half = VZ::TerrainDetail::RingHalfMetres(rect.Lod);
         const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
         const VZ::f32 maxX = rect.OriginX + (static_cast<VZ::f32>(rect.QuadsX) * rect.CellSize);
@@ -648,7 +697,9 @@ namespace
         for (VZ::u32 index = 0; index < terrain.RectCount(); ++index)
         {
             const VZ::TerrainPass::Rect& rect = terrain.GetRect(index);
-            const VZ::u32 expected = ExpectedStitchMask(rect, terrain.CentreX(), terrain.CentreZ());
+            const VZ::u32 expected = ExpectedStitchMask(rect, terrain.CentreX(), terrain.CentreZ(),
+                                                        terrain.BaseLodOffset() +
+                                                            (VZ::TerrainPass::kLodCount - 1u));
             if (rect.StitchMask != expected) ++wrong;
 
             const VZ::u32 mask = rect.StitchMask;
@@ -838,6 +889,124 @@ namespace
         return failures;
     }
 
+    // The altitude bias: the level the ground is drawn at follows how far the camera is
+    // above it. Four cameras on the launch view's column, one in the middle of each band -
+    // 10 m up (under 40) is the finest level, 60 m (under 90) one coarser, 120 m (under 180)
+    // two, 200 m three - and each must show the block at that level with that level's cell,
+    // no rectangle finer than the block, the field tiled exactly once, and strictly fewer
+    // triangles than the band below it. Then the two statements the feature has to keep: at
+    // 200 m the block alone covers the whole field (one rectangle, nothing to stitch), and a
+    // pinned level at 200 m is still exactly the pinned level. The threshold values
+    // themselves are not tested here - they are static_asserts in TerrainPass.h.
+    VZ::u32 RunTerrainAltitudeBias() noexcept
+    {
+        // Mid-band altitudes, not the thresholds themselves: the altitude the pass reports
+        // is (ground + h) - ground, which rounding can move by an ulp, and a camera sitting
+        // exactly on 40 m by construction would be a test of float addition. The thresholds
+        // are pinned exactly where they belong - as static_asserts in TerrainPass.h.
+        static const VZ::f32 altitudes[] = { 10.0f, 60.0f, 120.0f, 200.0f };
+        static const VZ::u32 expectedBands[] = { 0u, 1u, 2u, 3u };
+
+        const VZ::f32 ground = VZ::TerrainPass::SampleHeight(0.0, -124.0);
+        VZ::u32 failures = 0u;
+        VZ::u32 tris[4] = {};
+        VZ::u32 rects[4] = {};
+
+        for (VZ::u32 band = 0u; band < 4u; ++band)
+        {
+            VZ::TerrainPass terrain;
+            const VZ::f32 camera[3] = { 0.0f, ground + altitudes[band], -124.0f };
+            terrain.UpdateLods(camera);
+
+            if (terrain.BaseLodOffset() != expectedBands[band]) ++failures;
+            const VZ::f32 reported = terrain.AltitudeMetres();
+            if ((reported < (altitudes[band] - 0.05f)) || (reported > (altitudes[band] + 0.05f))) ++failures;
+
+            const VZ::TerrainPass::Rect& block = terrain.GetRect(0u);
+            if (block.Lod != expectedBands[band]) ++failures;
+            if (block.CellSize != VZ::TerrainDetail::LodCellMetres(expectedBands[band])) ++failures;
+            if (terrain.LevelAt(0.0f, -124.0f) != expectedBands[band]) ++failures;
+
+            const VZ::u32 highest = terrain.BaseLodOffset() + (VZ::TerrainPass::kLodCount - 1u);
+            for (VZ::u32 index = 0u; index < terrain.RectCount(); ++index)
+            {
+                const VZ::TerrainPass::Rect& rect = terrain.GetRect(index);
+                // Never finer than the block, and always its own level's cell: the 2:1 step
+                // between adjacent rings is the structure the bias must not break.
+                if (rect.Lod < expectedBands[band]) ++failures;
+                if (rect.CellSize != VZ::TerrainDetail::LodCellMetres(rect.Lod)) ++failures;
+                // And the seam bits are still the ring's, not the level's: the outermost
+                // ring stitches to nothing at any altitude.
+                if (rect.StitchMask !=
+                    ExpectedStitchMask(rect, terrain.CentreX(), terrain.CentreZ(), highest)) ++failures;
+            }
+
+            // The field, tile by tile: the same 3.7 m lattice the ground-level coverage test
+            // uses, at this altitude. Shifting the stack must not open a hole at the border
+            // (where the outer rings are clipped away) and must not overlap the block.
+            const VZ::f32 extent = VZ::TerrainPass::kHalfExtent;
+            for (VZ::f32 z = (-extent + 0.37f); z < extent; z += 3.7f)
+            {
+                for (VZ::f32 x = (-extent + 0.37f); x < extent; x += 3.7f)
+                {
+                    VZ::u32 hits = 0u;
+                    VZ::u32 hitLod = 0u;
+                    for (VZ::u32 index = 0u; index < terrain.RectCount(); ++index)
+                    {
+                        const VZ::TerrainPass::Rect& rect = terrain.GetRect(index);
+                        if (!RectContains(rect, x, z)) continue;
+                        ++hits;
+                        hitLod = rect.Lod;
+                    }
+                    if (hits != 1u) ++failures;
+                    else if (hitLod != terrain.LevelAt(x, z)) ++failures;
+                }
+            }
+
+            tris[band] = terrain.TriangleCount();
+            rects[band] = terrain.RectCount();
+            if ((band != 0u) && (tris[band] >= tris[band - 1u])) ++failures;
+        }
+
+        // 200 m: a 512 m block of 16 m cells, clipped to the 256 m field - one rectangle, no
+        // seam, and a third of the triangles the ground-level stack costs.
+        if (rects[3] != 1u) ++failures;
+        if (tris[3] * 3u > tris[0]) ++failures;
+
+        // A pinned level is an explicit statement about the whole field, so it ignores the
+        // altitude: at 200 m, LOD 0 is still LOD 0 - one rectangle, 32 768 triangles.
+        {
+            VZ::TerrainPass pinned;
+            const VZ::f32 camera[3] = { 0.0f, ground + 200.0f, -124.0f };
+            if (!pinned.SetLod(0u)) ++failures;
+            pinned.UpdateLods(camera);
+            if (pinned.BaseLodOffset() != 0u) ++failures;
+            if (pinned.PinnedLod() != 0u) ++failures;
+            if (pinned.RectCount() != 1u) ++failures;
+            if (pinned.GetRect(0u).CellSize != VZ::TerrainDetail::LodCellMetres(0u)) ++failures;
+            if (pinned.TriangleCount() != 32768u) ++failures;
+        }
+
+        wchar_t line[320] = {};
+        VZ::u32 length = 0;
+        AppendText(line, 320, length, L"terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, ");
+        for (VZ::u32 band = 0u; band < 4u; ++band)
+        {
+            if (band != 0u) AppendText(line, 320, length, L"/");
+            AppendUnsigned(line, 320, length, tris[band]);
+        }
+        AppendText(line, 320, length, L" tris in ");
+        for (VZ::u32 band = 0u; band < 4u; ++band)
+        {
+            if (band != 0u) AppendText(line, 320, length, L"/");
+            AppendUnsigned(line, 320, length, rects[band]);
+        }
+        AppendText(line, 320, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, and a pinned LOD 0 at 200 m still LOD 0");
+        AppendText(line, 320, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+        VZ::StartupTrace::Write(line);
+        return failures;
+    }
+
     // The whole test, in the order the trace reads: the structure, then five cameras spread
     // over the field (both extreme corners, an edge, the middle, the launch view), then the
     // walk, then the pinned levels.
@@ -880,6 +1049,7 @@ namespace
 
         failures += RunTerrainLodWalk();
         failures += RunTerrainLodPinned();
+        failures += RunTerrainAltitudeBias();
 
         // The level map is the one artifact both the trace and CI compare as a string, so it
         // is checked here too: from opposite corners the maps must differ (the fine block

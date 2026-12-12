@@ -131,6 +131,47 @@ namespace VZ
         constexpr f32 kCentreSquareMetres = 64.0f;  // = kFinestCellMetres * kRingCellsPerSide
         constexpr f32 kSnapMetres = 16.0f;          // the coarsest cell, and every finer one's multiple
 
+        // ---- the altitude bias --------------------------------------------------
+        //
+        // On the ground the clipmap starts at LOD 0 - 2 m cells, 1 024 quads directly under
+        // the camera. From 40 m up that is detail nobody can see, and it is most of the
+        // terrain's triangles. So the whole ring stack shifts by `baseLodOffset` levels:
+        // ring i is drawn at level i + offset, which makes the block under the camera
+        // coarser and every ring around it coarser by the same factor. The structure does
+        // not change - the rings are still 32 x 32 cells with a 16 x 16 hole, adjacent
+        // rings are still exactly 2:1, and the stitch is still the ring's own property -
+        // only the level index moves, so a ring that used to be 2 m cells is 4, 8 or 16 m.
+        //
+        // Everything that falls off the bottom of the stack is simply not drawn: at offset
+        // 3 the block alone is 512 m across, so the 256 m field is covered by 16 m cells
+        // and the three rings outside it are clipped away. That is the point - the
+        // triangle count falls with the altitude instead of staying at 2 816 because the
+        // block insists on 2 m cells nobody is looking at from up there.
+        //
+        // Four rings and an offset of 0..3 put the highest level a ring can carry at 6
+        // (32 m... 128 m cells); `kLodCount` stays 4 because it counts *rings*.
+        constexpr u32 kMaxLod = (kLodCount - 1u) + (kLodCount - 1u);       // 6
+
+        // Altitude where the base level steps down - the spec's thresholds, measured from
+        // the ground under the camera (max(0, camY - height)), not from y = 0.
+        constexpr f32 kAltitudeLod1Metres = 40.0f;
+        constexpr f32 kAltitudeLod2Metres = 90.0f;
+        constexpr f32 kAltitudeLod3Metres = 180.0f;
+
+        // The offset a given altitude above the ground asks for. Hard steps, no hysteresis:
+        // the level is a function of the camera, so two runs of the same camera always
+        // agree (the hysteresis this replaced made the level depend on history). A camera
+        // hovering exactly on a threshold flips between two resolutions, which is visible
+        // and harmless; a NaN altitude (a broken camera) falls through to 0, the finest
+        // level, rather than to the coarsest.
+        constexpr u32 LodOffsetForAltitude(f32 altitudeMetres) noexcept
+        {
+            if (!(altitudeMetres >= kAltitudeLod1Metres)) return 0u;
+            if (altitudeMetres < kAltitudeLod2Metres) return 1u;
+            if (altitudeMetres < kAltitudeLod3Metres) return 2u;
+            return 3u;
+        }
+
         // Stitch bits, mirrored by the constants in Terrain.vs.hlsl. The name is the
         // direction of the *neighbour*: kStitchPositiveZ means "the ring at +Z is
         // coarser than I am, so my +Z edge has to be morphed".
@@ -142,14 +183,15 @@ namespace VZ
 
         constexpr f32 LodCellMetres(u32 lod) noexcept
         {
-            const u32 clamped = (lod < kLodCount) ? lod : (kLodCount - 1u);
+            const u32 clamped = (lod <= kMaxLod) ? lod : kMaxLod;
             return kFinestCellMetres * static_cast<f32>(1u << clamped);
         }
 
-        // Half the side of `lod`'s outer square, in metres: 32, 64, 128, 256.
+        // Half the side of `lod`'s outer square, in metres: 32, 64, 128, 256 on the ground,
+        // and 512, 1 024, 2 048 once the altitude bias has shifted the stack up.
         constexpr f32 RingHalfMetres(u32 lod) noexcept
         {
-            const u32 clamped = (lod < kLodCount) ? lod : (kLodCount - 1u);
+            const u32 clamped = (lod <= kMaxLod) ? lod : kMaxLod;
             return (kCentreSquareMetres * 0.5f) * static_cast<f32>(1u << clamped);
         }
 
@@ -247,14 +289,20 @@ namespace VZ
         // square (lod - 1) is ring lod, so "the smallest square containing the point"
         // names exactly one rectangle per point, and the level map the trace prints is
         // this function.
-        constexpr u32 LevelCovering(f32 x, f32 z, f32 centreX, f32 centreZ) noexcept
+        // Returns the *ring*, 0..3, and the ring's square is level (ring + baseLodOffset) -
+        // so with the altitude bias the answer is still "which ring", and the level the
+        // ground is drawn at there is that plus the offset. The default keeps every caller
+        // that predates the bias reading exactly as it did.
+        constexpr u32 LevelCovering(f32 x, f32 z, f32 centreX, f32 centreZ,
+                                    u32 baseLodOffset = 0u) noexcept
         {
             const f32 dx = (x > centreX) ? (x - centreX) : (centreX - x);
             const f32 dz = (z > centreZ) ? (z - centreZ) : (centreZ - z);
             const f32 extent = (dx > dz) ? dx : dz;
-            for (u32 lod = 0; (lod + 1u) < kLodCount; ++lod)
+            const u32 offset = (baseLodOffset <= (kLodCount - 1u)) ? baseLodOffset : (kLodCount - 1u);
+            for (u32 ring = 0; (ring + 1u) < kLodCount; ++ring)
             {
-                if (extent <= RingHalfMetres(lod)) return lod;
+                if (extent <= RingHalfMetres(ring + offset)) return ring;
             }
             return kLodCount - 1u;
         }
@@ -285,7 +333,12 @@ namespace VZ
         // The border itself is a grid line at every level (128 is a multiple of all four
         // cell sizes, and the centre is a multiple of 16), so a cut rectangle is still a
         // whole number of cells and its vertices stay on its own grid.
-        constexpr ClippedRect ClipRect(RectCells cells, u32 lod, f32 centreX, f32 centreZ) noexcept
+        // `ring` decides whether there is a coarser ring to stitch to; `lod` decides how
+        // big a cell is. They used to be the same number, and with the altitude bias they
+        // are not: the outermost ring is still ring 3 (no coarser neighbour, no stitch bit)
+        // even when it is drawn at level 6.
+        constexpr ClippedRect ClipRect(RectCells cells, u32 ring, u32 lod,
+                                       f32 centreX, f32 centreZ) noexcept
         {
             const f32 cell = LodCellMetres(lod);
             f32 minX = centreX + (static_cast<f32>(cells.MinX) * cell);
@@ -293,7 +346,7 @@ namespace VZ
             f32 minZ = centreZ + (static_cast<f32>(cells.MinZ) * cell);
             f32 maxZ = minZ + (static_cast<f32>(cells.QuadsZ) * cell);
 
-            u32 mask = ((lod + 1u) < kLodCount) ? cells.StitchMask : 0u;
+            u32 mask = ((ring + 1u) < kLodCount) ? cells.StitchMask : 0u;
 
             if (minX < -kHalfExtent) minX = -kHalfExtent;
             if (maxX > kHalfExtent) maxX = kHalfExtent;
@@ -354,6 +407,27 @@ namespace VZ
         static_assert(LevelCovering(200.0f, 0.0f, 0.0f, 0.0f) == 3u, "beyond ring 2 is ring 3");
         static_assert(LevelCovering(kHalfExtent, kHalfExtent, kHalfExtent, kHalfExtent) == 0u,
                       "the camera's own corner is always LOD 0");
+
+        // ---- the altitude bias, pinned at compile time -------------------------
+        static_assert(kMaxLod == 6u, "four rings with an offset of up to 3 reach level 6");
+        static_assert(LodCellMetres(4u) == 32.0f, "a shifted stack keeps doubling the cell");
+        static_assert(LodCellMetres(6u) == 128.0f, "the coarsest cell a ring can carry");
+        static_assert(RingHalfMetres(6u) == 2048.0f, "and the square that goes with it");
+        static_assert(LodOffsetForAltitude(0.0f) == 0u, "on the ground: the finest level");
+        static_assert(LodOffsetForAltitude(39.9f) == 0u, "under 40 m: LOD 0");
+        static_assert(LodOffsetForAltitude(40.0f) == 1u, "40 m: LOD 1");
+        static_assert(LodOffsetForAltitude(89.9f) == 1u, "under 90 m: LOD 1");
+        static_assert(LodOffsetForAltitude(90.0f) == 2u, "90 m: LOD 2");
+        static_assert(LodOffsetForAltitude(179.9f) == 2u, "under 180 m: LOD 2");
+        static_assert(LodOffsetForAltitude(180.0f) == 3u, "180 m: LOD 3");
+        static_assert(LodOffsetForAltitude(1.0e9f) == 3u, "the bias stops at 3, it does not keep climbing");
+        static_assert(LodOffsetForAltitude(-7.0f) == 0u, "below the ground is still the ground");
+        static_assert(LevelCovering(60.0f, 0.0f, 0.0f, 0.0f, 1u) == 0u,
+                      "at offset 1 the block under the camera is 128 m across");
+        static_assert(LevelCovering(100.0f, 0.0f, 0.0f, 0.0f, 1u) == 1u,
+                      "at offset 1 ring 1 starts at 64 m, not at 32");
+        static_assert(LevelCovering(0.0f, 0.0f, 0.0f, 0.0f, 3u) == 0u,
+                      "at offset 3 the block alone is 512 m across, so the field is one block");
         static_assert(SnapCentre(7.0f) == 0.0f, "the centre snaps to the 16 m grid");
         static_assert(SnapCentre(9.0f) == 16.0f, "the centre snaps to the 16 m grid");
         static_assert(SnapCentre(-7.0f) == 0.0f, "the snap is symmetric about zero");
@@ -527,6 +601,24 @@ namespace VZ
         void SetAutoLod(bool autoLod) noexcept { m_AutoLod = autoLod; }
         bool AutoLod() const noexcept { return m_AutoLod; }
 
+        // ---- the altitude bias -------------------------------------------------
+        //
+        // In auto mode the ring stack starts at `BaseLodOffset()` levels above 0, decided by
+        // how far the camera is above the ground under it: 0 under 40 m, 1 under 90, 2 under
+        // 180, 3 above that. Two runs of the same camera always agree - the level is a
+        // function of the altitude, not of where the camera has been.
+        //
+        // Pinned levels ('1'..'4') ignore it: a pinned level is an explicit statement about
+        // the whole field, and the CI measures each of the four grids through it. So this is
+        // the offset *in force* - 0 while pinned, whether or not the pass has already
+        // measured the altitude, because a trace printed between the key press and the next
+        // frame must not claim the ground was biased.
+        u32 BaseLodOffset() const noexcept { return m_AutoLod ? m_BaseLodOffset : 0u; }
+        f32 AltitudeMetres() const noexcept { return m_AltitudeMetres; }
+        f32 GroundMetres() const noexcept { return m_GroundMetres; }
+
+        static constexpr u32 kMaxLod = TerrainDetail::kMaxLod;
+
         // Rebuilds the rectangle list from the camera position. O(rectangles), no
         // allocation, no search: the ring a rectangle belongs to decides its cell, its
         // position and its stitch mask, and the only per-frame state is the snapped
@@ -544,8 +636,10 @@ namespace VZ
         {
             return m_Rects[(index < m_RectCount) ? index : 0u];
         }
-        u32 QuadsAtLod(u32 lod) const noexcept { return (lod < kLodCount) ? m_QuadsAtLod[lod] : 0u; }
-        u32 RectanglesAtLod(u32 lod) const noexcept { return (lod < kLodCount) ? m_RectsAtLod[lod] : 0u; }
+        // Indexed by *level*, 0..kMaxLod: with the altitude bias the rings carry levels
+        // 2..5 or 3..6, and the histogram has to be able to say so.
+        u32 QuadsAtLod(u32 lod) const noexcept { return (lod <= kMaxLod) ? m_QuadsAtLod[lod] : 0u; }
+        u32 RectanglesAtLod(u32 lod) const noexcept { return (lod <= kMaxLod) ? m_RectsAtLod[lod] : 0u; }
         u32 QuadCount() const noexcept { return m_QuadsDrawn; }
         u32 VertexCount() const noexcept { return m_VerticesDrawn; }
         u32 TriangleCount() const noexcept { return m_TrianglesDrawn; }
@@ -622,8 +716,8 @@ namespace VZ
 
         Rect m_Rects[kMaxRectangles] = {};
         u32 m_RectCount = 0;
-        u32 m_RectsAtLod[kLodCount] = {};
-        u32 m_QuadsAtLod[kLodCount] = {};
+        u32 m_RectsAtLod[kMaxLod + 1u] = {};
+        u32 m_QuadsAtLod[kMaxLod + 1u] = {};
         u32 m_QuadsDrawn = 0;
         u32 m_VerticesDrawn = 0;
         u32 m_TrianglesDrawn = 0;
@@ -632,6 +726,9 @@ namespace VZ
         f32 m_CentreX = 0.0f;
         f32 m_CentreZ = 0.0f;
         bool m_CameraOverBlock = false;
+        u32 m_BaseLodOffset = 0u;
+        f32 m_AltitudeMetres = 0.0f;
+        f32 m_GroundMetres = 0.0f;
         f32 m_LodCamera[3] = { 0.0f, 0.0f, 0.0f };
 
         long m_LastResult = 0;
