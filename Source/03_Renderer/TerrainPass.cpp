@@ -669,7 +669,8 @@ namespace VZ
         rect.MorphEndMetres = ramp.End;
         rect.QuadsX = clipped.QuadsX;
         rect.QuadsZ = clipped.QuadsZ;
-        rect.VertexCount = clipped.QuadsX * clipped.QuadsZ * TerrainDetail::kVerticesPerQuad;
+        rect.VertexCount = TerrainDetail::DrawnQuads(clipped.QuadsX, clipped.QuadsZ) *
+                           TerrainDetail::kVerticesPerQuad;
         rect.StitchMask = clipped.StitchMask;
         rect.Lod = lod;
         rect.Ring = ring;

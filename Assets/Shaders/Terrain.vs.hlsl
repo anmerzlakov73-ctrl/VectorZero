@@ -197,8 +197,18 @@ struct VsOutput
 
 VsOutput VSMain(uint vertexId : SV_VertexID)
 {
-    const uint quadsX = max(g_Terrain.QuadsX, 1u);
-    const uint quadsZ = max(g_Terrain.QuadsZ, 1u);
+    // The drawn grid is two quads wider than the clipped surface on every side: the
+    // inner cellsX x cellsZ quads are the ground, the ring of quads around them is a
+    // vertical skirt that hangs from the rectangle's own edge - same XZ, dropped by
+    // SkirtDepth - and closes every crack the two rings at a seam can disagree by: a
+    // T-vertex, a rounding sliver on a steep slope, a diagonal one ring splits
+    // differently than the other. The vertex count the CPU draws comes from the same
+    // (QuadsX + 2) * (QuadsZ + 2) rule (TerrainDetail::DrawnQuads), so the two grids
+    // cannot drift apart.
+    const uint cellsX = max(g_Terrain.QuadsX, 1u);
+    const uint cellsZ = max(g_Terrain.QuadsZ, 1u);
+    const uint quadsX = cellsX + 2u;
+    const uint quadsZ = cellsZ + 2u;
     const uint quadCount = quadsX * quadsZ;
 
     // Clamped, not trusted: the draw's vertex count comes from the same constants,
@@ -211,8 +221,17 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     uint dz = 0u;
     CornerOffset(corner, dx, dz);
 
-    const uint cellX = min((quad % quadsX) + dx, quadsX);
-    const uint cellZ = min((quad / quadsX) + dz, quadsZ);
+    // Grid position in the expanded grid: 0 and cells + 2 are the skirt's columns and
+    // rows, 1..cells + 1 are the ground. A skirt vertex takes the edge vertex's cell -
+    // the same XZ, the same height, computed by the same morph and the same stitch -
+    // and is dropped at the very end, so the curtain's top edge IS the surface's edge,
+    // bit for bit.
+    const uint gridX = min((quad % quadsX) + dx, quadsX);
+    const uint gridZ = min((quad / quadsX) + dz, quadsZ);
+    const bool skirtX = (gridX == 0u) || (gridX == quadsX);
+    const bool skirtZ = (gridZ == 0u) || (gridZ == quadsZ);
+    const uint cellX = min(max(gridX, 1u), cellsX + 1u) - 1u;
+    const uint cellZ = min(max(gridZ, 1u), cellsZ + 1u) - 1u;
 
     // Grid space -> world metres. Cell 0 is the rectangle's minimum corner and cell
     // QuadsX/Z its maximum one, whatever the level: CellSize doubles as the ring doubles,
@@ -278,28 +297,28 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     // edge is a node of the coarse grid - both rings sample it identically - and a
     // corner where two stitched edges meet is even in both axes and is left exactly as
     // sampled, which is the coarse node the join has to agree on.
+    // The edge cells of the SURFACE (0 and cellsX/Z), not of the expanded grid: the
+    // skirt's outermost columns are not part of the seam and carry no stitch.
     const uint stitch = g_Terrain.StitchMask;
     const bool stitchedZ = ((cellZ == 0u) && ((stitch & kStitchNegativeZ) != 0u)) ||
-                           ((cellZ == quadsZ) && ((stitch & kStitchPositiveZ) != 0u));
+                           ((cellZ == cellsZ) && ((stitch & kStitchPositiveZ) != 0u));
     const bool stitchedX = ((cellX == 0u) && ((stitch & kStitchNegativeX) != 0u)) ||
-                           ((cellX == quadsX) && ((stitch & kStitchPositiveX) != 0u));
+                           ((cellX == cellsX) && ((stitch & kStitchPositiveX) != 0u));
 
+    // No artificial dip on the pulled vertex: the average is the honest meeting line
+    // of the two rings, and forcing it five centimetres down made the fine edge sink
+    // under the coarse one - with CULL_MODE_BACK that opened a dotted black line along
+    // every boundary. Whatever sub-pixel rounding the rasteriser can still find at the
+    // seam, the skirt hanging around this rectangle catches.
     if (stitchedZ && oddX)
     {
         height = 0.5f * (TerrainHeight(xz + float2(-cellStep, 0.0f)) +
                          TerrainHeight(xz + float2(cellStep, 0.0f)));
-        // Conservative margin: the coarse ring rasterises its edge as the straight line
-        // between its two nodes, and float rounding on a steep slope can put this average
-        // a hair above that line - enough to open a sub-pixel sliver of background. Five
-        // centimetres below the line can only ever make the surfaces overlap, never gap,
-        // and at any distance a seam is seen from it is well under a pixel.
-        height -= 0.05f;
     }
     else if (stitchedX && oddZ)
     {
         height = 0.5f * (TerrainHeight(xz + float2(0.0f, -cellStep)) +
                          TerrainHeight(xz + float2(0.0f, cellStep)));
-        height -= 0.05f;
     }
     else if (!stitchedZ && !stitchedX && (morph > 0.0f))
     {
@@ -336,6 +355,18 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     // onto the clear colour. The height was sampled through the CLAMP sampler, so a
     // vertex moved this way keeps the rim's own height.
     xz = clamp(xz, -kHalfExtent, kHalfExtent);
+
+    // The skirt drops straight down from the edge it shares with the surface: deep
+    // enough to swallow any disagreement a seam can still carry (the hard stitch makes
+    // that sub-pixel, so four metres is a wall, not a bandage), and never shallower
+    // than half of the cell this rectangle is drawn at - the coarser the ring, the
+    // wider the cracks it has to hide. The curtain's top was kept bit-identical to
+    // the surface's edge above (same cell, same morph, same stitch), so nothing can
+    // open between the two, and a corner - skirt on both axes - drops exactly once.
+    if (skirtX || skirtZ)
+    {
+        height -= max(4.0f, cellStep * 0.5f);
+    }
 
     // The one line that makes this camera-relative: the rectangle is expressed in
     // world metres, the matrix' eye is the origin, so the camera position is
