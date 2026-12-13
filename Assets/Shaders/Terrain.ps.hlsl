@@ -213,10 +213,24 @@ float3 SurfaceAlbedo(float y, float3 normal, float2 xz)
     colour = MixColour(colour, rock,   (y - 96.0f) * (1.0f / 54.0f));
     colour = MixColour(colour, stone,  (y - 300.0f) * (1.0f / 60.0f));
 
+    // Mid heights: the terraced flanks between the shore and the rock line are where
+    // green and grey used to alternate in hard bands. Pull the colour toward its own
+    // luminance over that range - grass and rock then differ by tone instead of by
+    // hue, and a terrace step reads as one hillside rather than zebra stripes.
+    const float midBand = saturate((y - 4.0f) * (1.0f / 26.0f)) *
+                          (1.0f - saturate((y - 120.0f) * (1.0f / 60.0f)));
+    const float grey = dot(colour, float3(0.2126f, 0.7152f, 0.0722f));
+    colour = lerp(colour, float3(grey, grey, grey), midBand * 0.35f);
+
     // Slope: 0 on the flat, 1 on a wall. Rock from about 40 degrees, and it takes the
-    // colour over completely by 60 - soil does not stay on a cliff.
+    // colour over completely by 60 - soil does not stay on a cliff. The boundary is a
+    // wide smoothstep rather than a narrow threshold, it is nudged per-pixel by a slow
+    // world-space noise so no contour ever draws one hard edge across a whole
+    // hillside, and it moves early enough that a terrace riser fades into the slope
+    // instead of switching to grey in a line.
     const float steep = saturate((1.0f - saturate(normal.y)) * 3.2f);
-    colour = lerp(colour, rock, saturate((steep - 0.35f) * 1.8f));
+    const float slopeEdge = steep + ((ValueNoise(xz * (1.0f / 23.0f)) - 0.5f) * 0.18f);
+    colour = lerp(colour, rock, smoothstep(0.20f, 0.65f, slopeEdge));
 
     // Snow: only high and only where it is not too steep to lie, and only above 260 m.
     const float high = saturate((y - 260.0f) * (1.0f / 90.0f));

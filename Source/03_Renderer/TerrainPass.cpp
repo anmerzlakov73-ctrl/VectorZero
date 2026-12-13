@@ -678,13 +678,14 @@ namespace VZ
         rect.CellOffsetZ = clipped.FirstCellZ;
 
         // The rectangle's vertical extent, for the frustum test. Asked for the XZ box
-        // widened by one of the rectangle's own cells, because that is how far the
-        // shader's geomorph reaches for its coarse sample, plus the metre the bilinear
-        // fetch can reach outside the edge; the grid itself already carries its own
-        // margin in Y. The whole field's range is the fallback - it never culls anything,
-        // so a run that culls before the field is loaded draws everything instead of
-        // punching a hole.
-        const f32 pad = rect.CellSize + TerrainDetail::kCullMarginMetres;
+        // widened by two of the rectangle's own cells: the geomorph reaches one cell
+        // out for its coarse sample, the bilinear fetch the edge, and the margin only
+        // ever makes the box taller - a visible rectangle is never culled for being
+        // measured too narrowly. The grid itself already carries its own margin in Y.
+        // The whole field's range is the fallback - it never culls anything, so a run
+        // that culls before the field is loaded draws everything instead of punching
+        // a hole.
+        const f32 pad = (2.0f * rect.CellSize) + TerrainDetail::kCullMarginMetres;
         const f32 maxX = rect.OriginX + (static_cast<f32>(rect.QuadsX) * rect.CellSize);
         const f32 maxZ = rect.OriginZ + (static_cast<f32>(rect.QuadsZ) * rect.CellSize);
         if (!QueryMinMaxHeight(static_cast<f64>(rect.OriginX) - pad, static_cast<f64>(rect.OriginZ) - pad,
@@ -694,6 +695,12 @@ namespace VZ
             rect.MinY = s_HeightMin;
             rect.MaxY = s_HeightMax;
         }
+        // The skirt hangs below the lowest ground by SkirtDepth - Terrain.vs.hlsl's
+        // drop, mirrored by TerrainDetail::SkirtDepthMetres - so the box has to reach
+        // that far down as well. Otherwise a rectangle whose curtain is the only thing
+        // left on screen at an edge of the frustum is culled, and its absence is a
+        // black rectangle of background where the ground should be.
+        rect.MinY -= TerrainDetail::SkirtDepthMetres(rect.CellSize);
         rect.Visible = true;
 
         m_Rects[m_RectCount] = rect;
