@@ -252,9 +252,12 @@ namespace VZ
 
         // Stitch bits, mirrored by the constants in Terrain.vs.hlsl. The name is the
         // direction of the *neighbour*: kStitchPositiveZ means "the ring at +Z is
-        // coarser than I am". They no longer drive a hard average in the shader - the
-        // geomorph ramp does that, continuously - but they are still what the CPU counts
-        // (and what the tests prove): one bit per ring boundary that has to be morphed.
+        // coarser than I am". In the shader they carry both jobs: on the boundary line
+        // they force the hard average - an odd edge vertex becomes the midpoint of its
+        // two even neighbours, whatever the morph factor says - and inside the ring the
+        // geomorph ramp carries the transition continuously. The CPU counts them, and
+        // the tests prove them: one bit per ring boundary that has to join the coarser
+        // ring exactly.
         constexpr u32 kStitchPositiveZ = 1u;
         constexpr u32 kStitchNegativeZ = 2u;
         constexpr u32 kStitchPositiveX = 4u;
