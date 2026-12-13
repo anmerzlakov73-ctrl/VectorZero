@@ -175,6 +175,18 @@ namespace VZ
             return (quadsX + 2u) * (quadsZ + 2u);
         }
 
+        // The skirt's drop below a rectangle's edge, in metres. Terrain.vs.hlsl
+        // computes max(4, CellSize * 0.5) for the very same value - the shader cannot
+        // include this header, so the formula lives in both places and this comment is
+        // what ties them together. The frustum box needs it too: a rectangle whose
+        // curtain is the only thing left on screen at an edge of the view must not be
+        // culled, or its absence is a black rectangle of background.
+        constexpr f32 SkirtDepthMetres(f32 cellSize) noexcept
+        {
+            const f32 half = cellSize * 0.5f;
+            return (half > 4.0f) ? half : 4.0f;
+        }
+
         // The ring, in cells: the outer square is 64 cells across, the hole 32.
         constexpr u32 kRingCellsPerSide = 64u;
         constexpr u32 kRingHoleCells = 32u;
@@ -1230,9 +1242,10 @@ namespace VZ
         // The exact vertical range of any rectangle the clipmap can produce, from the
         // 64 x 64 min/max summary the field is loaded into. `QueryMinMaxHeight` is what
         // the frustum test uses, and it answers for the *whole* rectangle, morphed
-        // surface included: the caller asks for the rectangle's XZ box widened by one of
-        // its own cells (so the geomorph's coarse sample is covered) and the grid adds
-        // the tiles' own margin.
+        // surface and skirt included: the caller asks for the rectangle's XZ box widened
+        // by two of its own cells (the geomorph's coarse sample reaches one cell out,
+        // the bilinear fetch the edge, and a taller box never punches a hole) and the
+        // grid adds the tiles' own margin.
         //
         // False when no field has been summarised yet (nothing loaded); the caller then
         // falls back to the whole field's range, which never culls anything - a wrong
@@ -1684,4 +1697,8 @@ namespace VZ
     static_assert(TerrainDetail::DrawnQuads(TerrainDetail::kRingCellsPerSide,
                                             TerrainDetail::kRingCellsPerSide) == (66u * 66u),
                   "a full rectangle draws 66 x 66 quads: 64 x 64 of ground plus the skirt ring");
+
+    static_assert((TerrainDetail::SkirtDepthMetres(0.5f) == 4.0f) &&
+                      (TerrainDetail::SkirtDepthMetres(128.0f) == 64.0f),
+                  "the skirt drops 4 m on the fine cells and half a cell on the coarse ones");
 }
