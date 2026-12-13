@@ -393,7 +393,7 @@ namespace
     void WriteTerrainLodLine(const VZ::DemoRenderer& renderer) noexcept
     {
         // 384 for the summary and 640 for the whole line: nine rings of histogram is
-        // "0:4096 1:3072 ... 8:96", twelve when the altitude bias has moved the base up, and
+        // "0:4096 1:3072 ... 8:96", fourteen at the top band, and
         // the summary now also carries the frustum cull's drawn/culled pair (about 50
         // characters), which is what a 512-character line could no longer hold.
         wchar_t summary[384] = {};
@@ -410,7 +410,7 @@ namespace
         AppendText(line, 640, length, L", ");
         AppendFixed1Signed(line, 640, length, renderer.TerrainCentreZ());
         // The snap is 2 * the base level's cell, so it travels with the base: 1 m on the
-        // ground, 2/4/8 m at the three altitude bases. Printed from the base in force for
+        // ground, 2/4/8/16/32 m at the five altitude bases. Printed from the base in force for
         // the same reason the ladder below is: pinning moves the grid as well as the cells.
         AppendText(line, 640, length, L") snapped to ");
         AppendFixed1Signed(line, 640, length,
@@ -874,7 +874,7 @@ namespace
 
             // The walk never leaves the ground band, so the snap here is the ground's 1 m
             // grid - read from the pass rather than assumed, because a walk that crossed
-            // 40 m of altitude would be walking a different grid.
+            // 20 m of altitude would be walking a different grid.
             const VZ::f32 snap = VZ::TerrainDetail::SnapMetres(terrain.BaseLodOffset());
             const VZ::f32 cellsX = terrain.CentreX() / snap;
             const VZ::f32 cellsZ = terrain.CentreZ() / snap;
@@ -1068,7 +1068,7 @@ namespace
         }
 
         // 'L' is SetAutoLod(true), not SetLod(kLodCount): a level that does not exist is not a
-        // mode, and the pass refuses it rather than silently clamping to 3.
+        // mode, and the pass refuses it rather than silently clamping to the altitude maximum.
         if (terrain.SetLod(VZ::TerrainPass::kLodCount)) ++failures;
         if (terrain.SetLod(VZ::TerrainPass::kMaxLod)) ++failures;
         terrain.SetAutoLod(true);
@@ -1100,29 +1100,29 @@ namespace
     }
 
     // The altitude bias: the level the ground is drawn at follows how far the camera is
-    // above it. Four cameras on the launch view's column, one in the middle of each band -
-    // 10 m up (under 40) is the finest level, 60 m (under 90) one coarser, 120 m (under 180)
-    // two, 200 m three - and each must show the block at that level with that level's cell,
-    // no rectangle finer than the block, the field tiled exactly once, and strictly fewer
-    // triangles than the band below it. Then the two statements the feature has to keep: at
-    // 200 m the block alone covers the whole field (one rectangle, nothing to stitch), and a
-    // pinned level at 200 m is still exactly the pinned level. The threshold values
-    // themselves are not tested here - they are static_asserts in TerrainPass.h.
+    // above it. Six cameras on the launch view's column, one in the middle of each band -
+    // 10 m up (under 20) is the finest level, 30 m one coarser, then 60, 120, 200 and 300 m
+    // for bands two through five - and each must show the block at that level with that
+    // level's cell, no rectangle finer than the block, the field tiled exactly once, and
+    // strictly fewer triangles than the band below it. Then the two statements the feature
+    // has to keep: at 200 m a pinned level ignores the altitude completely, and the highest
+    // band still tiles the field exactly once with its own ring structure. The threshold
+    // values themselves are not tested here - they are static_asserts in TerrainPass.h.
     VZ::u32 RunTerrainAltitudeBias() noexcept
     {
         // Mid-band altitudes, not the thresholds themselves: the altitude the pass reports
         // is (ground + h) - ground, which rounding can move by an ulp, and a camera sitting
-        // exactly on 40 m by construction would be a test of float addition. The thresholds
+        // exactly on 20 m by construction would be a test of float addition. The thresholds
         // are pinned exactly where they belong - as static_asserts in TerrainPass.h.
-        static const VZ::f32 altitudes[] = { 10.0f, 60.0f, 120.0f, 200.0f };
-        static const VZ::u32 expectedBands[] = { 0u, 1u, 2u, 3u };
+        static const VZ::f32 altitudes[] = { 10.0f, 30.0f, 60.0f, 120.0f, 200.0f, 300.0f };
+        static const VZ::u32 expectedBands[] = { 0u, 1u, 2u, 3u, 4u, 5u };
 
         const VZ::f32 ground = VZ::TerrainPass::SampleHeight(0.0, -124.0);
         VZ::u32 failures = 0u;
-        VZ::u32 tris[4] = {};
-        VZ::u32 rects[4] = {};
+        VZ::u32 tris[6] = {};
+        VZ::u32 rects[6] = {};
 
-        for (VZ::u32 band = 0u; band < 4u; ++band)
+        for (VZ::u32 band = 0u; band < 6u; ++band)
         {
             VZ::TerrainPass terrain;
             const VZ::f32 camera[3] = { 0.0f, ground + altitudes[band], -124.0f };
@@ -1218,12 +1218,12 @@ namespace
             if ((band != 0u) && (tris[band] >= tris[band - 1u])) ++failures;
         }
 
-        // 200 m: the block alone is 512 m across at 16 m cells, and the stack above it loses
-        // exactly the fine rings it no longer needs - so for once a coarser frame is a
-        // *cheaper* one. Nine rings cost what nine rings cost on the ground minus the three
-        // finest, i.e. about a third fewer triangles, and fewer rectangles.
-        if (rects[3] >= rects[0]) ++failures;
-        if ((tris[3] * 4u) > (tris[0] * 3u)) ++failures;   // at most 75% of the ground stack
+        // 300 m: the block alone is 1 024 m across at 16 m cells, and the stack above it
+        // loses exactly the fine rings it no longer needs - so for once a coarser frame is a
+        // *cheaper* one. The top band must stay well under the ground stack, and every band
+        // between must be strictly cheaper than the one below it (checked in the loop).
+        if (rects[5] >= rects[0]) ++failures;
+        if ((tris[5] * 4u) > (tris[0] * 3u)) ++failures;   // at most 75% of the ground stack
 
         // A pinned base level is an explicit statement about the stack, so it ignores the
         // altitude: at 200 m, pinning 0 still starts at the ground - the same 8 rings and the
@@ -1240,25 +1240,25 @@ namespace
             if (pinned.TriangleCount() != tris[0]) ++failures;
         }
 
-        // 512, not 320: this line is the longest in the test (four bands, four triangle
-        // counts, four rectangle counts and the sentence that says what they mean), and a
+        // 640, not 512: this line is the longest in the test (six bands, six triangle
+        // counts, six rectangle counts and the sentence that says what they mean), and a
         // buffer that cuts it at "...the 8 ring" turns a passing test into a failing needle.
-        wchar_t line[512] = {};
+        wchar_t line[640] = {};
         VZ::u32 length = 0;
-        AppendText(line, 512, length, L"terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, ");
-        for (VZ::u32 band = 0u; band < 4u; ++band)
+        AppendText(line, 640, length, L"terrain-lod-test: altitude - 10/30/60/120/200/300 m above the ground give base LOD 0/1/2/3/4/5, ");
+        for (VZ::u32 band = 0u; band < 6u; ++band)
         {
-            if (band != 0u) AppendText(line, 512, length, L"/");
-            AppendUnsigned(line, 512, length, tris[band]);
+            if (band != 0u) AppendText(line, 640, length, L"/");
+            AppendUnsigned(line, 640, length, tris[band]);
         }
-        AppendText(line, 512, length, L" tris in ");
-        for (VZ::u32 band = 0u; band < 4u; ++band)
+        AppendText(line, 640, length, L" tris in ");
+        for (VZ::u32 band = 0u; band < 6u; ++band)
         {
-            if (band != 0u) AppendText(line, 512, length, L"/");
-            AppendUnsigned(line, 512, length, rects[band]);
+            if (band != 0u) AppendText(line, 640, length, L"/");
+            AppendUnsigned(line, 640, length, rects[band]);
         }
-        AppendText(line, 512, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground, the block first with every ring after it outward, and every centre on 2 of its own cells at the level it was built for");
-        AppendText(line, 512, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
+        AppendText(line, 640, length, L" rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground, the block first with every ring after it outward, and every centre on 2 of its own cells at the level it was built for");
+        AppendText(line, 640, length, (failures == 0u) ? L"\n" : L" - FAILED\n");
         VZ::StartupTrace::Write(line);
         return failures;
     }
@@ -1749,7 +1749,7 @@ namespace
             AppendUnsigned(line, 320, length,
                            static_cast<VZ::u32>(VZ::TerrainDetail::LodCellMetres(
                                VZ::TerrainPass::kLodCount - 1u)));
-            AppendText(line, 320, length, L" m doubling per ring, base level 0..3 by altitude, each ring snapped to 2 of its own cells and its hole cut around the ring inside it, clipped to +-");
+            AppendText(line, 320, length, L" m doubling per ring, base level 0..5 by altitude, each ring snapped to 2 of its own cells and its hole cut around the ring inside it, clipped to +-");
             AppendUnsigned(line, 320, length, static_cast<VZ::u32>(VZ::TerrainPass::kHalfExtent));
             AppendText(line, 320, length, L" m\n");
             VZ::StartupTrace::Write(line);
@@ -2932,7 +2932,10 @@ int WINAPI wWinMain(
 
     if (options.TerrainLod != kNoTerrainLod)
     {
-        if (renderer->SetTerrainLod(options.TerrainLod))
+        // Pins are 0..3 - the four stacks the cost of one level is measured for. The pass
+        // itself accepts up to the altitude maximum (five bands now), but a CLI argument
+        // above 3 is a typo, and the refusal line below is what says so.
+        if ((options.TerrainLod <= 3u) && renderer->SetTerrainLod(options.TerrainLod))
         {
             // The pinned base, not the ring list: pinning moves a number and the next frame
             // is what builds the rectangles from it, so the first frame prints the line. A
@@ -3277,6 +3280,12 @@ int WINAPI wWinMain(
             if (renderer->CullFrozen())
             {
                 renderer->SetCullFrozen(false);
+                // The square was pinned to the anchor for as long as the freeze lasted.
+                // Forget the centred chunk so the streaming block below re-sources the
+                // 7x7 around the live camera in this same frame - without it, the world
+                // around the player stays unloaded until the camera happens to cross a
+                // chunk boundary, because Update() early-outs on the chunk it remembers.
+                if (streamingWorld) streamer->InvalidateAnchor();
                 VZ::StartupTrace::Write(L"cull: live\n");
             }
             else
@@ -3793,11 +3802,12 @@ int WINAPI wWinMain(
                 // are the numbers a person looking at the window wants. All of them come from the pass (through
                 // TerrainSummary), not from a table here, so the title cannot describe a
                 // decision the draw did not make.
-                // 256: nine rings of histogram, twelve numbers once the altitude bias has
-                // moved the base up. A 160-char buffer would truncate the coarsest ring out
-                // of the line silently, which is exactly the ring it is there to report.
-                wchar_t terrain[256] = {};
-                (void)renderer->TerrainSummary(terrain, 256);
+                // 320: nine rings of histogram, fourteen numbers at the top altitude band
+                // plus the drawn pair and its frustum/Hi-Z split. A 160-char buffer would
+                // truncate the coarsest ring out of the line silently, which is exactly the
+                // ring it is there to report.
+                wchar_t terrain[320] = {};
+                (void)renderer->TerrainSummary(terrain, 320);
                 AppendText(title, 768, titleLength, L" | Terrain ");
                 AppendText(title, 768, titleLength, terrain);
                 AppendText(title, 768, titleLength, L" | Wireframe: ");

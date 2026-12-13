@@ -32,10 +32,10 @@
 //   LOD 8  128 m cells   8192 m x  8192 m       only used from a corner of the field
 //
 // Every ring snaps the camera to 2 * its *own* cell - the block to 1 m, ring 1 to 2 m, ring
-// 8 to 256 m - and every ring is drawn at level (ring + base), where the base is 0..3 decided
-// by how far the camera is above the ground (the altitude bias, 40/90/180 m) or pinned by
-// '1'..'4'. Nine rings on one shared grid was the first design, and it made the 64 m and
-// 128 m rings move a metre at a time: their vertices slid across the ridges under a walking
+// 8 to 256 m - and every ring is drawn at level (ring + base), where the base is 0..5
+// decided by how far the camera is above the ground (the altitude bias, 20/45/90/160/280 m)
+// or pinned by '1'..'4'. Nine rings on one shared grid was the first design, and it made
+// the 64 m and 128 m rings move a metre at a time: their vertices slid across the ridges under a walking
 // camera (the far mountains "swam"). A ring snapped to two of its own cells sits on a
 // *fixed* lattice instead: its vertices are world positions it already had until the camera
 // has walked one whole 2 * cell, which is 256 m for the outermost ring.
@@ -196,7 +196,7 @@ namespace VZ
         // ---- the altitude bias --------------------------------------------------
         //
         // On the ground the clipmap starts at LOD 0 - 0.5 m cells, 4 096 quads directly
-        // under the camera. From 40 m up that is detail nobody can see, and it is most of
+        // under the camera. From 20 m up that is detail nobody can see, and it is most of
         // the terrain's triangles. So the whole ring stack shifts by `baseLodOffset` levels:
         // ring i is drawn at level i + offset, which makes the block under the camera
         // coarser and every ring around it coarser by the same factor. The structure does
@@ -204,19 +204,27 @@ namespace VZ
         // rings are still exactly 2:1, and the seam is still the ring's own property - only
         // the level index moves, so a ring that used to be 0.5 m cells is 1, 2 or 4 m.
         //
-        // The bias has four bands (0..3), so the highest level a ring can carry is
-        // (kLodCount - 1) + 3 = 11, i.e. 1 024 m cells. `kLodCount` stays 9 because it
-        // counts *rings*, and the bias moves which levels they are drawn at.
-        constexpr u32 kMaxAltitudeOffset = 3u;
-        constexpr u32 kMaxLod = (kLodCount - 1u) + kMaxAltitudeOffset;     // 11
+        // The bias has six bands (0..5), so the highest level a ring can carry is
+        // (kLodCount - 1) + 5 = 13, i.e. 4 096 m cells. `kLodCount` stays 9 because it
+        // counts *rings*, and the bias moves which levels they are drawn at. Six bands
+        // because four were too gentle: a camera 300 m up was still drawing 4 m cells
+        // under itself, and the point of gaining altitude is to stop paying for ground
+        // the eye cannot resolve.
+        constexpr u32 kMaxAltitudeOffset = 5u;
+        constexpr u32 kMaxLod = (kLodCount - 1u) + kMaxAltitudeOffset;     // 13
 
         // Altitude where the base level steps down - measured from the ground under the
-        // camera (max(0, camY - height)), not from y = 0.
-        constexpr f32 kAltitudeLod1Metres = 40.0f;
-        constexpr f32 kAltitudeLod2Metres = 90.0f;
-        constexpr f32 kAltitudeLod3Metres = 180.0f;
+        // camera (max(0, camY - height)), not from y = 0. The first two steps are close
+        // together because the finest cells are worthless almost immediately; the later
+        // ones stretch because past 90 m every band is already coarser than a glance
+        // resolves.
+        constexpr f32 kAltitudeLod1Metres = 20.0f;
+        constexpr f32 kAltitudeLod2Metres = 45.0f;
+        constexpr f32 kAltitudeLod3Metres = 90.0f;
+        constexpr f32 kAltitudeLod4Metres = 160.0f;
+        constexpr f32 kAltitudeLod5Metres = 280.0f;
 
-        static_assert(kMaxAltitudeOffset == 3u, "the bias has four bands: 0, 1, 2 and 3");
+        static_assert(kMaxAltitudeOffset == 5u, "the bias has six bands: 0 through 5");
 
         // The snap a given base level uses: 2 * LodCellMetres(base). Declared here because
         // it reads kMaxAltitudeOffset; every caller below is later still.
@@ -237,7 +245,9 @@ namespace VZ
             if (!(altitudeMetres >= kAltitudeLod1Metres)) return 0u;
             if (altitudeMetres < kAltitudeLod2Metres) return 1u;
             if (altitudeMetres < kAltitudeLod3Metres) return 2u;
-            return 3u;
+            if (altitudeMetres < kAltitudeLod4Metres) return 3u;
+            if (altitudeMetres < kAltitudeLod5Metres) return 4u;
+            return 5u;
         }
 
         // Stitch bits, mirrored by the constants in Terrain.vs.hlsl. The name is the
@@ -685,17 +695,21 @@ namespace VZ
                       "and the opposite corner is ring 8 - the only case that needs it");
 
         // ---- the altitude bias, pinned at compile time -------------------------
-        static_assert(kMaxLod == 11u, "nine rings with an offset of up to 3 reach level 11");
+        static_assert(kMaxLod == 13u, "nine rings with an offset of up to 5 reach level 13");
         static_assert(LodCellMetres(9u) == 256.0f, "a shifted stack keeps doubling the cell");
-        static_assert(LodCellMetres(11u) == 1024.0f, "the coarsest cell a ring can carry");
+        static_assert(LodCellMetres(13u) == 4096.0f, "the coarsest cell a ring can carry");
         static_assert(LodOffsetForAltitude(0.0f) == 0u, "on the ground: the finest level");
-        static_assert(LodOffsetForAltitude(39.9f) == 0u, "under 40 m: LOD 0");
-        static_assert(LodOffsetForAltitude(40.0f) == 1u, "40 m: LOD 1");
-        static_assert(LodOffsetForAltitude(89.9f) == 1u, "under 90 m: LOD 1");
-        static_assert(LodOffsetForAltitude(90.0f) == 2u, "90 m: LOD 2");
-        static_assert(LodOffsetForAltitude(179.9f) == 2u, "under 180 m: LOD 2");
-        static_assert(LodOffsetForAltitude(180.0f) == 3u, "180 m: LOD 3");
-        static_assert(LodOffsetForAltitude(1.0e9f) == 3u, "the bias stops at 3, it does not keep climbing");
+        static_assert(LodOffsetForAltitude(19.9f) == 0u, "under 20 m: LOD 0");
+        static_assert(LodOffsetForAltitude(20.0f) == 1u, "20 m: LOD 1");
+        static_assert(LodOffsetForAltitude(44.9f) == 1u, "under 45 m: LOD 1");
+        static_assert(LodOffsetForAltitude(45.0f) == 2u, "45 m: LOD 2");
+        static_assert(LodOffsetForAltitude(89.9f) == 2u, "under 90 m: LOD 2");
+        static_assert(LodOffsetForAltitude(90.0f) == 3u, "90 m: LOD 3");
+        static_assert(LodOffsetForAltitude(159.9f) == 3u, "under 160 m: LOD 3");
+        static_assert(LodOffsetForAltitude(160.0f) == 4u, "160 m: LOD 4");
+        static_assert(LodOffsetForAltitude(279.9f) == 4u, "under 280 m: LOD 4");
+        static_assert(LodOffsetForAltitude(280.0f) == 5u, "280 m: LOD 5");
+        static_assert(LodOffsetForAltitude(1.0e9f) == 5u, "the bias stops at 5, it does not keep climbing");
         static_assert(LodOffsetForAltitude(-7.0f) == 0u, "below the ground is still the ground");
         static_assert(LevelCoveringOfCamera(30.0f, 0.0f, 0.0f, 0.0f, 1u) == 0u,
                       "at offset 1 the block under the camera is 64 m across");
@@ -1282,9 +1296,11 @@ namespace VZ
         // is the same measurement (which level the ground starts at, and what that costs)
         // at a scale the world can afford.
         //
-        // 'L' hands the base back to the altitude. Pinning is refused outside 0..3 rather
-        // than clamped: a silent clamp would turn a typo in a CI argument into a run that
-        // measured a different stack than it named.
+        // 'L' hands the base back to the altitude. Pinning is refused outside the
+        // altitude's own range (0..5) rather than clamped: a silent clamp would turn a
+        // typo in a CI argument into a run that measured a different stack than it named.
+        // The keys still offer 0..3 - the four stacks the cost of one level is measured
+        // for - while the altitude itself can ask for all six bands.
         bool SetLod(u32 lod) noexcept;
         u32 PinnedLod() const noexcept { return m_PinnedLod; }
 
@@ -1294,9 +1310,9 @@ namespace VZ
         // ---- the altitude bias -------------------------------------------------
         //
         // In auto mode the ring stack starts at `BaseLodOffset()` levels above 0, decided by
-        // how far the camera is above the ground under it: 0 under 40 m, 1 under 90, 2 under
-        // 180, 3 above that. Two runs of the same camera always agree - the level is a
-        // function of the altitude, not of where the camera has been.
+        // how far the camera is above the ground under it: 0 under 20 m, then 1, 2, 3, 4 and
+        // 5 as it climbs past 45, 90, 160 and 280 m. Two runs of the same camera always
+        // agree - the level is a function of the altitude, not of where the camera has been.
         //
         // Pinned base levels ('1'..'4') replace it: the altitude is still measured and
         // reported, but the stack starts where the key says. So this is the offset *in

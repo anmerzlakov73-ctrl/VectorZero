@@ -535,7 +535,7 @@ namespace VZ
         u32 TerrainHiZCulledTriangleCount() const noexcept { return m_Terrain.HiZCulledTriangleCount(); }
 
         // How the altitude bias resolved this frame: the level the block under the camera is
-        // drawn at (0..3), and the two numbers it came from - the camera's height above the
+        // drawn at (0..5), and the two numbers it came from - the camera's height above the
         // ground under it, and that ground height. Printed as one line so "the camera is high
         // and the ground got cheaper" is readable in the trace next to the triangle count.
         u32 TerrainBaseLodOffset() const noexcept { return m_Terrain.BaseLodOffset(); }
