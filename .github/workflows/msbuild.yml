@@ -787,17 +787,17 @@ jobs:
         Write-Host "::notice::streamed world: $entityCount entities in $chunkCount chunks, camera in chunk ($($Matches[3]), $($Matches[4]))"
 
         # The same frame, from above. This view stands 144 m over the deep strait under it,
-        # which is two bands up, so the ring stack starts at LOD 2: the block under the
-        # camera is drawn at 2 m cells and the eight rings above it run 4..512 m, out to the
+        # which is three bands up, so the ring stack starts at LOD 3: the block under the
+        # camera is drawn at 4 m cells and the eight rings above it run 8..1024 m, out to the
         # 4 km border. Checked on the frame whose culling numbers are measured here, not only in
         # --terrain-lod-test, because the bias has to reach the draw list of a real camera to
         # be worth anything.
-        if ($trace.IndexOf('terrain: base LOD 2 - camera ') -lt 0) {
-          Write-Host "::error::the cube view's terrain did not shift two levels up for a camera 110 m above the field - the altitude bias never reached the frame. trace: $trace"
+        if ($trace.IndexOf('terrain: base LOD 3 - camera ') -lt 0) {
+          Write-Host "::error::the cube view's terrain did not shift three levels up for a camera 110 m above the field - the altitude bias never reached the frame. trace: $trace"
           exit 1
         }
-        if ($trace.IndexOf('- cells 200/400/800/1600/3200/6400/12800/25600/51200 cm, ') -lt 0) {
-          Write-Host "::error::the cube view's terrain is not drawn at 2/4/8/16/32/64/128/256/512 m cells. trace: $trace"
+        if ($trace.IndexOf('- cells 400/800/1600/3200/6400/12800/25600/51200/102400 cm, ') -lt 0) {
+          Write-Host "::error::the cube view's terrain is not drawn at 4/8/16/32/64/128/256/512/1024 m cells. trace: $trace"
           exit 1
         }
         $telemetryLine = [regex]::Match($trace, 'telemetry: VectorZero.*ms').Value
@@ -1364,7 +1364,7 @@ jobs:
         # Exact lines, not patterns: each one is a property, and a run that printed a
         # different number would be a run whose test no longer describes the clipmap.
         $expected = @(
-          'terrain-lod-test: clipmap - 9 rings of 64x64 cells around a 32 m block, cells 50 cm..128 m doubling per ring, base level 0..3 by altitude, each ring snapped to 2 of its own cells and its hole cut around the ring inside it, clipped to +-2048 m',
+          'terrain-lod-test: clipmap - 9 rings of 64x64 cells around a 32 m block, cells 50 cm..128 m doubling per ring, base level 0..5 by altitude, each ring snapped to 2 of its own cells and its hole cut around the ring inside it, clipped to +-2048 m',
           # Both extreme corners: the field cuts the outer rings hardest there, and those are
           # the rectangles whose clip rounds outward to a 128 m grid from a 1 m snap.
           'terrain-lod-test: centre - south-west corner, camera (-1904.0, -1904.0) snapped to (-1904.0, -1904.0), off by (0.0, 0.0) m, LOD 0 block covers the camera, level under it 0, 9 ring(s) on their own grid',
@@ -1394,13 +1394,13 @@ jobs:
           # Pin the base, keep the rings: 51 200 / 45 056 / 38 912 / 32 768 triangles, strictly
           # fewer at each step, and 'L' gives the base back to the altitude.
           'terrain-lod-test: pinned - base LOD 0..3 over one camera: 51200 / 45056 / 38912 / 32768 tris in 57 / 49 / 41 / 33 rect(s), the rings kept and restitched, and L restored auto at base 0',
-          # The altitude bias, on the same column as the launch view: 10, 60, 120 and 200 m
-          # above the ground are the four bands, and the stack gets *cheaper* with each one
-          # (51 008 -> 44 864 -> 38 720 -> 32 576 triangles) because the three finest rings
-          # fall inside the block and are clipped away. The test also tiles the field exactly
-          # once at every altitude and checks the seam bits, so the line is a claim about the
-          # rectangles, not about the count.
-          'terrain-lod-test: altitude - 10/60/120/200 m above the ground give base LOD 0/1/2/3, 51008/44864/38720/32576 tris in 58/50/42/34 rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground',
+          # The altitude bias, on the same column as the launch view: 10, 30, 60, 120, 200 and
+          # 300 m above the ground are the six bands, and the stack gets *cheaper* with each
+          # one (51 008 -> 44 864 -> 38 720 -> 32 576 -> 26 432 -> 20 288 triangles) because
+          # the finest rings fall inside the block and are clipped away. The test also tiles
+          # the field exactly once at every altitude and checks the seam bits, so the line is
+          # a claim about the rectangles, not about the count.
+          'terrain-lod-test: altitude - 10/30/60/120/200/300 m above the ground give base LOD 0/1/2/3/4/5, 51008/44864/38720/32576/26432/20288 tris in 58/50/42/34/26/18 rect(s), the field tiled exactly once with nothing finer than the block, the seam bits still on their own ring, a cheaper stack the higher the eye, and a pinned base 0 at 200 m still the nine rings of the ground',
           # The scale references: 64 sites of the 16 x 16 lattice are land above 2 m and under
           # a 0.34 slope, 48 of them trees with a 12..18 m trunk and a 4 m crown, 16 of them
           # 4 m blocks. A moved lattice, a dropped rule or a tree that shrank fails here, with

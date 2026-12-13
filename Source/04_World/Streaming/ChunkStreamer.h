@@ -89,6 +89,14 @@ namespace VZ
         // (two integer comparisons) while the camera stays inside one chunk.
         void Update(const Vec3d& cameraWorld) noexcept;
 
+        // Forgets the centred chunk, so the next Update() re-sources the 7x7 square
+        // around whatever position it is given - even when that position lands in the
+        // chunk the streamer believes it is already centred on. The unfreeze path needs
+        // this: while the culling camera is frozen the square is pinned to the anchor,
+        // and the frame the freeze is released has to reload around the live camera at
+        // once, not at the next boundary crossing the camera happens to make.
+        void InvalidateAnchor() noexcept { m_HasStreamed = false; }
+
         // Streams the square around an explicit chunk. Used by Update(), and by the
         // streaming test, which walks the grid without a camera.
         void StreamToChunk(i32 chunkX, i32 chunkZ) noexcept;

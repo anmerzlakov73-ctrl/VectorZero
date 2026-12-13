@@ -55,11 +55,16 @@
 // magnitude below the streamed world's indirect draws, and it buys ground that cannot be
 // corrupted by a stale buffer or a wrong stride.
 //
-// Clipping: the CPU has already clipped every rectangle to the field [-2048, +2048], so
-// there is no clamp here. Clamping in the shader would fold the parts of a ring that hang
-// over the edge onto the border line and leave the finer ring's collapsed edge beside the
-// coarser ring's edge - a crack along the field border. Clipping on the CPU keeps every
-// vertex on its own ring's grid: the clip rounds out to the rectangle's own cell size.
+// Clipping: the CPU has already clipped every rectangle to the field [-2048, +2048], and
+// the clip rounds out to the rectangle's own cell size - which leaves a vertex or two a
+// hair past the border, hanging over the edge of the map. VSMain clamps the final world
+// xz back onto +/-kHalfExtent after the morph, so every rim vertex lands exactly on the
+// border line whatever ring drew it: the perimeter is a clean edge from any angle outside
+// the field, instead of sub-pixel gaps between overhanging triangles and the clear colour
+// behind them. The clamp replaces nothing - the CPU clip is what keeps every vertex on its
+// own ring's grid - it only shaves the overhang the rounding left, and because the height
+// was sampled through the CLAMP sampler a vertex moved this way keeps the rim's own
+// height, so the two rings that meet on the border still agree to the texel.
 //
 // Winding: clockwise as seen from above, i.e. the right-hand-rule normal
 // (v1 - v0) x (v2 - v0) points up - the same rule the unit cube is proven against
@@ -102,6 +107,11 @@ static const uint kStitchPositiveZ = 1u;
 static const uint kStitchNegativeZ = 2u;
 static const uint kStitchPositiveX = 4u;
 static const uint kStitchNegativeX = 8u;
+
+// The field's half-extent in metres: TerrainPass::kHalfExtent, repeated here the same way
+// the height field's 4 096 m is - this shader cannot include the header, and the border
+// clamp below is only honest if both sides mean the same line.
+static const float kHalfExtent = 2048.0f;
 
 // b1: root CBV, written into the upload ring every frame. Only the matrix and the camera
 // are read here; the light is the pixel shader's business (see Terrain.ps.hlsl), and the
@@ -197,10 +207,11 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     // Grid space -> world metres. Cell 0 is the rectangle's minimum corner and cell
     // QuadsX/Z its maximum one, whatever the level: CellSize doubles as the ring doubles,
     // so a rectangle keeps the span the CPU clipped for it and only the spacing inside it
-    // changes. The CPU has already clipped to the field, so no clamp is needed here.
+    // changes. The CPU clip keeps this on the ring's grid; the border itself is clamped
+    // after the morph, below - which is why xz is not const: the clamp rewrites it.
     const float cellStep = g_Terrain.CellSize;
-    const float2 xz = float2(g_Terrain.OriginX, g_Terrain.OriginZ) +
-                      float2((float)cellX, (float)cellZ) * cellStep;
+    float2 xz = float2(g_Terrain.OriginX, g_Terrain.OriginZ) +
+                float2((float)cellX, (float)cellZ) * cellStep;
 
     float height = TerrainHeight(xz);
 
@@ -267,6 +278,14 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
 
         height = lerp(height, coarse, morph);
     }
+
+    // The CPU clip rounds out to the rectangle's own cell, so a vertex can sit past the
+    // field's border by up to one cell of its ring. Pull that last overhang back onto the
+    // border: every rim vertex lands on exactly +/-kHalfExtent, the perimeter is a clean
+    // line from outside the map, and no triangle hangs over it to open a sub-pixel gap
+    // onto the clear colour. The height was sampled through the CLAMP sampler, so a
+    // vertex moved this way keeps the rim's own height.
+    xz = clamp(xz, -kHalfExtent, kHalfExtent);
 
     // The one line that makes this camera-relative: the rectangle is expressed in
     // world metres, the matrix' eye is the origin, so the camera position is
