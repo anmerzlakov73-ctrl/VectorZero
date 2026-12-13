@@ -164,6 +164,17 @@ namespace VZ
         constexpr u32 kVerticesPerQuad = 6u;        // two triangles, no index buffer
         constexpr u32 kTrianglesPerQuad = 2u;       // A C B | B C D
 
+        // What one rectangle actually submits: the clipped surface plus one ring of
+        // skirt quads on every side - (QuadsX + 2) x (QuadsZ + 2) in all, the outer
+        // ring being the vertical curtain that hangs from the rectangle's own edge and
+        // closes a seam. VertexCount and the draw are counted with this; the trace's
+        // "quads" line keeps counting the surface alone, because that number describes
+        // the clipmap's structure rather than the draw's cost.
+        constexpr u32 DrawnQuads(u32 quadsX, u32 quadsZ) noexcept
+        {
+            return (quadsX + 2u) * (quadsZ + 2u);
+        }
+
         // The ring, in cells: the outer square is 64 cells across, the hole 32.
         constexpr u32 kRingCellsPerSide = 64u;
         constexpr u32 kRingHoleCells = 32u;
@@ -1019,8 +1030,9 @@ namespace VZ
         {
             u32 QuadsX = TerrainDetail::kRingCellsPerSide;                      // cells along X
             u32 QuadsZ = TerrainDetail::kRingCellsPerSide;                      // cells along Z
-            u32 VertexCount = 6u * TerrainDetail::kRingCellsPerSide *
-                              TerrainDetail::kRingCellsPerSide;                 // 6 * QuadsX * QuadsZ
+            u32 VertexCount = TerrainDetail::DrawnQuads(TerrainDetail::kRingCellsPerSide,
+                                                         TerrainDetail::kRingCellsPerSide) *
+                              TerrainDetail::kVerticesPerQuad;                  // (Q + 2)^2 * 6, skirt in
             u32 FillMode = 0u;                                                  // 0 solid, 1 wireframe
             f32 CellSize = TerrainDetail::kFinestCellMetres;                    // 0.5 m .. 1024 m
             f32 OriginX = 0.0f;                                                 // world metres of MinX/MinZ
@@ -1607,10 +1619,69 @@ namespace VZ
         {
             return (WindingNormalY(0u, 1u, 2u) > 0.0f) && (WindingNormalY(3u, 4u, 5u) > 0.0f);
         }
+
+        // The skirt quads reuse the ground's corner order with one grid column hanging
+        // below the other, so their winding is NOT the ground's: each of the four
+        // curtains has to come out front-facing from outside its rectangle, or
+        // CULL_MODE_BACK would eat the very sliver it is there to cover. The proof
+        // builds all eight skirt triangles in cell units - the ground column of the
+        // quad at y = 0, the dropped one at y = -1 - and checks the outward component
+        // of (v1 - v0) x (v2 - v0), the same way WindingNormalY checks +Y.
+        struct SkirtPoint
+        {
+            f32 X;
+            f32 Y;
+            f32 Z;
+        };
+
+        constexpr SkirtPoint SkirtCorner(u32 side, u32 corner) noexcept
+        {
+            const GridCorner g = CornerOffset(corner);
+            if (side < 2u)
+            {
+                // -X (side 0) and +X (side 1): the curtain lies in a plane of constant
+                // X, and on -X the FIRST grid offset of the quad is the dropped column
+                // while on +X it is the LAST - the skirt ring is the first quad on the
+                // negative side of an axis and the last on the positive one.
+                const bool dropped = (side == 0u) ? (g.X == 0.0f) : (g.X != 0.0f);
+                return SkirtPoint{ (side == 0u) ? 0.0f : 1.0f, dropped ? -1.0f : 0.0f, g.Z };
+            }
+            const bool dropped = (side == 2u) ? (g.Z == 0.0f) : (g.Z != 0.0f);
+            return SkirtPoint{ g.X, dropped ? -1.0f : 0.0f, (side == 2u) ? 0.0f : 1.0f };
+        }
+
+        constexpr bool SkirtFacesOut() noexcept
+        {
+            for (u32 side = 0u; side < 4u; ++side)
+            {
+                for (u32 triangle = 0u; triangle < 2u; ++triangle)
+                {
+                    const SkirtPoint a = SkirtCorner(side, triangle * 3u);
+                    const SkirtPoint b = SkirtCorner(side, triangle * 3u + 1u);
+                    const SkirtPoint c = SkirtCorner(side, triangle * 3u + 2u);
+                    const f32 nx = (b.Y - a.Y) * (c.Z - a.Z) - (b.Z - a.Z) * (c.Y - a.Y);
+                    const f32 nz = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+                    const f32 outward = (side == 0u) ? -nx
+                                       : (side == 1u) ? nx
+                                       : (side == 2u) ? -nz : nz;
+                    if (outward <= 0.0f) return false;
+                }
+            }
+            return true;
+        }
     }
 
     static_assert(TerrainDetail::WindingFacesUp(),
                   "the terrain quads must face +Y: D3D12_CULL_MODE_BACK with "
                   "FrontCounterClockwise = FALSE keeps a triangle whose right-hand-rule normal "
                   "points away from the viewer, and a rectangle that faces down is one culled away");
+
+    static_assert(TerrainDetail::SkirtFacesOut(),
+                  "the skirt curtains must face out of their rectangle: CULL_MODE_BACK keeps "
+                  "only the outward side, and a curtain facing into its own rectangle would "
+                  "be invisible from every position that needs it");
+
+    static_assert(TerrainDetail::DrawnQuads(TerrainDetail::kRingCellsPerSide,
+                                            TerrainDetail::kRingCellsPerSide) == (66u * 66u),
+                  "a full rectangle draws 66 x 66 quads: 64 x 64 of ground plus the skirt ring");
 }

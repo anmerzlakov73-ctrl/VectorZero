@@ -730,7 +730,7 @@ namespace
         for (VZ::u32 index = 0; index < terrain.RectCount(); ++index)
         {
             const VZ::TerrainPass::Rect& rect = terrain.GetRect(index);
-            if (rect.VertexCount != (6u * rect.QuadsX * rect.QuadsZ)) ++badVertices;
+            if (rect.VertexCount != (6u * (rect.QuadsX + 2u) * (rect.QuadsZ + 2u))) ++badVertices;
             const VZ::f32 maxX = rect.OriginX + (static_cast<VZ::f32>(rect.QuadsX) * rect.CellSize);
             const VZ::f32 maxZ = rect.OriginZ + (static_cast<VZ::f32>(rect.QuadsZ) * rect.CellSize);
             const VZ::f32 slack = rect.CellSize;
