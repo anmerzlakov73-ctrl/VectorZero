@@ -44,7 +44,7 @@
 // centre (Losasso & Hoppe). The neighbour snaps to one of our cells and we snap to two, so
 // the two centres are at most one cell apart and the hole is the same 32 x 32 square moved
 // by -1, 0 or +1 cell - which is why RingRect takes a hole offset and why the rectangle's
-// first cell (CellOffsetX/Z) has to be a root constant. Every ring's outer square is its
+// first cell (CellOffsetX/Z) travels as a root constant. Every ring's outer square is its
 // neighbour's inner square by construction, so the seam is still a fixed 2:1 edge rather
 // than a search: over the outer part of each ring the odd vertices fade from their exact
 // height onto the coarse ring's segments, measured from the *live camera*, and nothing else
@@ -376,8 +376,11 @@ namespace VZ
         // check for every one of the nine offsets.
         //
         // Cell origins are no longer all even: an offset hole moves a rectangle's origin by
-        // one cell, so the shader cannot take the parity of its local cell index as the
-        // parity of the ring's grid. That is why CellOffsetX/Z travel in the root constants.
+        // one cell, so a local cell index's parity says nothing about the ring's grid. The
+        // shader takes parity from the world position instead - round(world / cell), always
+        // an integer because every centre is clamped onto its own lattice (SnapToGrid) -
+        // while CellOffsetX/Z keep travelling in the root constants as the rectangle's
+        // ring-local origin.
         constexpr RectCells RingRect(u32 index, i32 holeOffsetX, i32 holeOffsetZ) noexcept
         {
             constexpr i32 kOuter = 32;      // kRingCellsPerSide / 2
@@ -503,13 +506,19 @@ namespace VZ
         }
 
         // One grid, one rule: round to the nearest multiple of `snap`, then keep the result
-        // inside the field. Both parts are exact in f32 for every snap the stack uses - the
-        // field is 4 096 m and the snaps are powers of two from 1 m to 512 m.
+        // inside the field - and on the grid. Clamping to +-kHalfExtent directly would park
+        // a centre at 2 048 m whether or not `snap` divides it, and a centre off its own
+        // lattice breaks two things at once: the world-aligned parity the vertex shader
+        // reads as round(world / cell) stops being an integer, and the hole of the ring
+        // around it stops landing exactly on the ring inside it. The largest multiple of
+        // `snap` inside the field is the honest clamp, and it is exact in f32 for every
+        // snap the stack uses - the field is 4 096 m and the snaps are powers of two.
         constexpr f32 SnapToGrid(f32 metres, f32 snap) noexcept
         {
             const f32 snapped = static_cast<f32>(RoundToInt(metres / snap)) * snap;
-            if (snapped < -kHalfExtent) return -kHalfExtent;
-            if (snapped > kHalfExtent) return kHalfExtent;
+            const f32 limit = static_cast<f32>(FloorToInt(kHalfExtent / snap)) * snap;
+            if (snapped < -limit) return -limit;
+            if (snapped > limit) return limit;
             return snapped;
         }
 
@@ -729,6 +738,10 @@ namespace VZ
         static_assert(SnapCentre(-2060.0f, 0u) == -kHalfExtent, "beyond the field the centre is clamped to it");
         static_assert(SnapCentre(-10000.0f, 0u) == -kHalfExtent, "the centre never leaves the field");
         static_assert(SnapCentre(10000.0f, 0u) == kHalfExtent, "the centre never leaves the field");
+        static_assert(SnapRingCentre(-10000.0f, 11u) == -kHalfExtent,
+                      "past the field the centre clamps onto the 2 048 m grid line");
+        static_assert(SnapRingCentre(-10000.0f, 13u) == 0.0f,
+                      "a snap wider than the field clamps to 0, still on its own lattice");
 
         // The morph ramps, from the camera: 14 cells short of the ring's outer edge is where
         // the fade begins, 2 cells short is where it is complete. In metres, the block fades
