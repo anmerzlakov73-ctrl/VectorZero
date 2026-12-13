@@ -25,11 +25,11 @@
 // does with the same bytes, so the camera the tests place 2 m above the ground and the
 // ground the GPU draws are the same surface.
 //
-// Geomorphing instead of stitching: a ring's outer square is the next ring's inner square,
-// so at every boundary this rectangle has twice as many vertices along the shared edge as
-// its coarser neighbour. The patch used to *snap* the odd ones onto the neighbour's
-// segments - correct, but a step: the ground changed shape along that line as the ring
-// moved, and that step is what popped while walking.
+// Geomorphing, with a hard stitch where the neighbour is coarser: a ring's outer square is
+// the next ring's inner square, so at every boundary this rectangle has twice as many
+// vertices along the shared edge as its coarser neighbour. The patch used to *snap* the odd
+// ones onto the neighbour's segments - correct, but a step: the ground changed shape along
+// that line as the ring moved, and that step is what popped while walking.
 //
 // Now the step is spread over a wide band near the ring's edge, and the band is measured
 // from the *live camera*: MorphStartMetres and MorphEndMetres are Chebyshev distances from
@@ -41,9 +41,18 @@
 // coarser grid would give it: the average of its two even neighbours along that axis, or
 // the average of the four diagonal ones when it is odd in both, which is exactly the
 // bilinear value of the parent quad. At the end of the ramp the blend is complete, so the
-// odd vertices sit on the coarse segments to the last bit - the seam is still exact where
-// it matters - and before it the ground is smooth. Nothing else in the mesh is stitched,
-// and the even vertices are never touched, so a ring boundary can no longer be found by
+// odd vertices sit on the coarse segments to the last bit - and before it the ground is
+// smooth.
+//
+// The ramp, though, is a claim about the camera staying inside its snap cell, and a claim
+// is not a seam: on a steep slope a factor short of one opens the join as a sub-pixel
+// black line. So wherever the CPU set a StitchMask bit - its own statement that the
+// neighbour across that edge is coarser, whatever the hole cut and the camera did - the
+// boundary line does not fade at all. An odd vertex on such an edge is forced to the
+// midpoint of its two even edge neighbours, an even one keeps its exact sample, and a
+// corner where two stitched edges meet is a node of the coarse grid either way: the join
+// is exact at every instant, on any slope. Nothing else in the mesh is stitched, and the
+// even vertices elsewhere are never touched, so a ring boundary can no longer be found by
 // looking for a crease.
 //
 //   vertexId -> quad = vertexId / 6, corner = vertexId % 6
@@ -237,24 +246,55 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     const float ramp = max(g_Terrain.MorphEndMetres - g_Terrain.MorphStartMetres, 1.0e-4f);
     const float morph = saturate((dist - g_Terrain.MorphStartMetres) / ramp);
 
-    if (morph > 0.0f)
-    {
-        // Parity is the *global* cell index - CellOffset + the rectangle's own cell - and
-        // not the local index: the cell the fade blends away is every second one of the
-        // *ring's* grid, and that grid starts at the ring's own centre. A hole that follows
-        // the parent ring moves a rectangle by one cell, and then the rectangle's local
-        // index 0 is an odd vertex of the ring. (The outer neighbour's centre is an even
-        // number of this ring's cells away - both snap to multiples of this ring's cell and
-        // the coarser snap is two of them - so the even vertices of this grid are exactly
-        // the vertices the coarser ring also has, which is what makes the blend land on its
-        // segments.)
-        // (int) and not static_cast: HLSL rejects the C++-style cast outright, and the file
-        // above already spells its float casts the C way for the same reason.
-        const int ringCellX = (int)cellX + g_Terrain.CellOffsetX;
-        const int ringCellZ = (int)cellZ + g_Terrain.CellOffsetZ;
-        const bool oddX = ((ringCellX & 1) != 0);
-        const bool oddZ = ((ringCellZ & 1) != 0);
+    // Parity is the *global* cell index - CellOffset + the rectangle's own cell - and
+    // not the local index: the cell the fade blends away is every second one of the
+    // *ring's* grid, and that grid starts at the ring's own centre. A hole that follows
+    // the parent ring moves a rectangle by one cell, and then the rectangle's local
+    // index 0 is an odd vertex of the ring. (The outer neighbour's centre is an even
+    // number of this ring's cells away - both snap to multiples of this ring's cell and
+    // the coarser snap is two of them - so the even vertices of this grid are exactly
+    // the vertices the coarser ring also has, which is what makes the blend land on its
+    // segments.)
+    // (int) and not static_cast: HLSL rejects the C++-style cast outright, and the file
+    // above already spells its float casts the C way for the same reason.
+    const int ringCellX = (int)cellX + g_Terrain.CellOffsetX;
+    const int ringCellZ = (int)cellZ + g_Terrain.CellOffsetZ;
+    const bool oddX = ((ringCellX & 1) != 0);
+    const bool oddZ = ((ringCellZ & 1) != 0);
 
+    // ---- the hard stitch on a coarser neighbour's edge ------------------------------
+    //
+    // A StitchMask bit means the rectangle across that edge is at the next coarser
+    // level: 1/2 for a +Z/-Z edge, 4/8 for +X/-X. On such an edge the odd vertex must
+    // sit exactly on the neighbour's segment - the midpoint of its two even neighbours
+    // along the edge - or the two rings disagree by a fraction of a cell of height and
+    // the background shows through as a black hairline, steepest where the slope is.
+    // The morph would take it there too, but only once its factor reaches one; this
+    // forces it, independent of the camera and of where the hole was cut.
+    //
+    // Along a +Z/-Z edge the neighbour's segment runs in X, so the average is over the
+    // X neighbours (+/- one CellSize); along +X/-X it runs in Z. An even vertex on the
+    // edge is a node of the coarse grid - both rings sample it identically - and a
+    // corner where two stitched edges meet is even in both axes and is left exactly as
+    // sampled, which is the coarse node the join has to agree on.
+    const uint stitch = g_Terrain.StitchMask;
+    const bool stitchedZ = ((cellZ == 0u) && ((stitch & kStitchNegativeZ) != 0u)) ||
+                           ((cellZ == quadsZ) && ((stitch & kStitchPositiveZ) != 0u));
+    const bool stitchedX = ((cellX == 0u) && ((stitch & kStitchNegativeX) != 0u)) ||
+                           ((cellX == quadsX) && ((stitch & kStitchPositiveX) != 0u));
+
+    if (stitchedZ && oddX)
+    {
+        height = 0.5f * (TerrainHeight(xz + float2(-cellStep, 0.0f)) +
+                         TerrainHeight(xz + float2(cellStep, 0.0f)));
+    }
+    else if (stitchedX && oddZ)
+    {
+        height = 0.5f * (TerrainHeight(xz + float2(0.0f, -cellStep)) +
+                         TerrainHeight(xz + float2(0.0f, cellStep)));
+    }
+    else if (!stitchedZ && !stitchedX && (morph > 0.0f))
+    {
         float coarse = height;
         if (oddX && oddZ)
         {
@@ -278,6 +318,8 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
 
         height = lerp(height, coarse, morph);
     }
+    // Anything left on a stitched edge is an even vertex: a node of the coarse grid,
+    // already exact, never touched.
 
     // The CPU clip rounds out to the rectangle's own cell, so a vertex can sit past the
     // field's border by up to one cell of its ring. Pull that last overhang back onto the
