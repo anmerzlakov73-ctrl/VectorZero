@@ -107,7 +107,8 @@ struct TerrainConstants
     float MorphStartMetres; // Chebyshev distance from the camera where the fade begins
     float MorphEndMetres;   // ...and where it is complete: two cells inside the ring's edge
     int   CellOffsetX;      // where the rectangle's first vertex sits in the ring's grid
-    int   CellOffsetZ;      // (the clip moves it, so it cannot be recovered from the origin)
+    int   CellOffsetZ;      // (the clip moves it; parity comes from the world xz now,
+                            // these keep the ring-local origin explicit)
 };
 
 // Mirrors TerrainDetail in TerrainPass.h. The name is the direction of the neighbour
@@ -246,21 +247,21 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     const float ramp = max(g_Terrain.MorphEndMetres - g_Terrain.MorphStartMetres, 1.0e-4f);
     const float morph = saturate((dist - g_Terrain.MorphStartMetres) / ramp);
 
-    // Parity is the *global* cell index - CellOffset + the rectangle's own cell - and
-    // not the local index: the cell the fade blends away is every second one of the
-    // *ring's* grid, and that grid starts at the ring's own centre. A hole that follows
-    // the parent ring moves a rectangle by one cell, and then the rectangle's local
-    // index 0 is an odd vertex of the ring. (The outer neighbour's centre is an even
-    // number of this ring's cells away - both snap to multiples of this ring's cell and
-    // the coarser snap is two of them - so the even vertices of this grid are exactly
-    // the vertices the coarser ring also has, which is what makes the blend land on its
-    // segments.)
+    // Parity comes from the *world* position, not from CellOffset + the local cell: the
+    // ring's lattice is world-aligned - every centre snaps to two of its own cells on a
+    // grid that runs from the world origin, and SnapToGrid puts even a clamped centre
+    // back onto that grid - so round(world / CellSize) is the vertex's cell index on the
+    // ring's grid, always an integer. Even is exactly what the coarser neighbour also
+    // has (its snap is two of this ring's cells, so both lattices coincide), which is
+    // what makes the blend land on its segments; odd is the midpoint of one of them.
+    // One rule that depends on neither CellOffset nor the hole's offset and holds on
+    // every rectangle of every ring, wherever the clip moved the rectangle's origin.
     // (int) and not static_cast: HLSL rejects the C++-style cast outright, and the file
     // above already spells its float casts the C way for the same reason.
-    const int ringCellX = (int)cellX + g_Terrain.CellOffsetX;
-    const int ringCellZ = (int)cellZ + g_Terrain.CellOffsetZ;
-    const bool oddX = ((ringCellX & 1) != 0);
-    const bool oddZ = ((ringCellZ & 1) != 0);
+    const int gridCellX = (int)round(xz.x / cellStep);
+    const int gridCellZ = (int)round(xz.y / cellStep);
+    const bool oddX = ((abs(gridCellX) & 1) != 0);
+    const bool oddZ = ((abs(gridCellZ) & 1) != 0);
 
     // ---- the hard stitch on a coarser neighbour's edge ------------------------------
     //
@@ -287,11 +288,18 @@ VsOutput VSMain(uint vertexId : SV_VertexID)
     {
         height = 0.5f * (TerrainHeight(xz + float2(-cellStep, 0.0f)) +
                          TerrainHeight(xz + float2(cellStep, 0.0f)));
+        // Conservative margin: the coarse ring rasterises its edge as the straight line
+        // between its two nodes, and float rounding on a steep slope can put this average
+        // a hair above that line - enough to open a sub-pixel sliver of background. Five
+        // centimetres below the line can only ever make the surfaces overlap, never gap,
+        // and at any distance a seam is seen from it is well under a pixel.
+        height -= 0.05f;
     }
     else if (stitchedX && oddZ)
     {
         height = 0.5f * (TerrainHeight(xz + float2(0.0f, -cellStep)) +
                          TerrainHeight(xz + float2(0.0f, cellStep)));
+        height -= 0.05f;
     }
     else if (!stitchedZ && !stitchedX && (morph > 0.0f))
     {
