@@ -831,6 +831,15 @@ namespace VZ
 
         f32  m_PrevViewProjection[16] = {};          // the matrix the pyramid was built with
 
+        // The eye that frame was recorded with - the one m_PrevViewProjection and
+        // the pyramid were built under. CameraDelta for phase 1 is this frame's
+        // eye minus this member, and both are stored under the same end-of-frame
+        // gate as the matrix, so the delta always spans exactly the frame all
+        // three describe. A delta measured against any other eye would reproject
+        // with the wrong frame's parallax - which is the bug this pair exists to
+        // make impossible.
+        Vec3d m_PrevCullEye = {};
+
         // The cull camera's position, in world metres. The streaming world is pinned
         // here while a freeze lasts, so the instance array the frozen index lists point
         // into keeps the same objects in the same order.

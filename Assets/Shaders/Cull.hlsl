@@ -23,6 +23,12 @@
 //   current matrix would compare a point against a projection it was never
 //   rendered under, and objects would disappear at the screen edges.
 //
+//   the point itself also has to be in frame N-1's *space*: centres arrive
+//   camera-relative, rebased to frame N's eye every frame, so phase 1 adds
+//   g_Cull.CameraDelta (eye N minus eye N-1, world metres) before the previous
+//   matrix sees them. Without that correction any translation between the frames
+//   slides the reprojection sideways and the pyramid rejects what is on screen.
+//
 //   phase 2 sees the pyramid built from frame N's own depth, so it uses frame N's
 //   matrix. Both are passed in one constant buffer (CullFrameConstants).
 //
@@ -87,7 +93,9 @@ struct DrawArguments
 };
 
 // b0: 32-bit root constants (see CullPipeline::CullConstants).
-//   6 planes * 4 floats = 24 DWORDs, plus eight scalars.
+//   6 planes * 4 floats = 24 DWORDs, eight scalars, the three-float camera
+//   delta and a pad DWORD: 36 in total - a multiple of 16, so neither side can
+//   round the block differently from the other.
 struct CullConstants
 {
     float4 FrustumPlanes[6];    // xyz = inward normal, w = distance
@@ -99,6 +107,12 @@ struct CullConstants
     uint   Flags;               // bit 0: occlusion culling enabled
     uint   Reserved0;
     uint   Reserved1;
+    // eye(this frame) - eye(the frame the pyramid was built with), world metres.
+    // Phase 1 adds it to a camera-relative centre before the previous matrix
+    // sees it; see the header's two-matrices note. float3: twelve bytes at
+    // DWORDs 32..34, then the pad that ends the block at a 16-byte boundary.
+    float3 CameraDelta;
+    float  Reserved2;
 };
 
 static const uint kFlagOcclusion = 1u;
@@ -320,9 +334,19 @@ void CullPhase1(uint3 threadId : SV_DispatchThreadID)
 
         if (frustumPassed && occlusionEnabled)
         {
+            // The centre is relative to this frame's eye; the pyramid and the
+            // previous matrix belong to the frame they were built in. Adding the
+            // eye delta carries the centre back across the camera's motion, which
+            // is what makes "the same point, one frame earlier" exact for static
+            // geometry. The frustum test above keeps the current-space centre:
+            // those planes are this frame's, and the delta is a previous-frame
+            // quantity - mixing them is how a correct correction turns into a
+            // new bug.
+            const float3 centreInPrevFrame = object.Center + g_Cull.CameraDelta;
+
             float farthest = -1.0f;
             float nearest = -1.0f;
-            occluded = OccludedByHiZ(object.Center, radius, g_Frame.PrevViewProjection,
+            occluded = OccludedByHiZ(centreInPrevFrame, radius, g_Frame.PrevViewProjection,
                                      farthest, nearest);
 
             farRect = farthest >= 0.99999f;

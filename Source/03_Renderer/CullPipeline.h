@@ -10,9 +10,15 @@
 // Phase 1 (CullPhase1) tests every object's bounding sphere against the six frustum
 // planes and then, with the *previous* frame's depth pyramid and the previous
 // frame's view-projection, decides which survivors are hidden behind geometry that
-// is already on screen. Survivors go to the phase-1 visible list, provably hidden
-// ones to a candidate list. BuildArgumentsPhase1 turns that count into
-// D3D12_DRAW_ARGUMENTS, which the renderer hands straight to ExecuteIndirect.
+// is already on screen. Every centre arrives relative to *this* frame's eye -
+// camera-relative rendering rebases the object array every frame - so phase 1
+// first carries it back across the camera's motion with the CameraDelta root
+// constant (this frame's eye minus the eye of the frame the pyramid was built
+// under); without that correction a moving camera slides the reprojection
+// sideways and the pyramid rejects objects that are on screen. Survivors go to
+// the phase-1 visible list, provably hidden ones to a candidate list.
+// BuildArgumentsPhase1 turns that count into D3D12_DRAW_ARGUMENTS, which the
+// renderer hands straight to ExecuteIndirect.
 //
 // Phase 2 (CullPhase2) re-tests *only the candidates* against the pyramid rebuilt
 // from this frame's own depth with this frame's matrix. Whatever opened up is
@@ -53,7 +59,7 @@ namespace VZ
     using usize = std::size_t;
 
     // b0 of the culling pass. Mirrored by CullConstants in Cull.hlsl; the
-    // static_assert pins the size to the 32 DWORDs the root signature exposes.
+    // static_assert pins the size to the 36 DWORDs the root signature exposes.
     struct CullConstants
     {
         f32 Planes[24];              // six frustum planes: xyz = inward normal, w = distance
@@ -65,6 +71,15 @@ namespace VZ
         u32 Flags = 0;               // bit 0: occlusion culling enabled
         u32 Reserved0 = 0;
         u32 Reserved1 = 0;
+        // eye(this frame) - eye(the frame the pyramid was built with), world
+        // metres, narrowed to f32 once on the CPU. Phase 1 adds this to a
+        // camera-relative centre before the previous matrix sees it; both eyes
+        // are stored under one gate, so the delta always spans exactly the frame
+        // the pyramid and m_PrevViewProjection describe.
+        f32 CameraDelta[3] = {};
+        // Pads the block to 144 bytes: the root signature exposes 36 DWORDs, and
+        // a multiple of 16 is the size neither side can round away.
+        f32 Reserved2 = 0;
     };
 
     // b1 of the culling pass: the two matrices and the pyramid's shape. A root CBV
@@ -133,7 +148,7 @@ namespace VZ
         // Two dispatches per phase: the cull itself, then the argument builder.
         static constexpr u32 kDispatchCount = 4;
 
-        static constexpr u32 kRootConstantCount = 32;
+        static constexpr u32 kRootConstantCount = 36;
 
         // 1 KiB: the failure text carries the HRESULT, the blob's shader model, the
         // device's shader model and, in a debug build, the debug layer's words.
@@ -248,7 +263,9 @@ namespace VZ
     };
 
     static_assert(sizeof(CullConstants) == (CullPipeline::kRootConstantCount * 4u),
-                  "CullConstants must be exactly the 32 DWORDs the root signature exposes");
+                  "CullConstants must be exactly the 36 DWORDs the root signature exposes");
+    static_assert(offsetof(CullConstants, CameraDelta) == 128u,
+                  "CameraDelta sits after six float4 planes and eight scalars: DWORD 32");
     static_assert((sizeof(CullFrameConstants) % 16u) == 0u,
                   "CullFrameConstants is a constant buffer: its size must be a multiple of 16");
 }
