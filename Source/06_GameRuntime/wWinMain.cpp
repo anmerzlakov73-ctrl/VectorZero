@@ -3480,9 +3480,9 @@ int WINAPI wWinMain(
             AppendUnsigned(coverage, 224, coverageLength, options.SmokeFrameCount);
             AppendText(coverage, 224, coverageLength, L", rebaseline ");
             AppendAscii(coverage, 224, coverageLength, rebaselineThisFrame ? "yes" : "no");
-            AppendText(coverage, 224, coverageLength, ", left reference ");
+            AppendText(coverage, 224, coverageLength, L", left reference ");
             AppendAscii(coverage, 224, coverageLength, cameraLeftReference ? "yes" : "no");
-            AppendText(coverage, 224, coverageLength, ", yaw delta ");
+            AppendText(coverage, 224, coverageLength, L", yaw delta ");
             AppendFixed2(coverage, 224, coverageLength, yawDelta);
             VZ::StartupTrace::Write(coverage);
             VZ::StartupTrace::Write(L"\n");
