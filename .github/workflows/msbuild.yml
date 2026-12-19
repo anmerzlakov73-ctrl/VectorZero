@@ -900,7 +900,18 @@ jobs:
         }
 
         if ($code -ne 0) {
-          Write-Host "::error::--frames 240 exited with code $code. trace: $trace"
+          # The trace is far longer than one annotation carries (they cut at 4096
+          # characters, which lands in the middle of startup and hides the very
+          # line that names the failure). Emit the tail in slices first, the same
+          # way the smoke step does, so the diagnosis survives the truncation.
+          $slice = 3000
+          $tail = $trace
+          if ($tail.Length -gt ($slice * 3)) { $tail = $tail.Substring($tail.Length - ($slice * 3)) }
+          for ($offset = $tail.Length; $offset -gt 0; $offset -= $slice) {
+            $start = [Math]::Max(0, $offset - $slice)
+            Write-Host "::notice::--frames240 trace [tail $start..$offset]: $($tail.Substring($start, $offset - $start))"
+          }
+          Write-Host "::error::--frames 240 exited with code $code (43 = Present failed, the trace tail names the call and its HRESULT; 48 = device removed)."
           exit 1
         }
 
