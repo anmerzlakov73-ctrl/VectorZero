@@ -3466,6 +3466,28 @@ int WINAPI wWinMain(
         const bool captureThisFrame = options.SmokeTest &&
                                       ((framesPresented == 0u) || rebaselineThisFrame);
 
+        // The last frames of an automated run say out loud which way the coverage
+        // reference is going: a turning run must re-capture it at the final pose,
+        // and this line is how a run that did not (or did) is told apart in the
+        // trace without a debugger.
+        if (options.SmokeTest && ((framesPresented + 2u) >= options.SmokeFrameCount))
+        {
+            wchar_t coverage[224] = {};
+            VZ::u32 coverageLength = 0;
+            AppendText(coverage, 224, coverageLength, L"coverage: frame ");
+            AppendUnsigned(coverage, 224, coverageLength, framesPresented);
+            AppendText(coverage, 224, coverageLength, L" of ");
+            AppendUnsigned(coverage, 224, coverageLength, options.SmokeFrameCount);
+            AppendText(coverage, 224, coverageLength, L", rebaseline ");
+            AppendAscii(coverage, 224, coverageLength, rebaselineThisFrame ? "yes" : "no");
+            AppendText(coverage, 224, coverageLength, ", left reference ");
+            AppendAscii(coverage, 224, coverageLength, cameraLeftReference ? "yes" : "no");
+            AppendText(coverage, 224, coverageLength, ", yaw delta ");
+            AppendFixed2(coverage, 224, coverageLength, yawDelta);
+            VZ::StartupTrace::Write(coverage);
+            VZ::StartupTrace::Write(L"\n");
+        }
+
         // Also ask for the numbers on the very last frame of a long run: the scene
         // disappearing after a while is exactly what a first-frame-only check cannot
         // see, and a visible count of 0 on frame N is unambiguous.
