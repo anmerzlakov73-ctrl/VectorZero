@@ -3453,9 +3453,9 @@ int WINAPI wWinMain(
         // frame-one behaviour they were tuned on.
         const VZ::Vec3d eyeNow = camera.WorldPosition();
         const VZ::f32 yawDelta = camera.Yaw() - baselineYaw;
-        const VZ::f32 eyeDeltaX = eyeNow.x - baselineEye.x;
-        const VZ::f32 eyeDeltaY = eyeNow.y - baselineEye.y;
-        const VZ::f32 eyeDeltaZ = eyeNow.z - baselineEye.z;
+        const VZ::f64 eyeDeltaX = eyeNow.x - baselineEye.x;
+        const VZ::f64 eyeDeltaY = eyeNow.y - baselineEye.y;
+        const VZ::f64 eyeDeltaZ = eyeNow.z - baselineEye.z;
         const bool cameraLeftReference =
             ((yawDelta > 0.02f) || (-yawDelta > 0.02f)) ||
             (((eyeDeltaX * eyeDeltaX) + (eyeDeltaY * eyeDeltaY) +
