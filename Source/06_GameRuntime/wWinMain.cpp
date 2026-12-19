@@ -3460,9 +3460,19 @@ int WINAPI wWinMain(
             ((yawDelta > 0.02f) || (-yawDelta > 0.02f)) ||
             (((eyeDeltaX * eyeDeltaX) + (eyeDeltaY * eyeDeltaY) +
               (eyeDeltaZ * eyeDeltaZ)) > 1.0);
+        constexpr VZ::u32 kStatsTailFrames = 8u;
+        // Every frame of the tail that would compare against a reference the camera
+        // has long left re-captures that reference instead - except the final frame,
+        // which must be the one that compares. The pyramid and its matrix stay a
+        // consistent pair while occlusion is off (SceneRenderer gates both together),
+        // so phase 1 of the final frame tests against the last reference's depth and
+        // phase 2 re-checks its rejects against this frame's fresh pyramid: exactly
+        // the staleness the two-phase design exists to absorb.
         const bool rebaselineThisFrame =
             options.SmokeTest && !options.Freeze && (framesPresented > 0u) &&
-            (framesPresented + 2u == options.SmokeFrameCount) && cameraLeftReference;
+            (framesPresented + 1u < options.SmokeFrameCount) &&
+            ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount) &&
+            cameraLeftReference;
         const bool captureThisFrame = options.SmokeTest &&
                                       ((framesPresented == 0u) || rebaselineThisFrame);
 
@@ -3470,7 +3480,8 @@ int WINAPI wWinMain(
         // reference is going: a turning run must re-capture it at the final pose,
         // and this line is how a run that did not (or did) is told apart in the
         // trace without a debugger.
-        if (options.SmokeTest && ((framesPresented + 2u) >= options.SmokeFrameCount))
+        if (options.SmokeTest &&
+            ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount))
         {
             wchar_t coverage[224] = {};
             VZ::u32 coverageLength = 0;
@@ -3496,7 +3507,6 @@ int WINAPI wWinMain(
         // wall, nothing opened up, and "0 rescued" says nothing about whether the
         // second dispatch works. Eight frames of tail make the statistic stable
         // without turning every frame of a 240-frame run into a GPU stall.
-        constexpr VZ::u32 kStatsTailFrames = 8u;
         const bool lastSmokeFrame = options.SmokeTest &&
                                     ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount);
         // A frozen run asks for no readback. Everything its gate needs (how far the
