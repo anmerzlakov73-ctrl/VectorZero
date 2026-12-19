@@ -1308,6 +1308,7 @@ namespace VZ
         m_Arguments2State = D3D12_RESOURCE_STATE_COMMON;
         m_HiZState = D3D12_RESOURCE_STATE_COMMON;
         for (u32 index = 0; index < 16u; ++index) m_PrevViewProjection[index] = 0.0f;
+        m_PrevCullEye = Vec3d::Zero();
         m_SwapChain = nullptr;
         for (u32 slotIndex = 0; slotIndex < Rhi::UploadRingBuffer::kFramesInFlight; ++slotIndex)
         {
@@ -1694,10 +1695,40 @@ namespace VZ
         CullFrameConstants* cullFrame = static_cast<CullFrameConstants*>(cullAllocation.Cpu);
 
         // The two-phase history belongs to the *cull* camera, and it is only honest
-        // while that camera has not moved: a freeze that just ended leaves a pyramid
-        // and a "previous" matrix of a different view behind, so the first live frame
-        // runs without the occlusion test and rebuilds both.
-        const bool historyValid = m_HasCullResults && !m_CullHistoryDirty;
+        // while the pyramid, the "previous" matrix and the eye that built them still
+        // describe one frame: a freeze that just ended leaves all three behind, and
+        // a teleport throws them further out than any delta can describe - so in
+        // both cases the first live frame runs without the occlusion test and
+        // rebuilds all three.
+        //
+        // The delta is what makes the honest case work at all. Object centres reach
+        // the GPU relative to *this* frame's eye - camera-relative rendering
+        // rebases them every frame - while phase 1 reprojects them with the
+        // previous matrix. eyeNow - m_PrevCullEye, subtracted in double and
+        // narrowed to f32 once, is the correction the shader adds back before the
+        // previous matrix sees a centre: without it, any translation between the
+        // frames slides the reprojection sideways and the pyramid rejects objects
+        // that are on screen, which is exactly how fast flight made cubes vanish.
+        // Both members are stored together under one gate at the end of the frame,
+        // so the delta always spans exactly the frame the pyramid was built in.
+        const Vec3d& eyeNow = camera.WorldPosition();
+        const f64 eyeDeltaX = eyeNow.x - m_PrevCullEye.x;
+        const f64 eyeDeltaY = eyeNow.y - m_PrevCullEye.y;
+        const f64 eyeDeltaZ = eyeNow.z - m_PrevCullEye.z;
+
+        // A jump larger than 50 m in one frame is a teleport, not flight: the
+        // pyramid is a picture of somewhere else entirely, and no delta repairs
+        // that. One frame frustum-only, then a fresh pyramid - the same recovery
+        // an unfreeze gets. Measured only while not frozen: a freeze keeps its
+        // history by definition, and the render camera flying fifty metres past
+        // the anchor during a freeze must not invalidate the very decision the
+        // freeze exists to keep.
+        constexpr f64 kCullJumpMetres = 50.0;
+        const f64 eyeDeltaLengthSq = (eyeDeltaX * eyeDeltaX) + (eyeDeltaY * eyeDeltaY) +
+                                     (eyeDeltaZ * eyeDeltaZ);
+        const bool cameraJumped = !m_CullFrozen &&
+                                  (eyeDeltaLengthSq > (kCullJumpMetres * kCullJumpMetres));
+        const bool historyValid = m_HasCullResults && !m_CullHistoryDirty && !cameraJumped;
         bool frozen = m_CullFrozen && historyValid;
 
         // A NaN anywhere in the matrix turns every "inside the frustum" test false
@@ -2071,6 +2102,14 @@ namespace VZ
             cull.Flags = occlusionActive ? kCullFlagOcclusion : 0u;
             m_LastCullFlags = cull.Flags;
 
+            // The eye delta computed for historyValid above, narrowed once and
+            // shipped in root constants: phase 1 needs it on every thread, every
+            // frame, and the shader has no way to derive it - the eye history
+            // lives on this side of the fence.
+            cull.CameraDelta[0] = static_cast<f32>(eyeDeltaX);
+            cull.CameraDelta[1] = static_cast<f32>(eyeDeltaY);
+            cull.CameraDelta[2] = static_cast<f32>(eyeDeltaZ);
+
             m_CullPipeline.Bind(commandList, cull, cullAllocation.Gpu,
                                 m_Bindless.GpuHandleFor(m_HiZ.SrvSlot()),
                                 objects.Gpu,
@@ -2401,6 +2440,12 @@ namespace VZ
         if (!frozen && m_OcclusionEnabled)
         {
             for (u32 index = 0; index < 16u; ++index) m_PrevViewProjection[index] = viewProjection.m[index];
+            // The same gate as the matrix - and as the pyramid rebuild further
+            // up - so the delta phase 1 adds next frame spans exactly the frame
+            // all three describe. One gate, one frame, one pairing: this is the
+            // invariant the CameraDelta correction leans on, and updating the eye
+            // anywhere else would quietly break it.
+            m_PrevCullEye = camera.WorldPosition();
         }
 
         m_HasCullResults = true;
