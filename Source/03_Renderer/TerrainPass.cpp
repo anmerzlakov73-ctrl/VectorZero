@@ -75,23 +75,14 @@ namespace VZ
             s_HeightMax = maximum;
         }
 
-        // The archipelago, sampled onto the grid in the header's orientation: row 0 at
-        // z = -2048, x fastest. Same loop, same numbers as the cooker's fallback, so a
-        // runtime with no cooked assets draws the ground a cooked run would have drawn -
-        // and it is the same inline generator, not a second copy of it.
+        // The archipelago, filled the way the cooker fills it: the same inline pipeline
+        // - base profile, macro-masked massifs, water and slumping - over the same grid
+        // in the header's orientation, so a runtime with no cooked assets draws the
+        // ground a cooked run would have drawn, erosion and all, and it is the same
+        // function, not a second copy of it.
         void FillBaseField() noexcept
         {
-            for (u32 row = 0u; row < kHeightSide; ++row)
-            {
-                const f32 z = -HeightField::kHalfMetres +
-                              ((static_cast<f32>(row) + 0.5f) * HeightField::kTexelMetres);
-                for (u32 column = 0u; column < kHeightSide; ++column)
-                {
-                    const f32 x = -HeightField::kHalfMetres +
-                                  ((static_cast<f32>(column) + 0.5f) * HeightField::kTexelMetres);
-                    s_Heights[(row * kHeightSide) + column] = HeightField::ArchipelagoMetres(x, z);
-                }
-            }
+            HeightField::FillArchipelago(s_Heights);
 
             s_HeightsFromFile = false;
             s_HeightsReady = true;

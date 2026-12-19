@@ -1405,7 +1405,7 @@ jobs:
           # a 0.34 slope, 48 of them trees with a 12..18 m trunk and a 4 m crown, 16 of them
           # 4 m blocks. A moved lattice, a dropped rule or a tree that shrank fails here, with
           # no device.
-          'terrain-lod-test: landmarks - 60 scale reference(s) on land above 2 m and under a 0.34 slope: 47 tree(s) of 12.0..18.0 m with 4 m crowns and 13 block(s) of 4 m, the steepest site 0.3, and B toggles them',
+          'terrain-lod-test: landmarks - 60 scale reference(s) on land above 2 m and under a 0.34 slope: 46 tree(s) of 12.0..18.0 m with 4 m crowns and 14 block(s) of 4 m, the steepest site 0.3, and B toggles them',
           # The frustum cull, from one eye and three views: the launch's own (yaw 0, three
           # degrees down - 21 of 58 rectangles behind it), the diagonal (yaw 45, seven
           # degrees down - 35 of 58), and that diagonal turned 180 degrees (36 of 58, the
@@ -1413,7 +1413,7 @@ jobs:
           # stands on). The three views together test 7 804 points of the ground for holes -
           # a point inside the frustum that sat in a culled rectangle - and find none,
           # which is what the min/max height grid and the conservative box test are for.
-          'terrain-lod-test: cull - 58 rect(s), 50624 tris: launch view (yaw 0) culls 21 rect(s) and 13696 tris, drawing 37; diagonal (yaw 45) culls 35 and 24416 tris, and 180 degrees from it 36 and 24992 tris, drawing 23 then 22 rect(s); 1 rect(s) drawn both ways; 0 hole(s) in 7804 visible probe(s)',
+          'terrain-lod-test: cull - 58 rect(s), 50624 tris: launch view (yaw 0) culls 21 rect(s) and 13696 tris, drawing 37; diagonal (yaw 45) culls 35 and 24416 tris, and 180 degrees from it 36 and 24992 tris, drawing 23 then 22 rect(s); 1 rect(s) drawn both ways; 0 hole(s) in 7825 visible probe(s)',
           'terrain-lod-test:   36778888 66778888 77778888 77778888 88888888 88888888 88888888 88888888',
           'terrain-lod-test:   88888888 88888888 88888888 88888888 88887777 88887777 88887766 88887763',
           'terrain-lod-test: passed'

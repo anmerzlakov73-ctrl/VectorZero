@@ -784,10 +784,11 @@ namespace
     //   heightmap.r16   2048*2048 unsigned 16-bit samples, 0..65535 spanning -32..+32 m
     //   heightmap.raw   the same samples under the name tools usually give them
     //
-    // and the archipelago (HeightField::ArchipelagoMetres) when none of them is there: the
+    // and the archipelago (HeightField::FillArchipelago) when none of them is there: the
     // deterministic 4 km tropical world the terrain is drawn in - four macro islands of
-    // 1-2 km, islets, terraced plateaus, ridged volcanic centres, lagoons and straits. The
-    // generator is one inline function of (x, z) in the shared header, so the runtime's
+    // 1-2 km whose mountain massifs follow the width of the land, islets capped at their
+    // 15-50 m hills, lagoons and straits, carved by simulated water and slumped to the
+    // angle of repose. The whole pipeline is inline in the shared header, so the runtime's
     // fallback and this bake cannot disagree about the shape of the ground.
     //
     // A source file that exists with the wrong size is a *failure*, not a fallback. A
@@ -888,16 +889,9 @@ namespace
 
         if (!found)
         {
-            // The base field, sampled onto the grid in the header's orientation.
-            for (u32 row = 0; row < kSide; ++row)
-            {
-                const f32 z = -kHalfMetres + ((static_cast<f32>(row) + 0.5f) * kTexelMetres);
-                for (u32 column = 0; column < kSide; ++column)
-                {
-                    const f32 x = -kHalfMetres + ((static_cast<f32>(column) + 0.5f) * kTexelMetres);
-                    heights[(row * kSide) + column] = ArchipelagoMetres(x, z);
-                }
-            }
+            // The generator, whole: base profile, macro-masked massifs, hydraulic and
+            // thermal erosion, onto the grid in the header's orientation.
+            FillArchipelago(heights);
         }
 
         f32 minMetres = heights[0];
