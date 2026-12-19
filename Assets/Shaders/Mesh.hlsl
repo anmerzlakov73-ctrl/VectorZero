@@ -43,10 +43,11 @@ float ObjectScale(GpuObject object)
 // The bounding sphere of a scaled unit cube. sqrt(3) with a hair of slack: the
 // radius only ever makes a rejection *harder*, and the packed scale is quantised
 // to about a millimetre, so the derived radius must never come out smaller than
-// the one the CPU used to compute.
+// the one the CPU used to compute. The 1.15 margin over the half-diagonal is the
+// agreed value - every mirror of this formula carries it, bit for bit.
 float ObjectRadius(GpuObject object)
 {
-    return ObjectScale(object) * 1.7320513f;
+    return ObjectScale(object) * 1.9918584f;
 }
 
 float3 ObjectColor(GpuObject object)

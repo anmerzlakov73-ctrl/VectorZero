@@ -5,7 +5,7 @@
 //      is patched, the moved entity keeps its identity, the store keeps no holes.
 //   2. Handles are generational: a recycled slot never resurrects an old handle.
 //   3. The chunk grid has no seam (floor division) and the streaming square is
-//      exactly 7x7 with the entity budget the design promises.
+//      exactly 9x9 with the entity budget the design promises.
 //   4. Streaming is deterministic without global state: the same chunk streams to
 //      the same checksum, and so does a second, independent world.
 //   5. Unloading removes exactly the entities of the chunks that left, and the
@@ -285,9 +285,10 @@ namespace
                     streamerA->ActiveChunkCount(), firstCount, streamerA->LastStreamMilliseconds(),
                     static_cast<unsigned long long>(worldA->Checksum()));
 
-        Check(streamerA->ActiveChunkCount() == ChunkStreamer::kChunkSlots, "the active zone is 7x7 = 49 chunks");
+        Check(streamerA->ActiveChunkCount() == ChunkStreamer::kChunkSlots, "the active zone is 9x9 = 81 chunks");
         Check(streamerA->EntitiesInActiveChunks() == firstCount, "every live entity belongs to an active chunk");
-        Check(firstCount >= 49u * ChunkStreamer::kMinEntitiesPerChunk, "at least 200 entities per chunk");
+        Check(firstCount >= ChunkStreamer::kChunkSlots * ChunkStreamer::kMinEntitiesPerChunk,
+              "at least 200 entities per chunk");
         Check(firstCount <= ChunkStreamer::kMaxEntities, "at most 400 entities per chunk");
         Check(firstCount <= WorldStorage::kMaxEntities, "the square fits the entity store");
         Check(streamerA->DroppedEntities() == 0u, "no entity was dropped by the per-chunk budget");
@@ -308,7 +309,7 @@ namespace
                 break;
             }
         }
-        Check(slotsValid, "every entity's chunk slot is active and inside the 7x7 square");
+        Check(slotsValid, "every entity's chunk slot is active and inside the 9x9 square");
 
         // The steady state must be free: same chunk twice, no work, identical world.
         const u64 checksumAtOrigin = worldA->Checksum();
@@ -322,14 +323,14 @@ namespace
                     streamerA->ActiveChunkCount(), worldA->Count(),
                     static_cast<unsigned long long>(checksumElsewhere));
 
-        Check(streamerA->ActiveChunkCount() == ChunkStreamer::kChunkSlots, "the square is still 49 chunks");
+        Check(streamerA->ActiveChunkCount() == ChunkStreamer::kChunkSlots, "the square is still 81 chunks");
         Check(worldA->Count() == streamerA->EntitiesInActiveChunks(),
               "nothing from the old square survived the move");
         Check(checksumElsewhere != checksumAtOrigin, "a different region is a different world");
         Check(streamerA->ChunksLoaded() == 2u * ChunkStreamer::kChunkSlots,
-              "the move loaded exactly 49 new chunks");
+              "the move loaded exactly 81 new chunks");
         Check(streamerA->ChunksUnloaded() == ChunkStreamer::kChunkSlots,
-              "the move unloaded exactly the 49 chunks that left");
+              "the move unloaded exactly the 81 chunks that left");
 
         // Return: bit-identical, which is the determinism promise.
         streamerA->StreamToChunk(0, 0);
@@ -361,7 +362,7 @@ namespace
                     static_cast<unsigned long long>(worldA->Checksum()));
         Check(worldA->Checksum() == checksumBeforeWalk, "32 chunk crossings reproduce the same world");
         Check(worldA->Count() == countBeforeWalk, "and the same entity count");
-        Check(streamerA->ActiveChunkCount() == ChunkStreamer::kChunkSlots, "and the same 49 chunks");
+        Check(streamerA->ActiveChunkCount() == ChunkStreamer::kChunkSlots, "and the same 81 chunks");
         Check(worldA->IsConsistent(), "and a packed store");
 
         // A second, independent world with the same seed must agree: no global state.
@@ -431,8 +432,8 @@ namespace
         Check(std::fabs(decodedScale - 2.0f) <= (0.5f * (64.0f / 65535.0f)),
               "the scale survives the UNORM16 packing to within half a step");
         // The record no longer stores the radius; both sides derive it from the decoded
-        // scale, and the GPU's constant carries a hair of slack on purpose, so the two
-        // agree to well under a micrometre per metre of half-extent.
+        // scale with the same constant (half-diagonal x 1.15), so the two agree to
+        // well under a micrometre per metre of half-extent - bit for bit, in fact.
         Check(std::fabs(instances[0].Radius() - RenderExtraction::RadiusFor(decodedScale)) < 1.0e-5f,
               "the radius is the half-diagonal of the scaled cube, derived from the decoded scale");
         Check(instances[0].Radius() >= RenderExtraction::RadiusFor(decodedScale),

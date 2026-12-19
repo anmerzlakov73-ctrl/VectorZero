@@ -63,7 +63,9 @@
 // f32 (the double subtraction already happened on the CPU, which is the whole
 // point of camera-relative rendering); the scale is UNORM16 over [0, 64] m and the
 // colour is RGB565, packed into one word. The bounding radius is *derived* - it is
-// sqrt(3) times the scale, so storing it was eight redundant bytes per object.
+// sqrt(3) * 1.15 times the scale (half the space diagonal, plus the margin the
+// edge-of-screen sphere test leans on), so storing it was eight redundant bytes
+// per object.
 struct GpuObject
 {
     float3 Center;      // camera-relative position, metres
@@ -78,10 +80,13 @@ float ObjectScale(GpuObject object)
 }
 
 // Never smaller than the radius the CPU used (RenderExtraction::RadiusFor), because
-// a smaller radius would reject an object that is still on screen.
+// a smaller radius would reject an object that is still on screen. The margin over
+// the bare half-diagonal is what keeps the screen-edge footprint honest - see the
+// straddle guard in OccludedByHiZ - so the constant is shared, bit for bit, by
+// every mirror of this formula on both sides of the fence.
 float ObjectRadius(GpuObject object)
 {
-    return ObjectScale(object) * 1.7320513f;
+    return ObjectScale(object) * 1.9918584f;
 }
 
 struct DrawArguments
@@ -248,6 +253,18 @@ bool OccludedByHiZ(float3 center, float radius, float4x4 viewProjection,
     if ((maxNdc.x < -1.0f) || (minNdc.x > 1.0f) || (maxNdc.y < -1.0f) || (minNdc.y > 1.0f))
     {
         return false;                                     // off screen: not ours to cull
+    }
+
+    // Straddling any edge: skip the pyramid test entirely. The footprint below is
+    // folded into [0, 1], so an object that crosses the border would have its
+    // off-screen half clamped onto the screen edge - the corner taps then read the
+    // border texels (a near wall hugging the edge, duplicated outward by the clamp)
+    // and can reject an object that is right there on screen. The pyramid simply
+    // does not describe what is outside the frame, and this test exists to be
+    // conservative: "possibly visible" costs one draw, a hole costs the picture.
+    if ((minNdc.x <= -1.0f) || (minNdc.y <= -1.0f) || (maxNdc.x >= 1.0f) || (maxNdc.y >= 1.0f))
+    {
+        return false;
     }
 
     // NDC y grows upwards; texture row 0 is the *top* row. Mirroring y is what makes

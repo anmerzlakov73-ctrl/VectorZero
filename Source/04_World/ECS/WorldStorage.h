@@ -58,9 +58,10 @@ namespace VZ
     class alignas(64) WorldStorage
     {
     public:
-        // Ceiling for one world: 49 chunks x 400 entities is 19 600, and the
-        // renderer's frame buffer is sized for the same number.
-        static constexpr u32 kMaxEntities = 20000;
+        // Ceiling for one world: 81 chunks x 400 entities is 32 400, and the
+        // renderer's frame buffer is sized for the same number - so the store
+        // holds 32 768, a power of two with headroom over the worst case.
+        static constexpr u32 kMaxEntities = 32768;
 
         // Returned instead of a dense index when a handle is stale.
         static constexpr u32 kInvalidDenseIndex = 0xFFFFFFFFu;

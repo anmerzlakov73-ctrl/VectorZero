@@ -19,7 +19,7 @@
 //
 //   * same chunk as last frame -> two integer comparisons and return (the steady
 //     state, and it is free);
-//   * a new chunk -> every active chunk outside the 7x7 square around the new
+//   * a new chunk -> every active chunk outside the 9x9 square around the new
 //     centre is unloaded (its entities are removed from WorldStorage by handle,
 //     which is O(entities in that chunk)), and every chunk that entered the square
 //     is generated (200-400 entities, all through a hash).
@@ -28,8 +28,12 @@
 // are fixed-size (arena-owned), so a boundary crossing costs a few thousand hashes
 // and appends - tens of microseconds - not a hitch.
 //
-// The 7x7 square at 256 m per chunk is 1 792 m across, i.e. up to 19 600 entities
+// The 9x9 square at 256 m per chunk is 2 304 m across, i.e. up to 32 400 entities
 // live at once, which is the number the renderer's frame buffer is sized for.
+// The corners of a wide view reach diagonally far past the old 7x7 square: at
+// 91.5 degrees horizontal the corner ray leaves a 7x7 square at about 1.25 km,
+// and beyond that the screen's corners were looking at unloaded ground - the
+// frustum itself is tested exactly, but objects only exist where chunks are.
 //
 
 namespace VZ
@@ -40,22 +44,27 @@ namespace VZ
         // ---- world geometry --------------------------------------------------
         static constexpr f64 kChunkSizeMeters = 256.0;
 
-        // Radius 3 gives the 7x7 square the design asks for: a wider square would
-        // nearly double the live entity count for no visible gain.
-        static constexpr i32 kChunkRadius = 3;
+        // Radius 4 gives the 9x9 square the corners of a wide view need: the
+        // frustum reaches about 1.6 km along its diagonal at 91.5 degrees
+        // horizontal, and a 7x7 square stops filling it at about 1.25 km - the
+        // screen's corners were looking at unloaded ground. The price is the
+        // live entity ceiling, which is what the two budgets this pairs with
+        // (WorldStorage::kMaxEntities, SceneRenderer::kMaxFrameObjects) were
+        // raised to carry: 81 * 400 worst case, still a fixed-size arena.
+        static constexpr i32 kChunkRadius = 4;
         static constexpr i32 kChunksPerSide = (2 * kChunkRadius) + 1;
         static constexpr u32 kChunkSlots = static_cast<u32>(kChunksPerSide * kChunksPerSide);
 
         // Entity budget per chunk. The count is hashed into [min, max], so chunks
         // differ in density but the worst case is known at compile time:
-        // 49 * 400 = 19 600 <= WorldStorage::kMaxEntities.
+        // 81 * 400 = 32 400 <= WorldStorage::kMaxEntities.
         static constexpr u32 kMinEntitiesPerChunk = 200;
         static constexpr u32 kMaxEntitiesPerChunk = 400;
         static constexpr u32 kMaxEntities = kChunkSlots * kMaxEntitiesPerChunk;
 
         static_assert(kMaxEntities <= WorldStorage::kMaxEntities,
                       "the streaming square must fit the entity store");
-        static_assert(kChunkSlots == 49u, "7x7 active chunks");
+        static_assert(kChunkSlots == 81u, "9x9 active chunks");
 
         // One position in the chunk grid.
         struct ChunkCoord
@@ -89,7 +98,7 @@ namespace VZ
         // (two integer comparisons) while the camera stays inside one chunk.
         void Update(const Vec3d& cameraWorld) noexcept;
 
-        // Forgets the centred chunk, so the next Update() re-sources the 7x7 square
+        // Forgets the centred chunk, so the next Update() re-sources the 9x9 square
         // around whatever position it is given - even when that position lands in the
         // chunk the streamer believes it is already centred on. The unfreeze path needs
         // this: while the culling camera is frozen the square is pinned to the anchor,
@@ -158,7 +167,7 @@ namespace VZ
         Slot m_Slots[kChunkSlots] = {};
 
         // chunk slot -> handles of the entities it owns, so unloading walks exactly
-        // that chunk instead of scanning the whole store. 49 x 400 x 8 B = 157 KiB,
+        // that chunk instead of scanning the whole store. 81 x 400 x 8 B = 259 KiB,
         // which is why this object lives in the arena rather than on the stack.
         VZ_AVX2_ALIGN EntityHandle m_ChunkHandles[kChunkSlots][kMaxEntitiesPerChunk] = {};
     };
