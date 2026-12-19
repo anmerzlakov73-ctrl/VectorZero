@@ -24,7 +24,7 @@
 // per 64-byte cache line.
 //
 // Why 16 and not 32: the object array is the *only* thing the frame copies into
-// the upload ring (20 000 records), and the vertex shaders read it again for every
+// the upload ring (32 768 records), and the vertex shaders read it again for every
 // vertex they pull. The centre has to stay f32 - it is camera-relative, so it is
 // the small remainder of a double subtraction and narrowing it further would
 // reintroduce exactly the jitter this design removes. Everything else is packed:
@@ -114,8 +114,10 @@ namespace VZ
 
         f32 Scale() const noexcept { return DecodeScale(Packed >> 16u); }
 
-        // Never smaller than the radius the culler used before it was derived.
-        f32 Radius() const noexcept { return Scale() * 1.7320513f; }
+        // Half the space diagonal of the scaled box, plus the 1.15 margin every
+        // mirror of this formula shares - never smaller than the radius the culler
+        // uses, so the sphere test cannot disagree in the unsafe direction.
+        f32 Radius() const noexcept { return Scale() * 1.9918584f; }
     };
 
     // alignas(64) on the class, not only on the table below: the 160 KiB table is

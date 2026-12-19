@@ -119,11 +119,11 @@ namespace VZ
         static constexpr u32 kVertexCount = 36;         // 6 faces * 2 triangles * 3
         static constexpr u32 kVertexBufferSize = kVertexCount * kVertexStride;
 
-        // Ceiling on what one frame may submit. 04_World streams 49 chunks of
-        // 200-400 entities, i.e. at most 19 600, so the buffers are sized for
-        // 20 000 and the frame loop hands over whatever is alive right now.
+        // Ceiling on what one frame may submit. 04_World streams 81 chunks of
+        // 200-400 entities, i.e. at most 32 400, so the buffers are sized for
+        // 32 768 and the frame loop hands over whatever is alive right now.
         // Capacity, not a count: the count changes every time a chunk loads.
-        static constexpr u32 kMaxFrameObjects = 20000;
+        static constexpr u32 kMaxFrameObjects = 32768;
 
         // One 32-bit index per object, three lists: phase-1 survivors, the
         // candidates that were occluded in the previous frame, and the phase-2

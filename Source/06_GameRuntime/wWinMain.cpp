@@ -1872,7 +1872,7 @@ namespace
     // no console, so the frame budget has to be readable in the one place a user
     // always has - the title bar.
     //
-    //   VectorZero | 14,380 entities | 49 chunks | chunk (0, -4) | 1 indirect draw |
+    //   VectorZero | 23,760 entities | 81 chunks | chunk (0, -4) | 1 indirect draw |
     //   0.35 ms | 2857 fps | 2,801 visible
     //
     // The chunk fields are the streaming state: where the player is on the infinite
@@ -2402,7 +2402,7 @@ int WINAPI wWinMain(
     // --- the streamed world: off unless a cube run asks for it ----------------
     //
     // The default picture is the ground, and the ground needs no entities: streaming
-    // 49 chunks of 20 000 cubes into an instance array that the default frame then
+    // 81 chunks of 32 768 cubes into an instance array that the default frame then
     // extracts, uploads and culls to draw nothing is work that exists only to be
     // discarded. So the world and its streamer are only *brought up* for a run that
     // draws cubes:
@@ -2437,7 +2437,7 @@ int WINAPI wWinMain(
     VZ::WorldStorage* const world = new (worldMemory) VZ::WorldStorage();
     if (streamingWorld)
     {
-        world->Initialize();                  // 20 000 entities, the streaming ceiling
+        world->Initialize();                  // 32 768 entities, the streaming ceiling
     }
 
     void* const streamerMemory = arena.Allocate(sizeof(VZ::ChunkStreamer), 64);
@@ -2998,7 +2998,7 @@ int WINAPI wWinMain(
     // ---- camera-relative instance buffer -------------------------------------
     //
     // One record per live entity, written by 04_World every frame and handed to the
-    // renderer as-is. 20 000 * 16 B = 320 KiB, arena-owned, allocated once: the frame
+    // renderer as-is. 32 768 * 16 B = 512 KiB, arena-owned, allocated once: the frame
     // loop never allocates, and a chunk loading does not resize anything.
     //
     // The renderer reads instances as GpuObject. The two types are different on
@@ -3282,7 +3282,7 @@ int WINAPI wWinMain(
                 renderer->SetCullFrozen(false);
                 // The square was pinned to the anchor for as long as the freeze lasted.
                 // Forget the centred chunk so the streaming block below re-sources the
-                // 7x7 around the live camera in this same frame - without it, the world
+                // 9x9 around the live camera in this same frame - without it, the world
                 // around the player stays unloaded until the camera happens to cross a
                 // chunk boundary, because Update() early-outs on the chunk it remembers.
                 if (streamingWorld) streamer->InvalidateAnchor();
@@ -3311,7 +3311,7 @@ int WINAPI wWinMain(
         // With no streamed world there is nothing to stream and nothing to extract: the
         // count is 0, the array is not touched, and the per-frame cost of the whole block
         // is one predictable branch. That is the default picture - the ground - and it is
-        // the reason a terrain run does not pay for 20 000 cubes it will never draw.
+        // the reason a terrain run does not pay for 32 768 cubes it will never draw.
         VZ::u32 instanceCount = 0u;
         if (streamingWorld)
         {

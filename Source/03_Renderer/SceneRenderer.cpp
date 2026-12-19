@@ -393,7 +393,7 @@ namespace VZ
         // ---- upload ring ------------------------------------------------------
         m_LastStage = InitStage::UploadRing;
         VZ::StartupTrace::Write(L"  stage 54: upload ring\n");
-        // 8 MiB: one frame writes up to 20 000 * 32 B of camera-relative objects
+        // 8 MiB: one frame writes up to 32 768 * 16 B of camera-relative objects
         // plus the matrices, and three frames can be in flight.
         if (!m_UploadRing.Initialize(d3dDevice, 8ull * 1024ull * 1024ull, L"VectorZero Upload Ring")) return false;
 
@@ -2092,7 +2092,7 @@ namespace VZ
 
             // The dispatch, the append caps and the lists all follow the number of
             // objects that are actually alive this frame - which is what makes the
-            // streaming world (19 600 objects at the horizon, or 200 after a jump)
+            // streaming world (32 400 objects at the horizon, or 200 after a jump)
             // cost only what it holds.
             cull.ObjectCount = frameObjectCount;
             cull.VertexCount = kVertexCount;

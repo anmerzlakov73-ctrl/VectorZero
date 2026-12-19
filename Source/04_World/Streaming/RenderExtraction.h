@@ -97,7 +97,8 @@ namespace VZ
         }
 
         f32 Scale() const noexcept { return DecodeScale(Packed >> 16u); }
-        f32 Radius() const noexcept { return Scale() * 1.7320513f; }
+        // Half-diagonal x 1.15 - the same constant the shaders derive, bit for bit.
+        f32 Radius() const noexcept { return Scale() * 1.9918584f; }
     };
 
     static_assert(sizeof(WorldRenderInstance) == 16,
@@ -137,10 +138,11 @@ namespace VZ
                                  u32 begin,
                                  u32 end) noexcept;
 
-        // Bounding radius of a cube with half-extent `scale` (half-diagonal). The
-        // radius is no longer stored in the record, but the shaders derive it with
-        // this same formula plus a hair of slack, so a sphere test here and a
-        // sphere test on the GPU still cannot disagree in the unsafe direction.
-        static f32 RadiusFor(f32 scale) noexcept { return scale * 1.7320508f; }
+        // Bounding radius of a cube with half-extent `scale`: half the space
+        // diagonal, times the 1.15 margin the screen-edge sphere test leans on.
+        // The radius is no longer stored in the record, but the shaders derive it
+        // with this same formula and the same constant, so a sphere test here and
+        // a sphere test on the GPU still cannot disagree in the unsafe direction.
+        static f32 RadiusFor(f32 scale) noexcept { return scale * 1.9918584f; }
     };
 }

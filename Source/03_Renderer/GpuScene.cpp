@@ -48,8 +48,9 @@ namespace VZ
 
         inline f32 RadiusFor(f32 scale) noexcept
         {
-            // Half-diagonal of a cube with half-extent `scale`.
-            return scale * 1.7320508f;
+            // Half-diagonal of a cube with half-extent `scale`, times the 1.15
+            // margin every mirror of this formula shares (see RenderExtraction).
+            return scale * 1.9918584f;
         }
 
         // Six-colour palette, chosen so a shaded face is still identifiable.
