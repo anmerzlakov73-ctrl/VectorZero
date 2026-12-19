@@ -32,8 +32,9 @@
 // uv.y = (z + kHalf) / kMetres puts z = -kHalf at v = 0).
 //
 // ArchipelagoMetres() *is* a world generator, and deliberately so: 4 km of islands in the
-// style of Panau (Just Cause 2) - 1-2 km macro islands, islets, terraced plateaus at
-// 15-120 m, ridged volcanic peaks at 300-450 m, lagoons at -3..0 m and straits at -35 m.
+// style of Panau (Just Cause 2) - 1-2 km macro islands, islets, terraced plains at
+// 10-60 m, ridged volcanic peaks at 300-500 m shaped by a strong domain warp, lagoons
+// at -3..0 m and straits at -35 m.
 // It is one function of (x, z) with no state, so the cooker bakes it, the runtime falls
 // back to it when the cooked blob is missing, and a test can evaluate it without either.
 // A user heightmap replaces it wholesale; when one is present the generator does not run.
@@ -216,18 +217,23 @@ namespace VZ
         //   * the height is a profile of one scalar, the island mask, so every coast is
         //     the same coast: deep water, a shelf, a lagoon at -3..0 m, the beach at 0..3,
         //     coastal plain, hills. The profile is smooth at every junction;
-        //   * the terraces are a quantisation of the 15..120 m band into 14 m steps, blended
-        //     in by 0.6..0.95 of each step: soft plateaus for bases, towns and airfields,
-        //     not the hard banding of a quantiser;
+        //   * the terraces are a quantisation of the 15..60 m band into 14 m steps,
+        //     blended in by 0.6..0.95 of each step: soft plateaus for bases, towns and
+        //     airfields, not the hard banding of a quantiser. The band stops at 60 m -
+        //     above it a stair reads as an artificial pyramid on a mountain flank, and
+        //     that range belongs to the ridged field instead;
         //   * the volcanic centres are ridged multifractal noise scaled by how far inland
-        //     the point is (mask > 0.42), 190 m of it on top of the 330 m profile top, so
-        //     the peaks land in the 300-450 m the request asks for and rise out of the
-        //     middle of the big islands;
+        //     the point is (mask > 0.42) or how high it already stands (above ~55 m),
+        //     190 m of it on top of the 330 m profile top, measured through a strong
+        //     domain warp (+/-150 m at a 500 m wavelength in both axes) so the crests
+        //     meander and spurs branch off the spine - without the warp the ridged
+        //     noise sits on a radially symmetric bump and the peaks come out as cones;
+        //     together they land the summits in the 300-500 m the request asks for;
         //   * the field's rim is forced to deep water (1.35 of mask below 1700..2060 m), so
         //     the clipmap never runs out of ground at an interesting place - the horizon is
         //     ocean in every direction.
         //
-        // x and z are world metres in [-2048, +2048]; the result is metres, -36 .. ~450.
+        // x and z are world metres in [-2048, +2048]; the result is metres, -36 .. ~495.
         struct Island
         {
             f32 X;
@@ -321,10 +327,23 @@ namespace VZ
 
             // The volcanic centres: nothing outside the middle of an island, so the ridges
             // start where the island is already high and read as its spine and its caldera.
+            // Above ~55 m the gate opens even where the island mask has not - that whole
+            // range is ridged country now, not terraced. The field is measured through a
+            // strong domain warp: the sample point moves up to ~150 m at a 500 m wavelength
+            // in both axes, so crests meander, spurs branch off the spine, and the smooth
+            // envelope underneath stops reading as a cone - unwarped, the ridged noise sits
+            // on a radially symmetric bump and the mountains come out as pyramids.
             const f32 interior = SmoothStepMetres(0.42f, 0.95f, mask);
-            if (interior > 0.0f)
+            const f32 highGround = SmoothStepMetres(55.0f, 90.0f, height);
+            const f32 ridgeGate = (interior > highGround) ? interior : highGround;
+            if (ridgeGate > 0.0f)
             {
-                height += 190.0f * RidgedFbm(x * (1.0f / 360.0f), z * (1.0f / 360.0f), 7u, 31u) * interior;
+                const f32 ridgeX = x + (150.0f * Fbm(x * (1.0f / 500.0f),
+                                                      z * (1.0f / 500.0f), 4u, 9201u));
+                const f32 ridgeZ = z + (150.0f * Fbm((x + 613.0f) * (1.0f / 500.0f),
+                                                      (z - 244.0f) * (1.0f / 500.0f), 4u, 9202u));
+                height += 190.0f * RidgedFbm(ridgeX * (1.0f / 360.0f),
+                                             ridgeZ * (1.0f / 360.0f), 7u, 31u) * ridgeGate;
             }
 
             // Small relief on the land only: on the sea floor it would show as a moire in
@@ -335,18 +354,21 @@ namespace VZ
                 height += 1.7f * Fbm(x * (1.0f / 64.0f), z * (1.0f / 64.0f), 3u, 77u) * land;
             }
 
-            // The terraces: the 15..120 m band quantised to 14 m steps, with 0.6..0.95 of
+            // The terraces: the 15..60 m band quantised to 14 m steps, with 0.6..0.95 of
             // each step left as a slope and the rest flat. This is the "soft terracing"
             // a plateau world needs - the plateau is level, the climb to it is not a cliff.
+            // The band ends at 60 m and fades over the last 14 of it: below sits the
+            // plains a town can be built on, above belongs to the ridged field, where a
+            // stair on a flank reads as an artificial pyramid rather than as ground.
             constexpr f32 kTerraceLow = 15.0f;
-            constexpr f32 kTerraceHigh = 120.0f;
+            constexpr f32 kTerraceHigh = 60.0f;
             constexpr f32 kTerraceStep = 14.0f;
             const f32 steps = (height - kTerraceLow) / kTerraceStep;
             const f32 whole = std::floor(steps);
             const f32 stepped = kTerraceLow +
                                 ((whole + SmoothStepMetres(0.60f, 0.95f, steps - whole)) * kTerraceStep);
             const f32 blend = SmoothStepMetres(kTerraceLow - 4.0f, kTerraceLow + 8.0f, height) *
-                              (1.0f - SmoothStepMetres(kTerraceHigh - 10.0f, kTerraceHigh + 4.0f, height));
+                              (1.0f - SmoothStepMetres(kTerraceHigh - 14.0f, kTerraceHigh, height));
             height += (stepped - height) * blend;
 
             return height;

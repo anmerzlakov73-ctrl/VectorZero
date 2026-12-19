@@ -224,13 +224,18 @@ float3 SurfaceAlbedo(float y, float3 normal, float2 xz)
 
     // Slope: 0 on the flat, 1 on a wall. Rock from about 40 degrees, and it takes the
     // colour over completely by 60 - soil does not stay on a cliff. The boundary is a
-    // wide smoothstep rather than a narrow threshold, it is nudged per-pixel by a slow
-    // world-space noise so no contour ever draws one hard edge across a whole
-    // hillside, and it moves early enough that a terrace riser fades into the slope
-    // instead of switching to grey in a line.
+    // wide smoothstep rather than a narrow threshold, and it is broken up at three
+    // scales: a slow world-space noise so no contour ever draws one hard edge across
+    // a whole hillside, plus two high-frequency ones (9 m and 3.5 m) so the edge
+    // dithers patch by patch. Without the fast pair the boundary still follows the
+    // height contours closely enough that a flank reads as alternating green and grey
+    // tiger stripes; with it, grass, soil and rock interlock instead of banding.
     const float steep = saturate((1.0f - saturate(normal.y)) * 3.2f);
-    const float slopeEdge = steep + ((ValueNoise(xz * (1.0f / 23.0f)) - 0.5f) * 0.18f);
-    colour = lerp(colour, rock, smoothstep(0.20f, 0.65f, slopeEdge));
+    const float slopeEdge = steep +
+                            ((ValueNoise(xz * (1.0f / 23.0f)) - 0.5f) * 0.14f) +
+                            ((ValueNoise(xz * (1.0f / 9.0f) + 17.0f) - 0.5f) * 0.16f) +
+                            ((ValueNoise(xz * (1.0f / 3.5f) + 53.0f) - 0.5f) * 0.12f);
+    colour = lerp(colour, rock, smoothstep(0.14f, 0.78f, slopeEdge));
 
     // Snow: only high and only where it is not too steep to lie, and only above 260 m.
     const float high = saturate((y - 260.0f) * (1.0f / 90.0f));
@@ -259,17 +264,24 @@ float4 PSMain(PsInput input) : SV_Target
 
     // Direct light, wrapped a little so a slope facing away from the sun is shaded but not
     // black; ambient from the sky above and the ground below, by the normal's tilt.
+    // The ambient thins with distance: a far flank lit only by the sky's hemisphere is
+    // what washed the distant mountains into bright silhouettes, so past ~2.5 km it
+    // gives up a third of its strength and the ridge keeps its own shading.
     const float3 sunDirection = normalize(g_Frame.SunDirection.xyz);
     const float lambert = saturate(dot(normal, sunDirection));
+    const float distanceFade = saturate(distanceMetres * (1.0f / 2500.0f));
     const float3 ambient = lerp(g_Frame.AmbientGround.rgb, g_Frame.AmbientSky.rgb,
-                                saturate((normal.y * 0.5f) + 0.5f));
+                                saturate((normal.y * 0.5f) + 0.5f)) *
+                           (1.0f - (0.35f * distanceFade));
 
     float3 colour = albedo * ((g_Frame.SunColour.rgb * lambert) + ambient);
 
     // Haze: what the air does at 200 m and at 4 km. Exponential on distance, linear in the
     // frame's density, so the far rings fade into one colour and the field's edge is the
-    // horizon rather than a cut.
-    const float haze = saturate(1.0f - exp(-distanceMetres * g_Frame.HazeColour.w));
+    // horizon rather than a cut. The weight stops short of the full curve: the haze colour
+    // is brighter than any ground it covers, and at full strength it overexposed the far
+    // mountains instead of only pushing them back.
+    const float haze = saturate(1.0f - exp(-distanceMetres * g_Frame.HazeColour.w)) * 0.85f;
     colour = lerp(colour, g_Frame.HazeColour.rgb, haze);
 
     // A gentle vignette of contrast: the ramp was flat, and a lit surface wants a little

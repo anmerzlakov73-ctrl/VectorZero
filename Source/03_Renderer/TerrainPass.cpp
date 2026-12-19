@@ -543,7 +543,16 @@ namespace VZ
                                         f32& outMinY, f32& outMaxY) noexcept
     {
         if (!s_MinMaxReady) return false;
-        return s_MinMaxGrid.Query(minX, minZ, maxX, maxZ, outMinY, outMaxY);
+        if (!s_MinMaxGrid.Query(minX, minZ, maxX, maxZ, outMinY, outMaxY)) return false;
+
+        // Conservative vertical slack for the cull box: the tiles already carry the
+        // shader's bilinear/geomorph margin, but a rectangle whose box is *just* tall
+        // enough is one rounding error away from being proved outside a plane it still
+        // draws over - the box has to reach past the ground it describes, in both
+        // directions, so "provably invisible" stays provable only when it is true.
+        outMinY -= 8.0f;
+        outMaxY += 8.0f;
+        return true;
     }
 
     f32 TerrainPass::SampleHeight(f64 x, f64 z) noexcept
@@ -950,7 +959,13 @@ namespace VZ
 
             bool visible = true;
             bool hiZCulled = false;
-            if (m_CullActive)
+            // Ring 0 - the 32 m block the player stands on - is never asked at all.
+            // Frustum or pyramid, a rectangle under the feet is drawn: the ground
+            // under the player is the one disappearance nobody reads as culling, and
+            // its box is the configuration (the eye inside it) a plane test is least
+            // sure about. The rings around it are still cut normally - their outer
+            // edges can legitimately leave the view.
+            if (m_CullActive && (rect.Ring != 0u))
             {
                 // The box in the *cull camera's* space: the planes are camera-relative, the
                 // rectangles are absolute world metres. Exactly one subtraction per
@@ -1054,11 +1069,22 @@ namespace VZ
         constexpr f64 kMaxCameraJumpMetres = 1024.0;
         if (moved > kMaxCameraJumpMetres) return false;
 
-        const f32 boxMin[3] = { rect.OriginX, rect.MinY, rect.OriginZ };
+        // The box in the pyramid's own space. m_HiZViewProjection is the frame's
+        // camera-relative matrix (RenderCamera::ViewProjection: a rotation, eye at the
+        // origin - see SceneRenderer, where the slot's matrix is captured), so the
+        // rectangles' absolute world boxes have to lose the eye before they meet it,
+        // exactly as CullRects moves its box into the cull planes' space. Without the
+        // subtraction the footprint lands where the eye's own projection puts it -
+        // a few metres on the launch beach, a kilometre on a mountain - and the test
+        // reads depth from the wrong part of the pyramid: a false "hidden" is a hole
+        // in the ground, which is what the black rectangle on the slope was.
+        const f32 boxMin[3] = { rect.OriginX - m_HiZEye[0],
+                                rect.MinY - m_HiZEye[1],
+                                rect.OriginZ - m_HiZEye[2] };
         const f32 boxMax[3] = {
-            rect.OriginX + (static_cast<f32>(rect.QuadsX) * rect.CellSize),
-            rect.MaxY,
-            rect.OriginZ + (static_cast<f32>(rect.QuadsZ) * rect.CellSize)
+            rect.OriginX + (static_cast<f32>(rect.QuadsX) * rect.CellSize) - m_HiZEye[0],
+            rect.MaxY - m_HiZEye[1],
+            rect.OriginZ + (static_cast<f32>(rect.QuadsZ) * rect.CellSize) - m_HiZEye[2]
         };
 
         // Project all eight corners with the pyramid's own matrix. A corner at or behind
@@ -1323,8 +1349,8 @@ namespace VZ
         // The same root signature, the same b1, the same t1: only the pipeline state and
         // the fourteen DWORDs change meaning. One draw per landmark - a tree is two boxes
         // (trunk and crown) in one 72-vertex draw, a block is one 36-vertex box - because
-        // the field yields 64 of them and a buffer would be more machinery than the thing
-        // it draws.
+        // the field yields up to 64 of them (60 with the current ground) and a buffer
+        // would be more machinery than the thing it draws.
         if (m_LandmarksEnabled && (m_LandmarkCount > 0u))
         {
             commandList->SetPipelineState(m_LandmarkPipeline.Get());
@@ -1356,9 +1382,10 @@ namespace VZ
     //
     // A 16 x 16 lattice over the field, jittered by a hash of the cell so the references
     // do not read as a grid, walked in row-major order. Every site that is on land above
-    // 2 m and on ground with a gradient under 0.34 (about 19 degrees) is kept - 64 of the
-    // 256 - and the capacity is the size of the caller's array, not a target to thin down
-    // to, so there is no subset to disagree about. Trunk heights run 12..18 m in whole
+    // 2 m and on ground with a gradient under 0.34 (about 19 degrees) is kept - up to 64
+    // of the 256, 60 with the current field, since the warped ridges above 55 m steepened
+    // a few of the high sites - and the capacity is the size of the caller's array, not a
+    // target to thin down to, so there is no subset to disagree about. Trunk heights run 12..18 m in whole
     // metres, crowns are 4 m across, and every fourth accepted reference is a 4 m block
     // instead of a tree - so a picture with 'B' held on has both a vertical and a square
     // reference at a known size in it.

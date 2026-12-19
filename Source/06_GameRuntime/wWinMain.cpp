@@ -1590,15 +1590,19 @@ namespace
         const VZ::f32 eyeZ = -360.0f;
         const VZ::f32 eye[3] = { eyeX, VZ::TerrainPass::SampleHeight(eyeX, eyeZ) + 2.0f, eyeZ };
 
-        // The launch view's own matrix, eye included: the rectangles are absolute world
-        // boxes, so unlike TerrainCullPlanes - whose planes are consumed camera-relative
-        // and may stand at the origin - the view here has to carry the camera.
+        // The launch view's own matrix, camera-relative exactly like the runtime's:
+        // the pyramid matrix SceneRenderer pairs with a slot is
+        // RenderCamera::ViewProjection - a rotation with the eye at the origin - and
+        // HiZOccluded moves the rectangles' world boxes into that space by subtracting
+        // the eye. (A view that *carries* the camera, applied to world boxes, gives
+        // the same clip either way; building the shipped pairing here is what makes
+        // this test a test of it rather than of a second formulation.)
         const VZ::f32 cosPitch = static_cast<VZ::f32>(std::cos(-0.05));
         const VZ::f32 sinPitch = static_cast<VZ::f32>(std::sin(-0.05));
         const VZ::Vec3 forward(0.0f, sinPitch, cosPitch);
         const VZ::Mat4 projection =
             VZ::Mat4::PerspectiveFovLH(VZ::Math::Radians(60.0f), 1280.0f / 720.0f, 0.1f, 10000.0f);
-        const VZ::Mat4 view = VZ::Mat4::LookToLH(VZ::Vec3(eye[0], eye[1], eye[2]), forward,
+        const VZ::Mat4 view = VZ::Mat4::LookToLH(VZ::Vec3(0.0f, 0.0f, 0.0f), forward,
                                                   VZ::Vec3(0.0f, 1.0f, 0.0f));
         const VZ::Mat4 viewProjection = projection * view;
 
