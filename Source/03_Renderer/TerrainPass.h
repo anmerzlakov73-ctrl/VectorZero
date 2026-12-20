@@ -1021,7 +1021,7 @@ namespace VZ
         static_assert(TerrainDetail::kHalfExtent == HeightField::kHalfMetres,
                       "and the same half-extent");
 
-        // b0: fourteen 32-bit values, mirrored by TerrainConstants in Terrain.vs.hlsl. The
+        // b0: sixteen 32-bit values, mirrored by TerrainConstants in Terrain.vs.hlsl. The
         // rectangle's origin, its grid, its cell and its stitch mask *are* the geometry; the
         // five numbers that follow are what the geomorph ramp needs, and they are per
         // rectangle because a rectangle is drawn at one level and the ramp is that level's
@@ -1036,7 +1036,11 @@ namespace VZ
         //
         // The field bounds are not here - the CPU clips, so the shader never has to. Nor is
         // the altitude bias: the CPU has already resolved it into CellSize.
-        static constexpr u32 kRootConstantCount = 14u;
+        // Fourteen became sixteen when the texture pipeline arrived: b0 now also carries
+        // the albedo array's bindless slot and the HasCustomTextures flag the pixel
+        // shader branches on (Terrain.ps.hlsl). The HLSL structs grew by the same two
+        // words, so both static_asserts keep holding without being touched.
+        static constexpr u32 kRootConstantCount = 16u;
 
         struct DrawConstants
         {
@@ -1056,16 +1060,18 @@ namespace VZ
             f32 MorphEndMetres = 0.0f;                                          // ...and is complete here
             i32 CellOffsetX = 0;                                                // first cell, in cells from the centre
             i32 CellOffsetZ = 0;
+            u32 AlbedoSlot = 0u;        // BindlessHeap slot of the BC1 albedo array SRV
+            u32 HasCustomTextures = 0u; // 0 = the cooked stub, 1 = the user's files
         };
 
         static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
                       "DrawConstants must stay one 32-bit value per root constant");
 
-        // b0 again, read by the *landmark* pipeline. Same twelve DWORDs, same root
+        // b0 again, read by the *landmark* pipeline. Same sixteen DWORDs, same root
         // signature, different meaning: the terrain PSOs place a rectangle of cells, the
-        // landmark PSO places one box. Two structs rather than one struct with eight fields
-        // nothing reads, and the static_assert keeps them the same size - which is the only
-        // thing the root signature actually cares about.
+        // landmark PSO places one box. Two structs rather than one struct with fields
+        // nothing reads, and the static_assert keeps them the same size - which is the
+        // only thing the root signature actually cares about.
         struct LandmarkConstants
         {
             f32 CentreX = 0.0f;             // world metres, the box's centre
@@ -1080,8 +1086,10 @@ namespace VZ
             u32 FillMode = 0u;              // 0 solid, 1 wireframe (the land is drawn as both)
             u32 Index = 0u;                 // which landmark of the field, for the trace
             u32 Pad0 = 0u;                  // written, so the block never carries stale bytes
-            u32 Pad1 = 0u;                  // the terrain's b0 grew to 14; this block follows
+            u32 Pad1 = 0u;                  // the terrain's b0 grew to 16; this block follows
             u32 Pad2 = 0u;
+            u32 Pad3 = 0u;                  // the albedo words: a landmark reads neither,
+            u32 Pad4 = 0u;                  // and the block is still one value per constant
         };
 
         static_assert(sizeof(LandmarkConstants) == (kRootConstantCount * 4u),
@@ -1234,6 +1242,16 @@ namespace VZ
         static bool LoadHeightmap(const wchar_t* path) noexcept;
         static const wchar_t* LastHeightmapProblem() noexcept;
         static bool HeightmapFromFile() noexcept;
+
+        // The albedo array's load state, quoted by the caller's trace the same way the
+        // height field's is: nullptr = the cooked file was read and validated; anything
+        // else is the reason the neutral stub stands in its place (missing, truncated,
+        // foreign format - never a launch failure, always a spoken one).
+        static const wchar_t* LastAlbedoProblem() noexcept;
+        // True when the loaded file carried the user's texture files (the header's
+        // HasCustomTextures). False for the stub: the pixel shader then keeps its
+        // procedural grade, which is what CI renders.
+        static bool HasCustomAlbedo() noexcept;
         static f32 HeightmapMinMetres() noexcept;
         static f32 HeightmapMaxMetres() noexcept;
 
@@ -1271,10 +1289,13 @@ namespace VZ
         // only see it on a machine with a human at the keyboard.
         //
         // `bindlessHeap` receives the height field's shader resource view and `uploadQueue`
-        // is what the one-off texture upload is submitted to (load time only, exactly like
-        // the unit cube's vertex upload). `heightmapPath` is the cooked blob; when it is
-        // null, missing, or malformed the base field is baked into the same texture, so the
-        // draw always has a valid t1 to read and never needs a branch.
+        // is what the one-off texture uploads are submitted to (load time only, exactly
+        // like the unit cube's vertex upload). `heightmapPath` is the cooked blob; when it
+        // is null, missing, or malformed the base field is baked into the same texture, so
+        // the draw always has a valid t1 to read and never needs a branch.
+        // `albedoPath` is the cooked BC1 array (terrain_albedo.vtex); null, missing or
+        // malformed falls back to a neutral 4x4 layer with HasCustomTextures = 0, which
+        // is the same state CI runs in - the pixel shader then keeps its procedural grade.
         bool Initialize(ID3D12Device* device,
                         const ShaderCache& shaders,
                         Rhi::RootSignature::BindingMode mode,
@@ -1283,6 +1304,7 @@ namespace VZ
                         Rhi::BindlessHeap& bindlessHeap,
                         ID3D12CommandQueue* uploadQueue,
                         const wchar_t* heightmapPath = nullptr,
+                        const wchar_t* albedoPath = nullptr,
                         const wchar_t* debugName = L"VectorZero Terrain") noexcept;
         void Shutdown() noexcept;
 
@@ -1382,7 +1404,7 @@ namespace VZ
         // relative to (Mat4::FrustumPlanes of the frame's camera-relative matrix, and
         // RenderCamera::WorldPosition()). Every rectangle's AABB is tested against them
         // after the list is built and before anything is recorded: an invisible rectangle
-        // costs neither its fourteen root constants nor its draw, which is the whole
+        // costs neither its sixteen root constants nor its draw, which is the whole
         // point - the clipmap covers a 4 km square and the view covers a wedge of it.
         //
         // The eye is passed with the planes because they are relative to it and the
@@ -1434,7 +1456,7 @@ namespace VZ
 
         // What the cull pass kept and what it threw away. Rectangles are counted
         // separately from triangles because they are different costs: a rectangle is a
-        // draw and fourteen root constants, a triangle is the geometry inside it.
+        // draw and sixteen root constants, a triangle is the geometry inside it.
         u32 VisibleRectCount() const noexcept { return m_VisibleRects; }
         u32 CulledRectCount() const noexcept { return m_CulledRects; }
         u32 VisibleTriangleCount() const noexcept { return m_VisibleTriangles; }
@@ -1530,6 +1552,16 @@ namespace VZ
                                     Rhi::BindlessHeap& bindlessHeap,
                                     const wchar_t* path) noexcept;
 
+        // The albedo array, same shape as the height field's above: read the cooked
+        // .vtex (never fatally - bad file = neutral stub), create the four-layer BC1
+        // texture, upload every subresource, register one array SRV. Sets
+        // m_AlbedoSlot/m_AlbedoTable/m_HasCustomTextures, which Record() binds and
+        // hands to b0.
+        bool CreateAlbedoTexture(ID3D12Device* device,
+                                 ID3D12CommandQueue* uploadQueue,
+                                 Rhi::BindlessHeap& bindlessHeap,
+                                 const wchar_t* path) noexcept;
+
         Rhi::RootSignature m_RootSignature;
         Rhi::PipelineState m_Solid;
         Rhi::PipelineState m_Wireframe;
@@ -1537,6 +1569,14 @@ namespace VZ
         ID3D12Resource* m_HeightmapTexture = nullptr;
         D3D12_GPU_DESCRIPTOR_HANDLE m_HeightmapTable = {};
         u32 m_HeightmapSlot = 0u;
+
+        // The albedo array: BC1 layers in one resource, one array SRV, one table handle
+        // - and the flag the pixel shader branches on. A failed file leaves the neutral
+        // stub texture (flag 0), never a missing binding: t2 is always valid.
+        ID3D12Resource* m_AlbedoTexture = nullptr;
+        D3D12_GPU_DESCRIPTOR_HANDLE m_AlbedoTable = {};
+        u32 m_AlbedoSlot = 0u;
+        u32 m_HasCustomTextures = 0u;
         Rhi::BindlessHeap* m_BindlessHeap = nullptr;    // borrowed: the slot is released on Shutdown
         bool m_Enabled = true;
         bool m_WireframeEnabled = false;

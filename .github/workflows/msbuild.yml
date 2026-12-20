@@ -192,6 +192,18 @@ jobs:
           exit 1
         }
 
+        # The texture pipeline's own unit tests, before anything is cooked: parsers,
+        # BC1/BC5, the mip chain and the stub all run against buffers the test builds
+        # itself, so this gate needs no asset on disk and catches a codec regression
+        # even when the cook below would still pass.
+        $selfTestLines = @(& $cooker --self-test 2>&1 | ForEach-Object { "$_" })
+        foreach ($line in $selfTestLines) { Write-Host $line }
+        if ($LASTEXITCODE -ne 0) {
+          foreach ($line in ($selfTestLines | Select-Object -First 10)) { Write-Host "::error::$line" }
+          Write-Host "::error::AssetCooker --self-test failed (exit $LASTEXITCODE)"
+          exit 1
+        }
+
         $cookerOutput = & $cooker (Join-Path $env:GITHUB_WORKSPACE "Assets/Shaders") (Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Shaders") 2>&1
         $cookerCode = $LASTEXITCODE
         $cookerLines = @($cookerOutput | ForEach-Object { "$_" })
@@ -222,15 +234,15 @@ jobs:
                                 'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
                                 'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil',
                                 'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil',
-                                'Terrain.vs.dxil','Terrain.ps.dxil',
+                                'Terrain.vs.dxil','Terrain.ps.dxil','TerrainTable.ps.dxil',
                                 'TerrainLandmark.vs.dxil','TerrainLandmark.ps.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::the shader cooker did not produce '$expected'"
             exit 1
           }
         }
-        if ($cooked.Count -ne 19) {
-          Write-Host "::error::expected 19 DXIL blobs, found $($cooked.Count): $($cooked -join ', ')"
+        if ($cooked.Count -ne 20) {
+          Write-Host "::error::expected 20 DXIL blobs, found $($cooked.Count): $($cooked -join ', ')"
           exit 1
         }
         Write-Host "::notice::cooked $($cooked.Count) DXIL blobs: $($cooked -join ', ')"
@@ -270,6 +282,28 @@ jobs:
           exit 1
         }
         Write-Host "::notice::cooked the world height map: $heightmapBytes bytes, magic VZH1, 2 m texels over 4096 m"
+
+        # The terrain's albedo array: four BC1 layers in one file, cooked from the user's
+        # textures when there are any and as the neutral stub when there are not - CI has
+        # none, so the stub is the state expected HERE. The magic and a sane size floor
+        # are pinned; HasCustomTextures deliberately is NOT, because it flips with the
+        # source folder's contents and a fork that commits its textures must not break.
+        $vtexFile = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Terrain/terrain_albedo.vtex"
+        if (-not (Test-Path $vtexFile)) {
+          Write-Host "::error::the cooker did not write the terrain albedo ($vtexFile)"
+          exit 1
+        }
+        $vtexBytes = (Get-Item $vtexFile).Length
+        if ($vtexBytes -lt 1072) {
+          Write-Host "::error::terrain_albedo.vtex is $vtexBytes bytes, expected at least 1072 (48-byte header + four 4x4 BC1 layers)"
+          exit 1
+        }
+        $vtexMagic = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($vtexFile), 0, 4)
+        if ($vtexMagic -ne 'VVTX') {
+          Write-Host "::error::terrain_albedo.vtex does not start with 'VVTX' (found '$vtexMagic')"
+          exit 1
+        }
+        Write-Host "::notice::cooked the terrain albedo: $vtexBytes bytes, magic VVTX (stub or user textures, both valid)"
 
     # /WX is passed as an explicit compiler flag, not as /p:TreatWarningsAsErrors:
     # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
@@ -2036,7 +2070,7 @@ jobs:
                                 'Cull.cs.dxil','CullArgs.cs.dxil','CullAgain.cs.dxil','CullArgsAgain.cs.dxil',
                                 'BuildHiZ.cs.dxil','BuildHiZMips.cs.dxil',
                                 'ConeCull.cs.dxil','TriangleCull.cs.dxil','TriangleArgs.cs.dxil',
-                                'Terrain.vs.dxil','Terrain.ps.dxil',
+                                'Terrain.vs.dxil','Terrain.ps.dxil','TerrainTable.ps.dxil',
                                 'TerrainLandmark.vs.dxil','TerrainLandmark.ps.dxil')) {
           if ($cooked -notcontains $expected) {
             Write-Host "::error::cooked shader blob '$expected' is missing (05_AssetCooker): $($cookLines -join ' || ')"
@@ -2045,6 +2079,10 @@ jobs:
         $meshletBlob = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Meshes/unit_cube.meshlets.bin"
         if (-not (Test-Path $meshletBlob)) {
           Write-Host "::error::the unit-cube meshlet table is missing (05_AssetCooker): $($cookLines -join ' || ')"
+        }
+        $vtexBlob = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Terrain/terrain_albedo.vtex"
+        if (-not (Test-Path $vtexBlob)) {
+          Write-Host "::error::the terrain albedo array is missing (05_AssetCooker): $($cookLines -join ' || ')"
         }
 
         # --- diagnostics surfaced as CI annotations (cl logs are often cut) ---

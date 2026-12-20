@@ -17,7 +17,7 @@
 // where back-face culling would turn a camera standing at the foot of a tree into a hole.
 // -----------------------------------------------------------------------------
 
-// b0, *not* the rectangle TerrainConstants describes: the same fourteen DWORDs, read as
+// b0, *not* the rectangle TerrainConstants describes: the same sixteen DWORDs, read as
 // one landmark. TerrainPass::LandmarkConstants is the other half of this struct.
 struct LandmarkConstants
 {
@@ -33,8 +33,10 @@ struct LandmarkConstants
     uint  FillMode;         // 0 solid, 1 wireframe
     uint  Index;            // which landmark of the field, for the trace
     uint  Pad0;             // written, so the block never carries stale bytes
-    uint  Pad1;             // the terrain's b0 is fourteen DWORDs; this block has to be too
+    uint  Pad1;             // the terrain's b0 is sixteen DWORDs; this block has to be too
     uint  Pad2;
+    uint  Pad3;
+    uint  Pad4;
 };
 
 // The terrain's frame block, field for field: the light and the camera. Kept in both files

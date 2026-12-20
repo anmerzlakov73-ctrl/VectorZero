@@ -109,6 +109,9 @@ struct TerrainConstants
     int   CellOffsetX;      // where the rectangle's first vertex sits in the ring's grid
     int   CellOffsetZ;      // (the clip moves it; parity comes from the world xz now,
                             // these keep the ring-local origin explicit)
+    uint  AlbedoSlot;       // bindless heap slot of the BC1 albedo array (the pixel
+                            // shader's direct-heap path reads it; unused here)
+    uint  HasCustomTextures;// 0 = the cooked neutral stub, 1 = user texture files
 };
 
 // Mirrors TerrainDetail in TerrainPass.h. The name is the direction of the neighbour

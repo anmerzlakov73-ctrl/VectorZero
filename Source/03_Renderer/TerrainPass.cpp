@@ -1,5 +1,6 @@
 #include "03_Renderer/TerrainPass.h"
 #include "01_Core/Math/Math.h"   // IsFinite, the gate on a frustum plane and an eye
+#include "01_Core/Texture/VTex.h" // the .vtex the albedo array is cooked into (shared format)
 
 #if defined(_MSC_VER)
 #include <windows.h>        // HRESULT/E_FAIL, and the same order PipelineState.cpp uses
@@ -252,6 +253,387 @@ namespace VZ
             return ok;
 #endif
         }
+
+        // -----------------------------------------------------------------------
+        // The terrain's albedo array.
+        //
+        // The cooked .vtex read as subresource slices - four BC1 layers, each layer's
+        // mip chain at the aligned row pitch - plus the dimensions the GPU texture is
+        // created with and whether the file carries the user's textures or the neutral
+        // stub. Same lifetime rule as s_Heights: one read at load, one upload, no
+        // second copy kept in the process.
+        //
+        // A file that is missing, truncated, or not a vtex is NOT a launch failure: it
+        // falls back to the stub exactly as the height map falls back to its generator,
+        // and s_AlbedoProblem says why. What never falls through silently is a file
+        // that parses but is not the format this shader samples - that becomes the
+        // stub too, with the reason attached. Either way the draw gets a real t2 and a
+        // real [3] table; only HasCustomTextures differs, and that is one root constant.
+        constexpr u64 kMaxAlbedoFileBytes =
+            VTex::FileBytes(VTex::kMaxDimension, VTex::kMaxDimension,
+                            VTex::MipCount(VTex::kMaxDimension, VTex::kMaxDimension),
+                            VTex::kLayerCount);
+        constexpr u32 kMaxAlbedoSlices =
+            VTex::kLayerCount * VTex::MipCount(VTex::kMaxDimension, VTex::kMaxDimension);
+
+        u8 s_AlbedoFile[kMaxAlbedoFileBytes] = {};
+        u64 s_AlbedoFileBytes = 0ull;
+        u32 s_AlbedoWidth = 0u;
+        u32 s_AlbedoHeight = 0u;
+        u32 s_AlbedoMips = 0u;
+        u8 s_AlbedoHasCustom = 0u;
+        const wchar_t* s_AlbedoProblem = nullptr;
+        bool s_AlbedoFromFile = false;
+
+        struct AlbedoSlice
+        {
+            const u8* Data;
+            u64       Bytes;
+        };
+        AlbedoSlice s_AlbedoSlices[kMaxAlbedoSlices] = {};
+        u32 s_AlbedoSliceCount = 0u;
+
+        // The neutral stub in slice form: four 4 x 4 BC1 layers, one mip, flag 0.
+        // Bytes come from the container's own layout math so the slices cannot drift
+        // from what BuildStub wrote.
+        void UseAlbedoStub(const wchar_t* problem) noexcept
+        {
+            s_AlbedoProblem = problem;
+            s_AlbedoHasCustom = 0u;
+            s_AlbedoFromFile = false;
+            s_AlbedoFileBytes = VTex::BuildStub(s_AlbedoFile, sizeof(s_AlbedoFile));
+            s_AlbedoWidth = VTex::kMinDimension;
+            s_AlbedoHeight = VTex::kMinDimension;
+            s_AlbedoMips = 1u;
+            s_AlbedoSliceCount = VTex::kLayerCount;
+            for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+            {
+                const u32 subresource = layer * s_AlbedoMips;
+                s_AlbedoSlices[layer].Data =
+                    s_AlbedoFile + sizeof(VTex::Header) +
+                    VTex::SubresourceOffset(subresource, s_AlbedoWidth, s_AlbedoHeight,
+                                            s_AlbedoMips);
+                s_AlbedoSlices[layer].Bytes =
+                    VTex::SubresourceBytes(s_AlbedoWidth, s_AlbedoHeight);
+            }
+        }
+
+        // Reads the cooked albedo array into s_AlbedoFile and slices it. Never returns
+        // false: every failure path installs the stub, because a launch without user
+        // textures is a supported configuration, not a broken one - that is the entire
+        // CI story. Returns nothing; the state after the call is always drawable.
+        void LoadAlbedoVtex(const wchar_t* path) noexcept
+        {
+            s_AlbedoProblem = nullptr;
+            s_AlbedoFromFile = false;
+
+#if !defined(_MSC_VER)
+            (void)path;
+            UseAlbedoStub(L"cooked textures need a Windows build");
+#else
+            if ((path == nullptr) || (path[0] == L'\0'))
+            {
+                UseAlbedoStub(L"no cooked albedo was named");
+                return;
+            }
+
+            const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+            {
+                UseAlbedoStub(L"the cooked albedo could not be opened");
+                return;
+            }
+
+            LARGE_INTEGER size{};
+            VTex::Header header{};
+            const wchar_t* problem = nullptr;
+            bool readOk = false;
+
+            do
+            {
+                if ((GetFileSizeEx(file, &size) == FALSE) ||
+                    (size.QuadPart < static_cast<LONGLONG>(sizeof(VTex::Header))))
+                {
+                    problem = L"the cooked albedo is smaller than its header";
+                    break;
+                }
+
+                DWORD headerRead = 0u;
+                if ((ReadFile(file, &header, static_cast<DWORD>(sizeof(header)),
+                              &headerRead, nullptr) == FALSE) ||
+                    (headerRead != sizeof(header)))
+                {
+                    problem = L"the cooked albedo header could not be read";
+                    break;
+                }
+
+                // Every field the shader and the upload depend on, checked before a
+                // single payload byte is trusted: magic and version (some other file
+                // with a plausible size), BC1 sRGB (the only format the pixel shader
+                // samples), four layers (the array it declares), power-of-two sides in
+                // the container's range, and a mip count that matches the geometry -
+                // a chain that stops short of 4 x 4 would leave the top mips to be
+                // invented by the driver.
+                const bool dimensionsPlausible =
+                    (header.Width >= VTex::kMinDimension) &&
+                    (header.Height >= VTex::kMinDimension) &&
+                    (header.Width <= VTex::kMaxDimension) &&
+                    (header.Height <= VTex::kMaxDimension) &&
+                    ((header.Width & (header.Width - 1u)) == 0u) &&
+                    ((header.Height & (header.Height - 1u)) == 0u);
+                const bool mipsMatch =
+                    (header.MipLevels == VTex::MipCount(header.Width, header.Height));
+
+                if (header.Magic != VTex::kMagic)
+                {
+                    problem = L"the cooked albedo is not a VVTX file";
+                }
+                else if (header.Version != VTex::kVersion)
+                {
+                    problem = L"the cooked albedo has a version this build does not know";
+                }
+                else if (header.Format != VTex::kFormatBc1Srgb)
+                {
+                    problem = L"the cooked albedo is not BC1 sRGB";
+                }
+                else if (header.LayerCount != VTex::kLayerCount)
+                {
+                    problem = L"the cooked albedo does not have exactly four layers";
+                }
+                else if (!dimensionsPlausible)
+                {
+                    problem = L"the cooked albedo is not a power of two in 4 .. 1024";
+                }
+                else if (!mipsMatch)
+                {
+                    problem = L"the cooked albedo's mip count does not match its size";
+                }
+                else if (size.QuadPart !=
+                         static_cast<LONGLONG>(VTex::FileBytes(header.Width, header.Height,
+                                                               header.MipLevels,
+                                                               header.LayerCount)))
+                {
+                    problem = L"the cooked albedo is not the size its header describes";
+                }
+                if (problem != nullptr) break;
+
+                // The payload: read as one block - the file is packed tightly, and the
+                // slices below walk it with the container's own offsets.
+                const u64 payloadBytes = static_cast<u64>(size.QuadPart) -
+                                         static_cast<u64>(sizeof(VTex::Header));
+                if ((sizeof(VTex::Header) + payloadBytes) > kMaxAlbedoFileBytes)
+                {
+                    problem = L"the cooked albedo is larger than this build expects";
+                    break;
+                }
+
+                DWORD payloadRead = 0u;
+                if ((ReadFile(file, s_AlbedoFile + sizeof(VTex::Header),
+                              static_cast<DWORD>(payloadBytes), &payloadRead, nullptr) == FALSE) ||
+                    (payloadRead != payloadBytes))
+                {
+                    problem = L"the cooked albedo payload could not be read";
+                    break;
+                }
+
+                std::memcpy(s_AlbedoFile, &header, sizeof(header));
+                s_AlbedoFileBytes = static_cast<u64>(size.QuadPart);
+                s_AlbedoWidth = header.Width;
+                s_AlbedoHeight = header.Height;
+                s_AlbedoMips = header.MipLevels;
+                s_AlbedoHasCustom =
+                    static_cast<u8>((header.HasCustomTextures != 0u) ? 1u : 0u);
+                s_AlbedoFromFile = true;
+                s_AlbedoProblem = nullptr;
+
+                // Subresource order is the one D3D12 walks: layer * mips + mip.
+                s_AlbedoSliceCount = header.LayerCount * header.MipLevels;
+                for (u32 subresource = 0u; subresource < s_AlbedoSliceCount; ++subresource)
+                {
+                    s_AlbedoSlices[subresource].Data =
+                        s_AlbedoFile + sizeof(VTex::Header) +
+                        VTex::SubresourceOffset(subresource, header.Width, header.Height,
+                                                header.MipLevels);
+                    s_AlbedoSlices[subresource].Bytes =
+                        VTex::SubresourceBytes(VTex::MipDimension(header.Width,
+                                                                  subresource % header.MipLevels),
+                                               VTex::MipDimension(header.Height,
+                                                                  subresource % header.MipLevels));
+                }
+                readOk = true;
+            }
+            while (false);
+
+            (void)CloseHandle(file);
+
+            if (!readOk)
+            {
+                // The stub, with whatever the file actually complained about - the
+                // reason is quoted by the caller's trace so "why is the ground
+                // procedural" is answerable without a debugger.
+                UseAlbedoStub((problem != nullptr) ? problem
+                                                   : L"the cooked albedo could not be read");
+            }
+#endif
+        }
+
+        // The general texture upload the albedo array needs: the same one-shot staging
+        // copy as UploadHeightmap, but over every subresource of an array. Each layer's
+        // rows land at the *device's* footprints - 256-byte row pitch, the runtime's own
+        // subresource placement - which is why the file is walked slice by slice instead
+        // of being memcpy'd as one blob: the vtex packs rows tightly aligned but its
+        // offsets are its own, and only the row geometry is guaranteed to agree. It does
+        // agree (both sides align rows to 256), so each slice is one memcpy.
+        bool UploadTextureSlices(ID3D12Device* device,
+                                 ID3D12CommandQueue* queue,
+                                 ID3D12Resource* texture,
+                                 const AlbedoSlice* slices,
+                                 u32 sliceCount) noexcept
+        {
+#if !defined(_MSC_VER)
+            (void)device; (void)queue; (void)texture; (void)slices; (void)sliceCount;
+            return false;
+#else
+            if ((device == nullptr) || (queue == nullptr) || (texture == nullptr) ||
+                (slices == nullptr) || (sliceCount == 0u) || (sliceCount > kMaxAlbedoSlices))
+            {
+                return false;
+            }
+
+            D3D12_RESOURCE_DESC desc = texture->GetDesc();
+
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[kMaxAlbedoSlices] = {};
+            UINT rowCounters[kMaxAlbedoSlices] = {};
+            UINT64 rowSizes[kMaxAlbedoSlices] = {};
+            UINT64 totalBytes = 0ull;
+            device->GetCopyableFootprints(&desc, 0u, sliceCount, 0ull, footprints,
+                                          rowCounters, rowSizes, &totalBytes);
+            if (totalBytes == 0ull) return false;
+
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            uploadHeap.CreationNodeMask = 1;
+            uploadHeap.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC stagingDesc{};
+            stagingDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            stagingDesc.Width = totalBytes;
+            stagingDesc.Height = 1;
+            stagingDesc.DepthOrArraySize = 1;
+            stagingDesc.MipLevels = 1;
+            stagingDesc.Format = DXGI_FORMAT_UNKNOWN;
+            stagingDesc.SampleDesc.Count = 1;
+            stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            ID3D12Resource* staging = nullptr;
+            if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE,
+                                                       &stagingDesc,
+                                                       D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                       nullptr, IID_PPV_ARGS(&staging))))
+            {
+                return false;
+            }
+
+            void* mapped = nullptr;
+            const D3D12_RANGE readRange{ 0, 0 };        // the CPU never reads this buffer
+            if (FAILED(staging->Map(0, &readRange, &mapped)) || (mapped == nullptr))
+            {
+                staging->Release();
+                return false;
+            }
+
+            for (u32 slice = 0u; slice < sliceCount; ++slice)
+            {
+                const u64 room = footprints[slice].Footprint.RowPitch *
+                                 static_cast<u64>(rowCounters[slice]);
+                if ((slices[slice].Data == nullptr) || (slices[slice].Bytes > room))
+                {
+                    staging->Unmap(0, nullptr);
+                    staging->Release();
+                    return false;
+                }
+                std::memcpy(static_cast<u8*>(mapped) + footprints[slice].Offset,
+                            slices[slice].Data, static_cast<std::size_t>(slices[slice].Bytes));
+            }
+            staging->Unmap(0, nullptr);
+
+            bool ok = false;
+            ID3D12CommandAllocator* allocator = nullptr;
+            ID3D12GraphicsCommandList* list = nullptr;
+            ID3D12Fence* fence = nullptr;
+            HANDLE event = nullptr;
+
+            do
+            {
+                if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          IID_PPV_ARGS(&allocator)))) break;
+                if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator,
+                                                     nullptr, IID_PPV_ARGS(&list)))) break;
+
+                // Every subresource, then one barrier for all of them: the texture was
+                // created in COPY_DEST, so the copies need no barrier before - only the
+                // one after, which is what the first draw expects.
+                for (u32 slice = 0u; slice < sliceCount; ++slice)
+                {
+                    D3D12_TEXTURE_COPY_LOCATION destination{};
+                    destination.pResource = texture;
+                    destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    destination.SubresourceIndex = slice;
+
+                    D3D12_TEXTURE_COPY_LOCATION source{};
+                    source.pResource = staging;
+                    source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    source.PlacedFootprint = footprints[slice];
+
+                    list->CopyTextureRegion(&destination, 0u, 0u, 0u, &source, nullptr);
+                }
+
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Transition.pResource = texture;
+                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                list->ResourceBarrier(1u, &barrier);
+
+                if (FAILED(list->Close())) break;
+
+                ID3D12CommandList* lists[] = { list };
+                queue->ExecuteCommandLists(1u, lists);
+
+                if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+                    break;
+
+                event = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
+                if (event == nullptr) break;
+
+                constexpr u64 kSignalValue = 1ull;
+                if (FAILED(queue->Signal(fence, kSignalValue))) break;
+
+                if (fence->GetCompletedValue() < kSignalValue)
+                {
+                    if (FAILED(fence->SetEventOnCompletion(kSignalValue, event))) break;
+                    // Bounded, like every other upload here: a queue that never makes
+                    // progress must fail the load, not hang the process.
+                    constexpr DWORD kTimeoutMilliseconds = 30000u;
+                    if (WaitForSingleObject(event, kTimeoutMilliseconds) != WAIT_OBJECT_0) break;
+                }
+
+                ok = true;
+            }
+            while (false);
+
+            if (event != nullptr) (void)CloseHandle(event);
+            if (fence != nullptr) fence->Release();
+            if (list != nullptr) list->Release();
+            if (allocator != nullptr) allocator->Release();
+            staging->Release();
+
+            return ok;
+#endif
+        }
     }
 
     bool TerrainPass::Initialize(ID3D12Device* device,
@@ -262,6 +644,7 @@ namespace VZ
                                  Rhi::BindlessHeap& bindlessHeap,
                                  ID3D12CommandQueue* uploadQueue,
                                  const wchar_t* heightmapPath,
+                                 const wchar_t* albedoPath,
                                  const wchar_t* debugName) noexcept
     {
         Shutdown();
@@ -271,8 +654,18 @@ namespace VZ
 
         const void* vertexShader = shaders.Bytecode(ShaderCache::Id::TerrainVS);
         const u32 vertexShaderSize = shaders.Size(ShaderCache::Id::TerrainVS);
-        const void* pixelShader = shaders.Bytecode(ShaderCache::Id::TerrainPS);
-        const u32 pixelShaderSize = shaders.Size(ShaderCache::Id::TerrainPS);
+
+        // The grade is one body compiled twice: PSMain (ps_6_6) reaches the albedo
+        // array through ResourceDescriptorHeap[slot], PSMainTable (ps_6_0) through root
+        // parameter [3]. The choice follows the binding mode the root signature below is
+        // built with, so a PSO can never carry a blob whose binding model contradicts
+        // the signature it is validated against - the whole reason the pair exists.
+        const ShaderCache::Id pixelShaderId =
+            (mode == Rhi::RootSignature::BindingMode::DescriptorTable)
+                ? ShaderCache::Id::TerrainTablePS
+                : ShaderCache::Id::TerrainPS;
+        const void* pixelShader = shaders.Bytecode(pixelShaderId);
+        const u32 pixelShaderSize = shaders.Size(pixelShaderId);
         // The scale references are a second pair of entry points in the same two files -
         // same root signature, same t1, same b1 - so they cost two blobs and no new state.
         const void* landmarkVertexShader = shaders.Bytecode(ShaderCache::Id::TerrainLandmarkVS);
@@ -291,14 +684,16 @@ namespace VZ
         // ---- root signature ---------------------------------------------------
         //
         // The same two-parameter shape the mesh pass uses (b0 root constants, b1 root
-        // CBV) plus one parameter of its own: [2], a single-descriptor SRV table at t1
-        // and its static linear CLAMP sampler at s0 - the world height field. It is
-        // [2] in both binding modes, so a draw binds it at the same index whichever mode
-        // the process runs in. The unbounded t0 table the other passes get is deliberately
-        // absent here: an unbounded range from t0 claims the rest of space 0 and would
-        // overlap this t1 range (the PSO then fails with E_INVALIDARG), and this shader
-        // reads nothing at t0.
-        if (!m_RootSignature.InitializeWithHeightmap(device, mode, kRootConstantCount, true, debugName))
+        // CBV) plus two parameters of its own: [2], a single-descriptor SRV table at t1
+        // with its static linear CLAMP sampler at s0 - the world height field; and [3],
+        // the same table shape at t2 with a static anisotropic (8x) sampler at s1 - the
+        // four-layer BC1 albedo array. Both are [2] and [3] in both binding modes, so a
+        // draw binds them at the same indices whichever mode the process runs in. The
+        // unbounded t0 table the other passes get is deliberately absent here: an
+        // unbounded range from t0 claims the rest of space 0 and would overlap these
+        // t1/t2 ranges (the PSO then fails with E_INVALIDARG), and these shaders read
+        // nothing at t0.
+        if (!m_RootSignature.InitializeWithTerrain(device, mode, kRootConstantCount, true, debugName))
         {
             m_LastResult = m_RootSignature.LastResult();
             return false;
@@ -309,6 +704,18 @@ namespace VZ
         // Loaded, uploaded and registered before the PSOs, so a signature the shader
         // cannot sample from fails here instead of at the first draw.
         if (!CreateHeightmapTexture(device, uploadQueue, bindlessHeap, heightmapPath))
+        {
+            m_RootSignature.Shutdown();
+            return false;
+        }
+
+        // ---- the terrain's albedo array ---------------------------------------
+        //
+        // Same rule, same position in the sequence: the t2 descriptor exists before any
+        // PSO is validated against the signature that declares it. LoadAlbedoVtex never
+        // fails the launch (missing file = neutral stub = the CI configuration); only
+        // the resource or the SRV themselves failing is fatal here.
+        if (!CreateAlbedoTexture(device, uploadQueue, bindlessHeap, albedoPath))
         {
             m_RootSignature.Shutdown();
             return false;
@@ -390,13 +797,24 @@ namespace VZ
             m_HeightmapTexture->Release();
             m_HeightmapTexture = nullptr;
         }
+        if (m_AlbedoTexture != nullptr)
+        {
+            m_AlbedoTexture->Release();
+            m_AlbedoTexture = nullptr;
+        }
         if (m_BindlessHeap != nullptr)
         {
+            // Release() treats kInvalidSlot as a no-op, so a pass that failed before
+            // its SRVs were created still shuts down cleanly.
             m_BindlessHeap->Release(m_HeightmapSlot);
+            m_BindlessHeap->Release(m_AlbedoSlot);
             m_BindlessHeap = nullptr;
         }
         m_HeightmapSlot = 0u;
         m_HeightmapTable = D3D12_GPU_DESCRIPTOR_HANDLE{};
+        m_AlbedoSlot = 0u;
+        m_AlbedoTable = D3D12_GPU_DESCRIPTOR_HANDLE{};
+        m_HasCustomTextures = 0u;
         m_WireframeEnabled = false;
         m_Enabled = true;
         m_LandmarksEnabled = false;
@@ -647,6 +1065,86 @@ namespace VZ
         return true;
 #endif
     }
+
+    bool TerrainPass::CreateAlbedoTexture(ID3D12Device* device,
+                                          ID3D12CommandQueue* uploadQueue,
+                                          Rhi::BindlessHeap& bindlessHeap,
+                                          const wchar_t* path) noexcept
+    {
+#if !defined(_MSC_VER)
+        (void)device; (void)uploadQueue; (void)bindlessHeap; (void)path;
+        return false;
+#else
+        if ((device == nullptr) || (uploadQueue == nullptr) || !bindlessHeap.IsValid())
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        // The load never fails: no file, a bad file, a foreign format - all of them end
+        // in the neutral stub with a reason attached, which is the same state a CI run
+        // cooks. What the caller gets either way is a drawable array at t2 and a flag
+        // that says which of the two it is.
+        (void)LoadAlbedoVtex(path);
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = 1;
+        heap.VisibleNodeMask = 1;
+
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = s_AlbedoWidth;
+        desc.Height = s_AlbedoHeight;
+        desc.DepthOrArraySize = static_cast<UINT16>(VTex::kLayerCount);
+        desc.MipLevels = static_cast<UINT16>(s_AlbedoMips);
+        desc.Format = DXGI_FORMAT_BC1_UNORM_SRGB;    // the container's kFormatBc1Srgb
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        // COPY_DEST on creation, like the height field: filled once, and the upload's
+        // own barrier is what moves it to a shader-read state before the first draw.
+        HRESULT result = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&m_AlbedoTexture));
+        m_LastResult = static_cast<long>(result);
+        if (FAILED(result) || (m_AlbedoTexture == nullptr))
+        {
+            m_AlbedoTexture = nullptr;
+            return false;
+        }
+        (void)m_AlbedoTexture->SetName(L"VectorZero Terrain Albedo");
+
+        if (!UploadTextureSlices(device, uploadQueue, m_AlbedoTexture, s_AlbedoSlices,
+                                 s_AlbedoSliceCount))
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        // One array SRV - four slices through a single descriptor - and the GPU handle
+        // root parameter [3] is set from. The same descriptor is what the direct-heap
+        // pixel shader reads through its slot, so one write serves both binding modes.
+        m_AlbedoSlot = bindlessHeap.CreateTextureArraySrv(m_AlbedoTexture,
+                                                          DXGI_FORMAT_BC1_UNORM_SRGB,
+                                                          VTex::kLayerCount, 0u, s_AlbedoMips);
+        if (m_AlbedoSlot == Rhi::BindlessHeap::kInvalidSlot)
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        m_BindlessHeap = &bindlessHeap;
+        m_AlbedoTable = bindlessHeap.GpuHandleFor(m_AlbedoSlot);
+        m_HasCustomTextures = s_AlbedoHasCustom;
+        return true;
+#endif
+    }
+
+    const wchar_t* TerrainPass::LastAlbedoProblem() noexcept { return s_AlbedoProblem; }
+    bool TerrainPass::HasCustomAlbedo() noexcept { return (s_AlbedoHasCustom != 0u); }
 
     void TerrainPass::AppendRect(const TerrainDetail::ClippedRect& clipped, u32 ring, u32 lod) noexcept
     {
@@ -1288,7 +1786,7 @@ namespace VZ
         // grid. The CPU has already clipped it to the field, so the shader places the cells
         // it is told and nothing else.
         //
-        // b1 once, then one draw per rectangle with its own fourteen root constants. The
+        // b1 once, then one draw per rectangle with its own sixteen root constants. The
         // frame block (matrices, camera, colour, the light, the haze) is shared by all of
         // them, so it is bound outside the loop; everything that differs between rectangles
         // is in b0. Sixty-five draws is the most a frame can have: the block and eight rings -
@@ -1299,12 +1797,18 @@ namespace VZ
         // the same root index in both binding modes - see RootSignature.
         commandList->SetGraphicsRootDescriptorTable(2, m_HeightmapTable);
 
+        // [3] once: the albedo array, stub or not. The handle is valid either way (the
+        // pass only reaches Record() after both SRVs were created), and a table the
+        // signature declares but a draw never sets is exactly what the debug layer
+        // flags - so this is bound unconditionally, next to the height field.
+        commandList->SetGraphicsRootDescriptorTable(3, m_AlbedoTable);
+
         for (u32 index = 0; index < m_RectCount; ++index)
         {
             const Rect& rect = m_Rects[index];
 
             // Outside the frustum, or proved hidden behind nearer ground by the Hi-Z
-            // test: neither the fourteen root constants nor the draw, which is the whole
+            // test: neither the sixteen root constants nor the draw, which is the whole
             // saving. The list itself keeps every rectangle, because the trace and the
             // tests read the list and the frame reads the flags. The list order is the
             // clipmap's own - the block first, rings outward - so this loop submits near
@@ -1330,6 +1834,12 @@ namespace VZ
             draw.MorphEndMetres = rect.MorphEndMetres;
             draw.CellOffsetX = rect.CellOffsetX;
             draw.CellOffsetZ = rect.CellOffsetZ;
+            // The albedo words: the heap slot the pixel shader indexes (direct-heap
+            // mode) and the flag that decides grade-or-texture. Uniform across every
+            // rectangle of the frame - the file does not change mid-frame - but they
+            // ride b0 because b0 is where per-draw values live and these cost two words.
+            draw.AlbedoSlot = m_AlbedoSlot;
+            draw.HasCustomTextures = m_HasCustomTextures;
 
             commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
             commandList->DrawInstanced(draw.VertexCount, 1u, 0u, 0u);
@@ -1338,7 +1848,7 @@ namespace VZ
         // ---- the scale references ('B') --------------------------------------------
         //
         // The same root signature, the same b1, the same t1: only the pipeline state and
-        // the fourteen DWORDs change meaning. One draw per landmark - a tree is two boxes
+        // the sixteen DWORDs change meaning. One draw per landmark - a tree is two boxes
         // (trunk and crown) in one 72-vertex draw, a block is one 36-vertex box - because
         // the field yields up to 64 of them (60 with the current ground) and a buffer
         // would be more machinery than the thing it draws.
