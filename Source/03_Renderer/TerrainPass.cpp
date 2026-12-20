@@ -442,7 +442,8 @@ namespace VZ
                 s_AlbedoWidth = header.Width;
                 s_AlbedoHeight = header.Height;
                 s_AlbedoMips = header.MipLevels;
-                s_AlbedoHasCustom = (header.HasCustomTextures != 0u) ? 1u : 0u;
+                s_AlbedoHasCustom =
+                    static_cast<u8>((header.HasCustomTextures != 0u) ? 1u : 0u);
                 s_AlbedoFromFile = true;
                 s_AlbedoProblem = nullptr;
 

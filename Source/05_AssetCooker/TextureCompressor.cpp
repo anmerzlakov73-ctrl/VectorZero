@@ -293,7 +293,8 @@ namespace VZ
                     destination[(x * 4u) + 0u] = pixel[2];     // R
                     destination[(x * 4u) + 1u] = pixel[1];     // G
                     destination[(x * 4u) + 2u] = pixel[0];     // B
-                    destination[(x * 4u) + 3u] = (bitsPerPixel == 32u) ? pixel[3] : 255u;
+                    destination[(x * 4u) + 3u] =
+                        static_cast<u8>((bitsPerPixel == 32u) ? pixel[3] : 255u);
                 }
             }
 
@@ -381,7 +382,8 @@ namespace VZ
                     destination[(x * 4u) + 0u] = pixel[2];     // R
                     destination[(x * 4u) + 1u] = pixel[1];     // G
                     destination[(x * 4u) + 2u] = pixel[0];     // B
-                    destination[(x * 4u) + 3u] = (depth == 32u) ? pixel[3] : 255u;
+                    destination[(x * 4u) + 3u] =
+                        static_cast<u8>((depth == 32u) ? pixel[3] : 255u);
                 }
             }
 
@@ -1101,7 +1103,8 @@ namespace VZ
                             // never be observed. The checkerboard puts two black and
                             // two white texels under every block - at this level and
                             // every one below it - so one texel proves the whole chain.
-                            const u8 value = (((x + y) & 1u) != 0u) ? 255u : 0u;
+                            const u8 value =
+                                static_cast<u8>((((x + y) & 1u) != 0u) ? 255u : 0u);
                             u8* texel = base.Rgba + ((y * 8u + x) * 4u);
                             texel[0] = value;
                             texel[1] = value;
