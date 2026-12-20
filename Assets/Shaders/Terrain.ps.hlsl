@@ -36,11 +36,14 @@
 //               Assets/Terrain/Textures, the cooker's BC1 array (root parameter [3] at
 //               t2; ResourceDescriptorHeap[slot] on the direct-heap path) replaces the
 //               grade's colours: triplanar projection so nothing stretches down a
-//               cliff, four layers blended by height and steepness, sampled through
-//               the static 8x anisotropic sampler at s1. With no files the cooker
-//               writes a neutral stub and HasCustomTextures is 0, so this branch never
-//               runs - the procedural grade *is* the shipped look, which is why CI's
-//               frames do not change by a single pixel.
+//               cliff at a 10 m repeat, four layers blended by height and steepness,
+//               each layer anti-tiled (straight tap plus a ~37 degree rotated,
+//               golden-ratio-scaled tap cross-faded by a ~46 m smooth noise), sampled
+//               through the static 8x anisotropic sampler at s1. With no files the
+//               cooker writes a neutral stub and HasCustomTextures is 0; that branch
+//               is [branch], so not one albedo fetch is issued - the procedural
+//               grade *is* the shipped look, which is why CI's frames do not change
+//               by a single pixel.
 //   air         one directional light from the frame block: N.L, no specular (the ground
 //               is rough everywhere), plus a hemisphere ambient - sky above, warm bounce
 //               below - and a bluish haze that thickens with distance and thins with the
@@ -541,14 +544,26 @@ float3 LinearToSrgb(float3 linearRgb)
                   SrgbEncode(linearRgb.b));
 }
 
-// One texture repeat every 4 m of world space, on each of the three axis planes,
+// One texture repeat every 10 m of world space, on each of the three axis planes,
 // weighted by |normal|^4: the plane facing the eye carries the sample, the other
 // two close the seams around corners. A 2D projection stretched down a cliff is
-// exactly the smear this exists to avoid - a3D field of world positions has no
-// stretching on any surface, whichever way it faces.
-static const float kAlbedoTileMetres = 4.0f;
+// exactly the smear this exists to avoid - a 3D field of world positions has no
+// stretching on any surface, whichever way it faces. The 8 .. 12 m band is the
+// size where a tile's own detail still reads close up but the repeat count from
+// altitude drops far enough that the eye stops resolving individual squares.
+static const float kAlbedoTileMetres = 10.0f;
 
-float4 SampleTriplanar(Texture2DArray albedo, float3 worldPos, float3 normal, float layer)
+float2 RotateUv(float2 uv, float rotationCos, float rotationSin)
+{
+    return float2((uv.x * rotationCos) - (uv.y * rotationSin),
+                  (uv.x * rotationSin) + (uv.y * rotationCos));
+}
+
+// One plane of the triplanar projection at an arbitrary rotation and repeat
+// scale: the rotation is what makes the anti-tiling pair below incommensurable
+// with the straight tap instead of a second copy of the same lattice.
+float4 SampleTriplanar(Texture2DArray albedo, float3 worldPos, float3 normal, float layer,
+                       float rotationCos, float rotationSin, float uvScale)
 {
     float3 weights = abs(normal);
     weights *= weights;
@@ -557,19 +572,40 @@ float4 SampleTriplanar(Texture2DArray albedo, float3 worldPos, float3 normal, fl
     weights = (total > 1e-6f) ? (weights / total)
                               : float3(0.3333f, 0.3333f, 0.3333f);
 
-    const float scale = 1.0f / kAlbedoTileMetres;
-    const float4 alongX = albedo.Sample(g_Aniso, float3(worldPos.zy * scale, layer));
-    const float4 alongY = albedo.Sample(g_Aniso, float3(worldPos.xz * scale, layer));
-    const float4 alongZ = albedo.Sample(g_Aniso, float3(worldPos.xy * scale, layer));
+    const float scale = uvScale / kAlbedoTileMetres;
+    const float4 alongX = albedo.Sample(
+        g_Aniso, float3(RotateUv(worldPos.zy * scale, rotationCos, rotationSin), layer));
+    const float4 alongY = albedo.Sample(
+        g_Aniso, float3(RotateUv(worldPos.xz * scale, rotationCos, rotationSin), layer));
+    const float4 alongZ = albedo.Sample(
+        g_Aniso, float3(RotateUv(worldPos.xy * scale, rotationCos, rotationSin), layer));
     return (alongX * weights.x) + (alongY * weights.y) + (alongZ * weights.z);
+}
+
+// Anti-tiling: the same layer fetched twice - straight, and rotated ~37 degrees
+// with its repeat stretched by the golden ratio (0.618034, so the second lattice
+// is 10 m x 16.18 m against the first's 10 m x 10 m) - cross-faded by a smooth
+// low-frequency noise of the world position with a ~46 m period. The two lattices
+// never line up, the crossfade itself moves, and neither tap repeats at the
+// other's frequency, so from altitude the blend never resolves into a visible
+// grid; on the ground the straight tap carries the detail wherever the noise
+// sits low, and the rotated tap only takes over in slow patches.
+float4 SampleLayerAntiTiled(Texture2DArray albedo, float3 worldPos, float3 normal, float layer)
+{
+    const float blend = ValueNoise(worldPos.xz * (1.0f / 46.0f));
+    const float4 straight = SampleTriplanar(albedo, worldPos, normal, layer,
+                                            1.0f, 0.0f, 1.0f);
+    const float4 rotated = SampleTriplanar(albedo, worldPos, normal, layer,
+                                           0.7986f, 0.6018f, 0.618034f);
+    return lerp(straight, rotated, blend);
 }
 
 // Four layers, blended by height and steepness - the same geography the grade
 // encodes by hand: sand at the waterline (0 .. ~3 m), grass over the wet
 // lowlands, dirt on the dry slopes above them, rock on every face too steep to
 // hold soil and on the high ground. Weights are normalised to one; a layer whose
-// weight is negligible is not sampled at all, so a beach pixel pays two fetches
-// per dominant plane rather than four.
+// weight is negligible is not sampled at all, so a beach pixel pays the
+// anti-tiled pair of taps on its dominant planes rather than every layer at once.
 float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal)
 {
     const float height = worldPos.y;
@@ -590,19 +626,19 @@ float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal
     float3 colour = float3(0.0f, 0.0f, 0.0f);
     if (sandWeight > 0.002f)
     {
-        colour += SampleTriplanar(albedo, worldPos, normal, 0.0f).rgb * sandWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 0.0f).rgb * sandWeight;
     }
     if (grassWeight > 0.002f)
     {
-        colour += SampleTriplanar(albedo, worldPos, normal, 1.0f).rgb * grassWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 1.0f).rgb * grassWeight;
     }
     if (dirtWeight > 0.002f)
     {
-        colour += SampleTriplanar(albedo, worldPos, normal, 2.0f).rgb * dirtWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 2.0f).rgb * dirtWeight;
     }
     if (rockWeight > 0.002f)
     {
-        colour += SampleTriplanar(albedo, worldPos, normal, 3.0f).rgb * rockWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 3.0f).rgb * rockWeight;
     }
     return LinearToSrgb(colour);
 }
@@ -629,16 +665,17 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
     const float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
     const float curvature = Curvature(input.World.xz, distanceMetres);
 
-    float3 albedo;
+    // The grade first: at HasCustomTextures == 0 it is the whole path. The textured
+    // fetches sit behind [branch], so the uniform flag really is a branch and not a
+    // flattenable select - the empty-folder configuration issues not one texture
+    // fetch for the albedo array, whatever the compiler would have predicated.
+    float3 albedo = SurfaceAlbedo(input.World, normal, curvature, distanceMetres, grain);
+
+    [branch]
     if (g_Terrain.HasCustomTextures != 0u)
     {
-        // The user's files: BC1 layers through triplanar projection.
+        // The user's files: BC1 layers through triplanar projection with anti-tiling.
         albedo = SampleTerrainAlbedo(albedoTexture, input.World, normal);
-    }
-    else
-    {
-        // The cooked stub: the procedural grade, byte-for-byte what CI renders.
-        albedo = SurfaceAlbedo(input.World, normal, curvature, distanceMetres, grain);
     }
 
     // Direct light, wrapped a little so a slope facing away from the sun is shaded but not
