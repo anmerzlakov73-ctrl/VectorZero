@@ -10,22 +10,28 @@
 //   normal      the height field's gradient, per pixel, from four taps half a texel out;
 //               past 200 m the texel is smaller than a pixel, so the gradient stops being
 //               worth four more taps and the normal is left to the geometry.
-//   micro       procedural relief at 0.18 .. 3 m - erosion folds, beach ripple, gravel
-//               grain - and a ridged crack field on top, both faded in over the first
-//               200 m and out again, in world space so the same patch of ground has the
-//               same relief whichever ring drew it. This is the answer to a 2 m height
-//               field under half-metre geometry: the silhouette cannot carry detail
-//               finer than its texture, but the *shading* can, and that is what the eye
-//               reads as roughness instead of clay.
+//   micro       procedural relief as three octaves of 3D gradient noise on the world
+//               position - chips at 2.5 m, stones at 0.4 m, grain at 0.06 m - each
+//               faded out with distance, in world space so the same patch of ground has
+//               the same relief whichever ring drew it. 3D, not a height over xz: a
+//               cliff face and the plateau above it sample the same isotropic field, so
+//               nothing stretches down a wall and nothing bands along a contour. The
+//               normal comes from the noise's own analytic derivative (quintic fade, the
+//               full 3D gradient), not from finite differences - no staircases. This is
+//               the answer to a 2 m height field under half-metre geometry: the
+//               silhouette cannot carry detail finer than its texture, but the *shading*
+//               can, and that is what the eye reads as roughness instead of clay.
 //   cavity      the local curvature of the field, four taps four metres out: a gully is
 //               darker than its walls, a ridge crest lighter than its flanks. It is the
 //               term that makes the water's channels read as channels from the air.
 //   grade       wet dark sand at the waterline and light dry sand above it, dense
 //               tropical green on the wet flat ground in 50..200 m patches that follow a
-//               moisture noise and the slope's aspect, forest on the hills, and layered
-//               ochre-grey rock with vertical runoff streaks where the ground is steep
-//               enough to shed soil - a cliff is rock whatever height it stands at, and
-//               the snow line only takes the peaks where it can lie.
+//               moisture noise and the slope's aspect, forest on the hills, and
+//               ochre-grey rock blotched by a slow 3D noise - never layered by height,
+//               because bands keyed to elevation are contour lines, and a close-up of a
+//               buttress reads them as tree rings - with vertical runoff streaks where
+//               the ground is steep enough to shed soil. A cliff is rock whatever height
+//               it stands at, and the snow line only takes the peaks where it can lie.
 //   air         one directional light from the frame block: N.L, no specular (the ground
 //               is rough everywhere), plus a hemisphere ambient - sky above, warm bounce
 //               below - and a bluish haze that thickens with distance and thins with the
@@ -115,12 +121,13 @@ float TerrainHeight(float2 xz)
     return g_Heightmap.SampleLevel(g_LinearClamp, uv, 0.0f);
 }
 
-// ---- micro-relief ----------------------------------------------------------------
+// ---- noise ------------------------------------------------------------------------
 //
-// Four octaves of value noise, world-space, no texture: 3 m folds, 1.2 m gravel,
-// 0.45 m ripple and 0.18 m grain. Value noise rather than a gradient noise because the
-// derivative is taken by finite difference anyway, and because four hashes and a
-// smoothstep are all a pixel can afford at 1080p.
+// Two generators serve this file. The 2D value noise below is what the *grade* samples
+// at its patch scales (moisture, the slope edge, mottle) - large, cheap, xz-based. The
+// relief and the rock's blotching use the 3D gradient noise after it, because those are
+// the terms a close-up of a cliff exposes: a 2D field stretched down a vertical face,
+// and a height-keyed layer, are exactly what read as stretch marks and tree rings.
 
 float Hash(float2 p)
 {
@@ -143,17 +150,150 @@ float ValueNoise(float2 p)
     return lerp(lerp(a, b, s.x), lerp(c, d, s.x), s.y);
 }
 
-// Metres of relief at a world position, signed around zero. The amplitudes are small on
-// purpose: this is a *shading* device, not a second height field, and a bump that moved
-// the silhouette would have to be in the vertex shader and in the collision.
-float MicroRelief(float2 xz)
+// ---- 3D gradient noise, with its analytic derivative ------------------------------
+
+// Lattice integer -> three decorrelated values in 0..1. Sin-free, and the components are
+// decorrelated by the dot-product mix, which is what keeps the gradient directions from
+// collapsing onto one diagonal.
+float3 Hash33(float3 p)
 {
-    float metres = 0.55f * (ValueNoise(xz * (1.0f / 3.0f)) - 0.5f);
-    metres += 0.25f * (ValueNoise(xz * (1.0f / 1.2f)) - 0.5f);
-    metres += 0.10f * (ValueNoise(xz * (1.0f / 0.45f)) - 0.5f);
-    metres += 0.05f * (ValueNoise(xz * (1.0f / 0.18f) + 7.0f) - 0.5f);
-    return metres;
+    p = frac(p * float3(0.1031f, 0.1030f, 0.1029f));
+    p += dot(p, p.yxz + 33.33f);
+    return frac((p.xxy + p.yxx) * p.zyx);
 }
+
+// The unit gradient standing at a lattice corner. A degenerate hash (an all-half vector)
+// gets a fixed direction rather than a NaN from normalize.
+float3 CornerGradient(float3 cell)
+{
+    const float3 raw = Hash33(cell) * 2.0f - 1.0f;
+    const float len2 = dot(raw, raw);
+    return (len2 > 1e-6f) ? (raw * rsqrt(len2)) : float3(0.57735f, 0.57735f, 0.57735f);
+}
+
+// Classic Perlin 3D over the lattice: quintic fade, so the value is C2 and its
+// derivative is C1 - the smoothness a detail normal needs. Returns the noise (about
+// -0.7 .. 0.7) and its exact gradient with respect to p, in lattice units; the caller
+// scales by amplitude / wavelength to get a slope. Finite differences would undersample
+// the 0.06 m octave long before they undersampled the 2.5 m one, and their error is what
+// draws angular staircases on a close-up.
+float Noise3D(float3 p, out float3 grad)
+{
+    const float3 cell = floor(p);
+    const float3 f = p - cell;
+
+    // u = quintic(f), du/df = 30 f^2 (f - 1)^2.
+    const float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    const float3 du = 30.0f * f * f * (f - 1.0f) * (f - 1.0f);
+
+    const float3 g000 = CornerGradient(cell);
+    const float3 g100 = CornerGradient(cell + float3(1.0f, 0.0f, 0.0f));
+    const float3 g010 = CornerGradient(cell + float3(0.0f, 1.0f, 0.0f));
+    const float3 g110 = CornerGradient(cell + float3(1.0f, 1.0f, 0.0f));
+    const float3 g001 = CornerGradient(cell + float3(0.0f, 0.0f, 1.0f));
+    const float3 g101 = CornerGradient(cell + float3(1.0f, 0.0f, 1.0f));
+    const float3 g011 = CornerGradient(cell + float3(0.0f, 1.0f, 1.0f));
+    const float3 g111 = CornerGradient(cell + float3(1.0f, 1.0f, 1.0f));
+
+    const float k000 = dot(g000, f);
+    const float k100 = dot(g100, f);
+    const float k010 = dot(g010, f);
+    const float k110 = dot(g110, f);
+    const float k001 = dot(g001, f);
+    const float k101 = dot(g101, f);
+    const float k011 = dot(g011, f);
+    const float k111 = dot(g111, f);
+
+    const float k00 = k000 + u.x * (k100 - k000);
+    const float k01 = k010 + u.x * (k110 - k010);
+    const float k10 = k001 + u.x * (k101 - k001);
+    const float k11 = k011 + u.x * (k111 - k011);
+    const float n0 = k00 + u.y * (k01 - k00);
+    const float n1 = k10 + u.y * (k11 - k10);
+    const float value = n0 + u.z * (n1 - n0);
+
+    // The derivative has two parts: the interpolation weights moving with f (through du),
+    // and the corner dots themselves moving with f (each is dot(g, f)).
+    const float dvDuX = (k100 - k000) * (1.0f - u.y) * (1.0f - u.z) +
+                        (k110 - k010) * u.y * (1.0f - u.z) +
+                        (k101 - k001) * (1.0f - u.y) * u.z +
+                        (k111 - k011) * u.y * u.z;
+    const float dvDuY = (k01 - k00) * (1.0f - u.z) + (k11 - k10) * u.z;
+    const float dvDuZ = n1 - n0;
+
+    const float w000 = (1.0f - u.x) * (1.0f - u.y) * (1.0f - u.z);
+    const float w100 = u.x * (1.0f - u.y) * (1.0f - u.z);
+    const float w010 = (1.0f - u.x) * u.y * (1.0f - u.z);
+    const float w110 = u.x * u.y * (1.0f - u.z);
+    const float w001 = (1.0f - u.x) * (1.0f - u.y) * u.z;
+    const float w101 = u.x * (1.0f - u.y) * u.z;
+    const float w011 = (1.0f - u.x) * u.y * u.z;
+    const float w111 = u.x * u.y * u.z;
+
+    grad = float3(du.x * dvDuX, du.y * dvDuY, du.z * dvDuZ) +
+           (g000 * w000) + (g100 * w100) + (g010 * w010) + (g110 * w110) +
+           (g001 * w001) + (g101 * w101) + (g011 * w011) + (g111 * w111);
+    return value;
+}
+
+// The same field without the derivative - the grade's blotching needs the value only.
+float Noise3DValue(float3 p)
+{
+    const float3 cell = floor(p);
+    const float3 f = p - cell;
+    const float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+
+    const float k000 = dot(CornerGradient(cell), f);
+    const float k100 = dot(CornerGradient(cell + float3(1.0f, 0.0f, 0.0f)), f);
+    const float k010 = dot(CornerGradient(cell + float3(0.0f, 1.0f, 0.0f)), f);
+    const float k110 = dot(CornerGradient(cell + float3(1.0f, 1.0f, 0.0f)), f);
+    const float k001 = dot(CornerGradient(cell + float3(0.0f, 0.0f, 1.0f)), f);
+    const float k101 = dot(CornerGradient(cell + float3(1.0f, 0.0f, 1.0f)), f);
+    const float k011 = dot(CornerGradient(cell + float3(0.0f, 1.0f, 1.0f)), f);
+    const float k111 = dot(CornerGradient(cell + float3(1.0f, 1.0f, 1.0f)), f);
+
+    const float k00 = k000 + u.x * (k100 - k000);
+    const float k01 = k010 + u.x * (k110 - k010);
+    const float k10 = k001 + u.x * (k101 - k001);
+    const float k11 = k011 + u.x * (k111 - k011);
+    const float n0 = k00 + u.y * (k01 - k00);
+    const float n1 = k10 + u.y * (k11 - k10);
+    return n0 + u.z * (n1 - n0);
+}
+
+// Three octaves of that field around the camera: medium chips at 2.5 m (the shape of
+// broken rock), stones at 0.4 m, and grain at 0.06 m - the last one is what keeps a
+// surface half a metre from the eye from reading as a blurred patch. Returns the slope
+// the relief adds, as a 3D vector in metres-of-relief per metre-of-world (the octave's
+// amplitude over its wavelength, times the field's gradient), and the octaves' values
+// folded together for the grade's close-up grain. Each octave fades with its own
+// distance: below a pixel a gradient is pure aliasing, and the finest grain goes first.
+float3 DetailRelief(float3 worldPos, float distanceMetres, out float grain)
+{
+    float3 slope = 0.0f;
+    grain = 0.0f;
+
+    if (distanceMetres < 200.0f)
+    {
+        float3 grad = 0.0f;
+        float value = Noise3D(worldPos * (1.0f / 2.5f), grad);
+        float fade = saturate(1.0f - (distanceMetres * (1.0f / 200.0f)));
+        slope += grad * (0.15f * fade);
+        grain += value * (0.25f * fade);
+
+        value = Noise3D(worldPos * (1.0f / 0.4f), grad);
+        fade = saturate(1.0f - (distanceMetres * (1.0f / 120.0f)));
+        slope += grad * (0.16f * fade);
+        grain += value * (0.45f * fade);
+
+        value = Noise3D(worldPos * (1.0f / 0.06f), grad);
+        fade = saturate(1.0f - (distanceMetres * (1.0f / 30.0f)));
+        slope += grad * (0.20f * fade);
+        grain += value * (1.00f * fade);
+    }
+    return slope;
+}
+
 
 // Rock cracks: a ridged field - one minus the triangle wave of the noise - keeps only the
 // thin lines where the noise crosses its middle, which is what a fracture network looks
@@ -171,10 +311,12 @@ float RockCracks(float2 xz)
 
 // The field's normal at a point: the gradient by central differences half a texel out,
 // which is the finest the data has, and is what turns the ridge lines and the gully walls
-// into slopes instead of flat colour. Then the micro-relief's gradient, at its own scale,
-// added in the same plane, and with it the crack field's - a fracture is a shading line,
-// and a line in the normal is what makes it catch the light.
-float3 SurfaceNormal(float2 xz, float distanceMetres)
+// into slopes instead of flat colour. The detail relief arrives as a ready-made 3D slope
+// from DetailRelief - the noise's analytic gradient, so nothing here is finite-differenced
+// and no octave is undersampled - and is folded in through the surface's tangent plane:
+// the component along the normal is dropped, which is what lets one isotropic field bump
+// a cliff along its face and a plateau across it without either reading as stretched.
+float3 SurfaceNormal(float2 xz, float3 reliefSlope)
 {
     const float e = kNormalRadiusMetres;
 
@@ -183,32 +325,11 @@ float3 SurfaceNormal(float2 xz, float distanceMetres)
     const float hb = TerrainHeight(xz - float2(0.0f, e));
     const float hf = TerrainHeight(xz + float2(0.0f, e));
 
-    float2 gradient = float2(hr - hl, hf - hb) * (1.0f / (2.0f * e));
+    const float2 gradient = float2(hr - hl, hf - hb) * (1.0f / (2.0f * e));
+    const float3 base = normalize(float3(-gradient.x, 1.0f, -gradient.y));
 
-    // Relief fades with distance: past 200 m a 0.45 m ripple is smaller than a pixel and
-    // the gradient would be pure aliasing. Two bands so the transition is not a ring.
-    // `near` and `far` are reserved words in the older HLSL dialects; DXC 2021 is not
-    // required to accept them, and the C++ side has the same rule for windows.h. One
-    // spelling that cannot collide is cheaper than finding out which compiler cares.
-    const float nearField = saturate(1.0f - (distanceMetres * (1.0f / 200.0f)));
-    if (nearField > 0.0f)
-    {
-        const float m = 0.35f;
-        const float ml = MicroRelief(xz - float2(m, 0.0f));
-        const float mr = MicroRelief(xz + float2(m, 0.0f));
-        const float mb = MicroRelief(xz - float2(0.0f, m));
-        const float mf = MicroRelief(xz + float2(0.0f, m));
-        gradient += float2(mr - ml, mf - mb) * ((1.0f / (2.0f * m)) * nearField);
-
-        const float c = 0.55f;
-        const float cl = RockCracks(xz - float2(c, 0.0f));
-        const float cr = RockCracks(xz + float2(c, 0.0f));
-        const float cb = RockCracks(xz - float2(0.0f, c));
-        const float cf = RockCracks(xz + float2(0.0f, c));
-        gradient += float2(cr - cl, cf - cb) * ((1.0f / (2.0f * c)) * nearField * 0.6f);
-    }
-
-    return normalize(float3(-gradient.x, 1.0f, -gradient.y));
+    const float3 tangential = reliefSlope - (base * dot(reliefSlope, base));
+    return normalize(base - tangential);
 }
 
 // ---- cavity ------------------------------------------------------------------------
@@ -243,12 +364,18 @@ float3 MixColour(float3 low, float3 high, float t)
 // 130 m / 55 m noise - the 50..200 m patches the design asks for - tilted by the slope's
 // aspect: the face away from the sun holds water and goes greener, the face into it dries
 // out. The slope term takes over where the ground is steeper than about 35 degrees - a
-// cliff face is rock whatever height it is at - and the rock itself is layered ochre and
-// grey with vertical runoff streaks down the fall line. The peaks get snow only where it
-// can lie.
-float3 SurfaceAlbedo(float y, float3 normal, float2 xz, float curvature,
-                     float distanceMetres)
+// cliff face is rock whatever height it is at - and the rock itself is grey-ochre,
+// blotched by a slow 3D noise and cut by vertical runoff streaks down the fall line: no
+// height-keyed layers anywhere, because those are contour lines and a close-up of a
+// buttress reads them as tree rings. The `grain` argument is the detail relief's own
+// value, so rock and soil carry the fine texture the eye uses to judge distance. The
+// peaks get snow only where it can lie.
+float3 SurfaceAlbedo(float3 worldPos, float3 normal, float curvature,
+                     float distanceMetres, float grain)
 {
+    const float y = worldPos.y;
+    const float2 xz = worldPos.xz;
+
     const float3 abyss   = float3(0.035f, 0.050f, 0.070f);  // -36 m and below
     const float3 shelf   = float3(0.085f, 0.115f, 0.150f);  // -22 .. -6 m
     const float3 lagoon  = float3(0.150f, 0.220f, 0.240f);  // -6 .. -1 m
@@ -257,7 +384,7 @@ float3 SurfaceAlbedo(float y, float3 normal, float2 xz, float curvature,
     const float3 grass   = float3(0.300f, 0.395f, 0.205f);  // the sunward green
     const float3 jungle  = float3(0.165f, 0.300f, 0.135f);  // the wet green
     const float3 forest  = float3(0.190f, 0.285f, 0.150f);  // the hills above them
-    const float3 ochre   = float3(0.520f, 0.415f, 0.290f);  // the cliff's warm layer
+    const float3 ochre   = float3(0.520f, 0.415f, 0.290f);  // the cliff's warm face
     const float3 grey    = float3(0.430f, 0.410f, 0.375f);  // ...and its cold one
     const float3 stone   = float3(0.720f, 0.715f, 0.690f);  // the peaks, above 300 m
     const float3 snow    = float3(0.880f, 0.900f, 0.930f);  // ...where it can lie
@@ -291,13 +418,13 @@ float3 SurfaceAlbedo(float y, float3 normal, float2 xz, float curvature,
     colour = MixColour(colour, forest, (y - 26.0f) * (1.0f / 70.0f) *
                                        saturate(0.45f + moisture * 0.55f));
 
-    // Rock: layered ochre and grey. The layers follow elevation - sediment does - wobbled
-    // by a slow noise so no band is a contour line, and down the fall line the face gets
+    // Rock: grey and ochre, but never layered. The mix comes from one slow 3D noise on the
+    // world position - isotropic, so a buttress gets blotches instead of rings, and keyed
+    // to nothing the eye can trace around a contour - and down the fall line the face gets
     // vertical runoff streaks: noise stretched along the slope direction, which is the
     // normal's horizontal negated, so the streaks run downhill wherever the face points.
-    const float strata = ValueNoise(float2((y + (xz.x + xz.y) * 0.05f) * 0.45f,
-                                           (xz.x - xz.y) * 0.03f));
-    float3 rock = MixColour(grey, ochre, strata);
+    const float blotch = Noise3DValue(worldPos * (1.0f / 7.0f)) * 0.5f + 0.5f;
+    float3 rock = MixColour(grey, ochre, blotch);
     const float2 downhill = -normalize(normal.xz + float2(1e-5f, 1e-5f));
     const float across = dot(xz, float2(-downhill.y, downhill.x));
     const float along = dot(xz, downhill);
@@ -332,6 +459,9 @@ float3 SurfaceAlbedo(float y, float3 normal, float2 xz, float curvature,
 
     // Cracks, near camera and on rock only: the ridged field darkens the stone between
     // its lines, which is what makes a cliff face read as fractured rather than painted.
+    // (`nearField` rather than `near`: `near` and `far` are reserved words in the older
+    // HLSL dialects and in windows.h on the C++ side, so one collision-proof spelling is
+    // cheaper than finding out which compiler cares.)
     const float nearField = saturate(1.0f - (distanceMetres * (1.0f / 200.0f)));
     const float rockMask = smoothstep(0.35f, 0.75f, slopeEdge);
     colour *= 1.0f - (RockCracks(xz) * rockMask * nearField * 0.35f);
@@ -349,6 +479,13 @@ float3 SurfaceAlbedo(float y, float3 normal, float2 xz, float curvature,
     // A slow world-space mottle, so a hectare of grass is not one number. Cheap, and it is
     // the same mottle in every ring because it is a function of world position.
     const float mottle = (ValueNoise(xz * (1.0f / 9.0f)) - 0.5f) * 0.10f;
+
+    // And the grain the camera is close enough to see: the same value the normal was
+    // built from, folded into the albedo so a surface half a metre away reads as rough
+    // rock and soil even where the lighting is flat. Kept to five percent - the normal
+    // does the structural work, this only stops the shaded side from going smooth.
+    colour *= 1.0f + (grain * 0.05f);
+
     return saturate(colour * (1.0f + mottle));
 }
 
@@ -364,10 +501,14 @@ float4 PSMain(PsInput input) : SV_Target
     const float3 toCamera = g_Frame.CameraPosition.xyz - input.World;
     const float distanceMetres = length(toCamera);
 
-    const float3 normal = SurfaceNormal(input.World.xz, distanceMetres);
+    // One relief evaluation feeds both the normal and the albedo's grain, so the bumps
+    // the light breaks on are exactly the texture the colour carries.
+    float grain = 0.0f;
+    const float3 reliefSlope = DetailRelief(input.World, distanceMetres, grain);
+    const float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
     const float curvature = Curvature(input.World.xz, distanceMetres);
-    const float3 albedo = SurfaceAlbedo(input.World.y, normal, input.World.xz,
-                                        curvature, distanceMetres);
+    const float3 albedo = SurfaceAlbedo(input.World, normal, curvature, distanceMetres,
+                                        grain);
 
     // Direct light, wrapped a little so a slope facing away from the sun is shaded but not
     // black; ambient from the sky above and the ground below, by the normal's tilt.
