@@ -7,9 +7,12 @@
 // rather than a place. This shader keeps the ramp as a *material* and lights it, and the
 // material now answers to more than height:
 //
-//   normal      the height field's gradient, per pixel, from four taps half a texel out;
-//               past 200 m the texel is smaller than a pixel, so the gradient stops being
-//               worth four more taps and the normal is left to the geometry.
+//   normal      the height field's gradient, per pixel, from four taps one full texel out
+//               (2 m - the data's own step), plus the detail relief's analytic micro-slope
+//               folded in through the tangent plane while the camera is close enough to
+//               see it; past 200 m the relief fades and the macro gradient is the normal.
+//               Nothing is interpolated from vertices and nothing is ddx of position, so
+//               the 0.5 m clipmap triangles cannot facet the shading.
 //   micro       procedural relief as three octaves of 3D gradient noise on the world
 //               position - chips at 2.5 m, stones at 0.4 m, grain at 0.06 m - each
 //               faded out with distance, in world space so the same patch of ground has
@@ -129,16 +132,22 @@ static const float kTexelMetres = 2.0f;
 static const float kHalfMetres = 2048.0f;
 static const float kFieldMetres = 4096.0f;
 
-// The radius the field's gradient is read at: half a texel, so the two samples either side
-// of a pixel straddle exactly one texel centre and the difference *is* the slope of the
-// surface the bilinear filter draws between them. A radius that changed with the ring, or
-// with the distance, would shade the same hill two ways either side of a ring boundary -
-// the one thing this pass cannot afford now that nine rings draw the same ground.
+// The radius the field's gradient is read at: one full texel - texelSize 1/2048 of the
+// 4 096 m field, 2 m of world - the step at which the data itself resolves. The height
+// map is hardware-bilinear between texel centres, so a full-texel central difference
+// straddles exactly one texel: its samples land on the field's own knots whenever the
+// pixel does, and every crease the difference has lands on a crease the bilinear surface
+// already has - the gradient reads the slope the filter actually draws, with no lattice
+// of its own. Half a texel read the gradient below the data's resolution and put those
+// creases at the midpoints between centres, a step pattern the surface does not have -
+// the faceting that showed the 0.5 m clipmap triangles. A radius that changed with the
+// ring, or with the distance, would shade the same hill two ways either side of a ring
+// boundary - the one thing this pass cannot afford now that nine rings draw the ground.
 //
 // Nothing in this file reads the ring, the level, the camera or the frame time except the
 // haze and the relief fade, both of which are functions of the world position (the camera's
 // is a frame constant, so every ring computes the same value for the same pixel).
-static const float kNormalRadiusMetres = kTexelMetres * 0.5f;
+static const float kNormalRadiusMetres = kTexelMetres;    // 2 m: one full texel of the field
 
 float TerrainHeight(float2 xz)
 {
@@ -334,9 +343,12 @@ float RockCracks(float2 xz)
 
 // ---- the surface normal ----------------------------------------------------------
 
-// The field's normal at a point: the gradient by central differences half a texel out,
-// which is the finest the data has, and is what turns the ridge lines and the gully walls
-// into slopes instead of flat colour. The detail relief arrives as a ready-made 3D slope
+// The field's normal at a point: the gradient by central differences one full texel out,
+// the data's own step, so the pair straddles exactly one texel and the difference is the
+// slope of the surface the bilinear filter draws - a macro-normal that varies per pixel
+// and has no knowledge of the mesh, which is what keeps the 0.5 m clipmap triangles out
+// of the shading. It turns the ridge lines and the gully walls into slopes instead of
+// flat colour. The detail relief arrives as a ready-made 3D slope
 // from DetailRelief - the noise's analytic gradient, so nothing here is finite-differenced
 // and no octave is undersampled - and is folded in through the surface's tangent plane:
 // the component along the normal is dropped, which is what lets one isotropic field bump
@@ -660,6 +672,13 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
 
     // One relief evaluation feeds both the normal and the albedo's grain, so the bumps
     // the light breaks on are exactly the texture the colour carries.
+    //
+    // The lighting normal is this per-pixel pair and nothing else: the height map's own
+    // gradient differenced at a full texel (macro), plus DetailRelief's analytic
+    // micro-slope folded in through the tangent plane. No vertex normal is interpolated
+    // - VsOutput carries World only - and nothing here is ddx/ddy of the position, so
+    // a 0.5 m triangle cannot put a facet into the shading: every pixel's normal is a
+    // function of its world position alone.
     float grain = 0.0f;
     const float3 reliefSlope = DetailRelief(input.World, distanceMetres, grain);
     const float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
