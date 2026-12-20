@@ -12,7 +12,9 @@
 //               knots: the hardware's bilinear is only C0 - creased at every lattice line
 //               - and differencing across those creases drew the ground at low sun as a
 //               parquet of 2 m rectangles, while the bicubic is C1 and its slope is
-//               continuous where the lattice is. Plus the detail relief's analytic
+//               continuous where the lattice is; past ~150 m the radius widens with
+//               distance so the field's texel-scale content cannot alias into a
+//               diamond pattern on far slopes. Plus the detail relief's analytic
 //               micro-slope folded in through the tangent plane while the camera is close
 //               enough to see it; past 200 m the relief fades and the macro gradient is
 //               the normal. Nothing is interpolated from vertices and nothing is ddx of
@@ -169,12 +171,15 @@ static const float kHalfMetres = 2048.0f;
 static const float kFieldMetres = 4096.0f;
 
 // The radius the field's gradient is read at: one full texel - texelSize 1/2048 of the
-// 4 096 m field, 2 m of world - the step at which the data itself resolves. A radius
-// that changed with the ring, or with the distance, would shade the same hill two ways
-// either side of a ring boundary - the one thing this pass cannot afford now that nine
-// rings draw the ground.
+// 4 096 m field, 2 m of world - the step at which the data itself resolves, up close.
+// A radius keyed to the ring level would shade the same hill two ways either side of a
+// ring boundary - the one thing this pass cannot afford now that nine rings draw the
+// ground. Widening it with the distance is safe and is done in SurfaceNormal: distance
+// is a function of the world position and the frame's camera, so every ring computes
+// the same radius for the same pixel, and past a few hundred metres the wider stencil
+// keeps the 2 m lattice from aliasing into a diamond pattern on far slopes.
 //
-// Nothing in this file reads the ring, the level, the camera or the frame time except the
+// Nothing in this file reads the ring, the level or the frame time except the
 // haze and the relief fade, both of which are functions of the world position (the camera's
 // is a frame constant, so every ring computes the same value for the same pixel).
 static const float kNormalRadiusMetres = kTexelMetres;    // 2 m: one full texel of the field
@@ -414,20 +419,25 @@ float RockCracks(float2 xz)
 
 // ---- the surface normal ----------------------------------------------------------
 
-// The field's normal at a point: the gradient by central differences one full texel out,
-// the data's own step, so the pair straddles exactly one texel and the difference is the
-// slope of the surface the filter draws - a macro-normal that varies per pixel and has
-// no knowledge of the mesh, which is what keeps the 0.5 m clipmap triangles out of the
-// shading. The surface is TerrainSmooth's C1 bicubic, so the slope runs continuous
-// across the lattice: no 2 m crease lines for a low sun to catch. It turns the ridge
-// lines and the gully walls into slopes instead of flat colour. The detail relief arrives as a ready-made 3D slope
+// The field's normal at a point: the gradient by central differences one full texel out
+// up close - the data's own step - widening with distance per the radius note above, so
+// the pair straddles at least one texel and the difference is the slope of the surface
+// the filter draws - a macro-normal that varies per pixel and has no knowledge of the
+// mesh, which is what keeps the 0.5 m clipmap triangles out of the shading. The surface
+// is TerrainSmooth's C1 bicubic, so the slope runs continuous across the lattice: no 2 m
+// crease lines for a low sun to catch. It turns the ridge lines and the gully walls into
+// slopes instead of flat colour. The detail relief arrives as a ready-made 3D slope
 // from DetailRelief - the noise's analytic gradient, so nothing here is finite-differenced
 // and no octave is undersampled - and is folded in through the surface's tangent plane:
 // the component along the normal is dropped, which is what lets one isotropic field bump
 // a cliff along its face and a plateau across it without either reading as stretched.
-float3 SurfaceNormal(float2 xz, float3 reliefSlope)
+float3 SurfaceNormal(float2 xz, float3 reliefSlope, float distanceMetres)
 {
-    const float e = kNormalRadiusMetres;
+    // One full texel up close - the data's own step - widening with distance so the
+    // difference never reads structure finer than a pixel or two on screen: past a few
+    // hundred metres a fixed 2 m stencil lands on sub-pixel texels, and the field's own
+    // texel-scale content aliases into a diamond lattice on far slopes.
+    const float e = max(kNormalRadiusMetres, distanceMetres * (1.0f / 75.0f));
 
     const float hl = TerrainSmooth(xz - float2(e, 0.0f));
     const float hr = TerrainSmooth(xz + float2(e, 0.0f));
@@ -888,7 +898,7 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture,
     // function of its world position alone.
     float grain = 0.0f;
     const float3 reliefSlope = DetailRelief(input.World, distanceMetres, grain);
-    float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
+    float3 normal = SurfaceNormal(input.World.xz, reliefSlope, distanceMetres);
 
     // The user's tangent normals, when they exist: the macro normal above,
     // whiteout-blended with the BC5 maps' triplanar tilt - one evaluation feeds
