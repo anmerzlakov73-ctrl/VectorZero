@@ -4,20 +4,21 @@
 #include <cstddef>       // std::size_t
 
 // TextureCompressor.h - the terrain texture pipeline inside 05_AssetCooker:
-// decode a user's BMP/TGA, build the mip chain, encode BC1 (albedo, mips in
+// decode a user's image file, build the mip chain, encode BC1 (albedo, mips in
 // linear light) or BC5 (normal maps, mips in plain code space), and pack the
 // result into Assets/Cooked/Terrain/terrain_albedo.vtex or terrain_normals.vtex.
 //
-// Everything here is written from scratch for this project - no stb_dxt, no
-// stb_image, no third-party anything - because the runtime must never grow a
-// dependency it cannot audit, and because a cooker that fails has to say *why* in
-// its own words. The formats it implements are the published ones:
+// Decoding is the one third-party file in this tree: stb_image.h v2.34 (public
+// domain), included by TextureCompressor.cpp and linked nowhere else - this
+// cooker is its only consumer, so the rule the runtime cares about still
+// holds: nothing it cannot audit ever reaches the GPU. What it buys is format
+// coverage instead of a hand-maintained allow-list - PNG, JPEG, BMP, TGA (raw
+// *and* RLE), GIF, PSD, PNM, HDR, 16-bit - while a bad file stays an
+// unambiguous error: stb's own reason, never a guess. Layer mapping is by
+// FILE NAME (sand, grass, dirt, rock, and *_normal for the BC5 array), so a
+// wider decoder never guesses at content either. Everything the GPU must agree
+// with us on is still written from scratch, in the published spec's words:
 //
-//   BMP   BITMAPFILEHEADER + BITMAPINFOHEADER, uncompressed (BI_RGB) 24/32-bit,
-//         rows bottom-up (or top-down when the height is negative), BGR -> RGB,
-//         rows padded to a 4-byte boundary;
-//   TGA   the 18-byte true-colour header, type 2 only (uncompressed), 24/32-bit,
-//         either origin (image descriptor bit 5 says which), BGR -> RGB;
 //   BC1   one 8-byte block per 4 x 4 texels, two 565 endpoints in four-color
 //         mode (color0 > color1 is forced - color0 <= color1 would switch the
 //         block to three-color + transparent and punch holes in the texture);
@@ -31,9 +32,10 @@
 // the "texture goes muddy as it recedes" artifact this pipeline exists to avoid.
 //
 // Memory: the cooker is a one-shot build tool (its heap is its own business),
-// but the code still allocates the way the rest of this tree does - HeapAlloc,
-// explicit frees, no exceptions, no STL containers - so a failure is a return
-// code with a message, never an unwind.
+// but the code still allocates the way the rest of this tree does - HeapAlloc
+// for every long-lived byte (stb_image's decode buffer is malloc'd inside its
+// own file and handed straight back), explicit frees, no exceptions, no STL
+// containers - so a failure is a return code with a message, never an unwind.
 //
 // All entry points are noexcept and return false/0 with `error` filled on
 // failure. `error` points at a static string: safe to print, never freed.
@@ -55,9 +57,9 @@ namespace VZ
 
     namespace TextureCook
     {
-        // A decoded image: tightly packed RGBA8, row 0 at the TOP (both parsers
-        // flip bottom-up sources on the way in, so everything downstream shares
-        // one orientation). Owned by the caller of Decode*: free with FreeImage.
+        // A decoded image: tightly packed RGBA8, row 0 at the TOP (stb_image
+        // normalizes every file origin on the way in, so everything downstream
+        // shares one orientation). Owned by the caller of Decode*: free with FreeImage.
         struct Image
         {
             u8* Rgba = nullptr;
@@ -81,15 +83,13 @@ namespace VZ
 
         // ---- decoding --------------------------------------------------------
 
-        // Sniffs BMP ('BM') or TGA by content and decodes an uncompressed 24/32-bit
-        // file to RGBA8. Returns false with `error` naming what was wrong: a
-        // compressed file, an unsupported depth, a truncated payload.
+        // Sniffs the file and decodes it to RGBA8 with row 0 at the TOP -
+        // stb_image normalizes every origin (bottom-up BMP, bottom-left TGA)
+        // to top-first, which the self-test asserts for both. Any format stb
+        // reads is accepted (PNG, JPEG, BMP, TGA raw and RLE, ...); an
+        // unrecognized or malformed file returns false with `error` carrying
+        // stb's own description of what was wrong.
         bool DecodeTexture(const u8* data, u64 size, Image& out, const char*& error) noexcept;
-
-        // The same, committed to one format - what the self-test uses to prove each
-        // parser without the sniffing in the way.
-        bool DecodeBmp(const u8* data, u64 size, Image& out, const char*& error) noexcept;
-        bool DecodeTga(const u8* data, u64 size, Image& out, const char*& error) noexcept;
 
         void FreeImage(Image& image) noexcept;
 
@@ -133,9 +133,9 @@ namespace VZ
 
         // ---- the self-test ---------------------------------------------------
 
-        // In-memory unit tests: synthetic BMP/TGA buffers through the parsers, a
-        // reference BC1/BC5 decoder against the encoders, the sRGB mip rule, the
-        // stub's exact bytes. Returns the number of failed checks (0 = pass);
+        // In-memory unit tests: synthetic BMP/TGA buffers through DecodeTexture (and
+        // therefore through stb_image and the sniff path), a reference BC1/BC5
+        // decoder against the encoders, the sRGB mip rule, the stub's exact bytes. Returns the number of failed checks (0 = pass);
         // prints one line per failure and a summary to stdout.
         u32 RunSelfTest() noexcept;
     }
