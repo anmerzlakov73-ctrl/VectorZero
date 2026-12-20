@@ -52,13 +52,15 @@ using u64 = std::uint64_t;
 // runtime uploads the blob as a texture and Terrain.vs.hlsl samples it; see
 // 01_Core/Math/HeightField.h for the grid and the header.
 //
-// It also bakes the terrain's albedo: the four user textures in
-// <shadersDir>/../Terrain/Textures/ (sand, grass, dirt, rock - .tga or .bmp) are
-// decoded from scratch (no stb_image), mip-mapped in linear light and BC1-encoded
-// into <cookedDir>/../Terrain/terrain_albedo.vtex; with no files there at all it
-// writes the neutral stub, so CI and a fresh clone always cook. See
-// Source/05_AssetCooker/TextureCompressor.h for the whole pipeline and
-// 01_Core/Texture/VTex.h for the container.
+// It also bakes two terrain arrays from <shadersDir>/../Terrain/Textures/: the
+// albedo (sand, grass, dirt, rock - .tga or .bmp) decoded from scratch (no
+// stb_image), mip-mapped in linear light and BC1-encoded into
+// <cookedDir>/../Terrain/terrain_albedo.vtex; and the normal maps
+// (sand_normal, grass_normal, dirt_normal, rock_normal - same extensions),
+// mip-mapped in plain code space and BC5-encoded into terrain_normals.vtex.
+// With no files of either kind it writes the neutral stubs, so CI and a fresh
+// clone always cook both. See Source/05_AssetCooker/TextureCompressor.h for the
+// whole pipeline and 01_Core/Texture/VTex.h for the containers.
 //
 // usage:
 //   AssetCooker.exe [--dxc-dir <dir>] <shadersDir> <cookedDir>
@@ -990,21 +992,40 @@ namespace
 
     // ---- the terrain's albedo layers ----------------------------------------
     //
+    // What one cooked terrain array IS: albedo (BC1, colour mips, no name suffix)
+    // or normals (BC5, plain mips, *_normal files). The two cooks differ only in
+    // these words - every rule below is shared.
+    struct TerrainArrayCook
+    {
+        const wchar_t* OutputNameW;   // terrain_albedo.vtex / terrain_normals.vtex
+        const char*    OutputNameA;   // the same name for Fail()'s message
+        const char*    DisplayName;   // "terrain albedo" / "terrain normals"
+        const char*    Tag;           // "terrain_albedo" / "terrain_normals"
+        const char*    Codec;         // "BC1" / "BC5"
+        const char*    FileKind;      // "files" / "normal-map files"
+        const wchar_t* SuffixW;       // L"" / L"_normal"
+        const char*    SuffixA;       // "" / "_normal"
+        VZ::u32        Format;
+        bool           AverageInSrgb;
+        VZ::u64 (*Stub)(VZ::u8* out, VZ::u64 capacity);
+    };
+
     // <shadersDir>  ...\\Assets\\Shaders         -> reads ...\\Assets\\Terrain\\Textures\\
     // <cookedDir>   ...\\Assets\\Cooked\\Shaders  -> writes ...\\Assets\\Cooked\\Terrain\\
-    //                                                    terrain_albedo.vtex
+    //                                                    <spec.OutputNameW>
     //
-    // Four BC1 layers in one array, in the order the shader blends them: sand,
-    // grass, dirt, rock. Each layer comes from the first of <name>.tga and
-    // <name>.bmp that exists; a missing layer becomes the neutral fill (and stays
-    // out of the layer mask), and NO files at all produces the stub from
+    // Four layers in one array, in the order the shader blends them: sand, grass,
+    // dirt, rock - each from the first of <name><suffix>.tga and <name><suffix>.bmp
+    // that exists; a missing layer becomes the neutral fill (and stays out of the
+    // layer mask), and NO files at all produces the stub from
     // 01_Core/Texture/VTex.h with HasCustomTextures = 0 - which is what CI and a
     // fresh clone cook, and what keeps the build green before anyone drops
     // textures in. A file that exists but is wrong (not a power of two, outside
     // 4 .. 1024, or a different size from its neighbours) is a failure, not a
     // fallback: the same rule the height map follows, for the same reason -
     // somebody believes the file they dropped in is the one being used.
-    i32 CookTerrainAlbedo(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory) noexcept
+    i32 CookTerrainArray(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory,
+                         const TerrainArrayCook& spec) noexcept
     {
         using namespace VZ;
 
@@ -1034,7 +1055,7 @@ namespace
             {
                 outputPath[length++] = outputDirectory[i];
             }
-            const wchar_t* fileName = L"terrain_albedo.vtex";
+            const wchar_t* fileName = spec.OutputNameW;
             for (i32 i = 0; (fileName[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
             {
                 outputPath[length++] = fileName[i];
@@ -1043,15 +1064,37 @@ namespace
         }
 
         // The output lives in a static buffer: the worst case is a 1024 x 1024
-        // four-layer chain (~2.8 MiB) and this is a one-shot process that has no
-        // reason to allocate it - the height map's 16 MiB is static for the same
-        // reason.
+        // four-layer chain at sixteen bytes a block (BC5, ~5.6 MiB - BC1 is half
+        // that) and this is a one-shot process that has no reason to allocate it -
+        // the height map's 16 MiB is static for the same reason. Both cooks share
+        // this one buffer; they never run at the same time.
         static u8 s_VtexFile[static_cast<u64>(
-            VTex::FileBytes(1024u, 1024u, VTex::MipCount(1024u, 1024u), VTex::kLayerCount))];
+            VTex::FileBytes(1024u, 1024u, VTex::MipCount(1024u, 1024u), VTex::kLayerCount,
+                            16ull))];
         static constexpr u64 kVtexCapacity = sizeof(s_VtexFile);
 
-        const wchar_t* layerNames[VTex::kLayerCount] = { L"sand", L"grass", L"dirt", L"rock" };
-        const char* layerAscii[VTex::kLayerCount] = { "sand", "grass", "dirt", "rock" };
+        const wchar_t* layerBaseW[VTex::kLayerCount] = {
+            L"sand", L"grass", L"dirt", L"rock"
+        };
+        const char* layerBaseA[VTex::kLayerCount] = { "sand", "grass", "dirt", "rock" };
+        wchar_t layerNames[VTex::kLayerCount][32] = {};
+        char layerAscii[VTex::kLayerCount][40] = {};
+        for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+        {
+            i32 w = 0;
+            for (i32 i = 0; (layerBaseW[layer][i] != L'\0') && (w < 24); ++i)
+                layerNames[layer][w++] = layerBaseW[layer][i];
+            for (i32 i = 0; (spec.SuffixW[i] != L'\0') && (w < 31); ++i)
+                layerNames[layer][w++] = spec.SuffixW[i];
+            layerNames[layer][w] = L'\0';
+
+            i32 a = 0;
+            for (i32 i = 0; (layerBaseA[layer][i] != '\0') && (a < 32); ++i)
+                layerAscii[layer][a++] = layerBaseA[layer][i];
+            for (i32 i = 0; (spec.SuffixA[i] != '\0') && (a < 39); ++i)
+                layerAscii[layer][a++] = spec.SuffixA[i];
+            layerAscii[layer][a] = '\0';
+        }
         const wchar_t* extensions[2] = { L".tga", L".bmp" };
 
         TextureCook::Image images[VTex::kLayerCount] = {};
@@ -1165,23 +1208,39 @@ namespace
         // ---- no files at all: the stub ---------------------------------------
         if (layerMask == 0u)
         {
-            const u64 bytes = VTex::BuildStub(s_VtexFile, kVtexCapacity);
+            const u64 bytes = spec.Stub(s_VtexFile, kVtexCapacity);
             if (bytes == 0ull)
             {
-                Fail("cannot build the terrain albedo stub", outputPath);
+                char message[kMaxPath] = {};
+                char* out = message;
+                char* const end = message + sizeof(message) - 1;
+                AppendText(out, end, "cannot build the ");
+                AppendText(out, end, spec.DisplayName);
+                AppendText(out, end, " stub");
+                Fail(message, outputPath);
                 return 4;
             }
             if (!WriteWholeFile(outputPath, s_VtexFile, bytes))
             {
-                Fail("cannot write the terrain albedo stub", outputPath);
+                char message[kMaxPath] = {};
+                char* out = message;
+                char* const end = message + sizeof(message) - 1;
+                AppendText(out, end, "cannot write the ");
+                AppendText(out, end, spec.DisplayName);
+                AppendText(out, end, " stub");
+                Fail(message, outputPath);
                 return 4;
             }
 
             char summary[224] = {};
             char* out = summary;
             char* const end = summary + sizeof(summary) - 1;
-            AppendText(out, end, "terrain_albedo: stub, 4 neutral 4x4 BC1 layers, no user ");
-            AppendText(out, end, "files in Terrain\\Textures, ");
+            AppendText(out, end, spec.Tag);
+            AppendText(out, end, ": stub, 4 neutral 4x4 ");
+            AppendText(out, end, spec.Codec);
+            AppendText(out, end, " layers, no user ");
+            AppendText(out, end, spec.FileKind);
+            AppendText(out, end, " in Terrain\\Textures, ");
             AppendNumber(out, end, static_cast<i64>(bytes));
             AppendText(out, end, " bytes");
             (void)std::fputs(summary, stdout);
@@ -1227,7 +1286,7 @@ namespace
         for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
         {
             const u32 levels = TextureCook::BuildMipChain(images[layer], chains[layer], 10u,
-                                                          mipError);
+                                                          spec.AverageInSrgb, mipError);
             const u32 expected = VTex::MipCount(images[layer].Width, images[layer].Height);
             if (levels != expected)
             {
@@ -1252,7 +1311,8 @@ namespace
 
         const char* buildError = nullptr;
         const u64 fileBytes = TextureCook::BuildVTex(layerList, VTex::kLayerCount, layerMask,
-                                                     1u, s_VtexFile, kVtexCapacity, buildError);
+                                                     1u, spec.Format, s_VtexFile,
+                                                     kVtexCapacity, buildError);
         for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
         {
             TextureCook::FreeMipChain(chains[layer], 10u);
@@ -1264,7 +1324,8 @@ namespace
             char message[kMaxPath] = {};
             char* out = message;
             char* const end = message + sizeof(message) - 1;
-            AppendText(out, end, "terrain_albedo: ");
+            AppendText(out, end, spec.Tag);
+            AppendText(out, end, ": ");
             AppendText(out, end, (buildError != nullptr) ? buildError : "cannot assemble the file");
             Fail(message, outputPath);
             return 4;
@@ -1272,7 +1333,12 @@ namespace
 
         if (!WriteWholeFile(outputPath, s_VtexFile, fileBytes))
         {
-            Fail("cannot write terrain_albedo.vtex", outputPath);
+            char message[kMaxPath] = {};
+            char* out = message;
+            char* const end = message + sizeof(message) - 1;
+            AppendText(out, end, "cannot write ");
+            AppendText(out, end, spec.OutputNameA);
+            Fail(message, outputPath);
             return 4;
         }
 
@@ -1281,7 +1347,10 @@ namespace
         char summary[288] = {};
         char* out = summary;
         char* const end = summary + sizeof(summary) - 1;
-        AppendText(out, end, "terrain_albedo: 4 BC1 layers ");
+        AppendText(out, end, spec.Tag);
+        AppendText(out, end, ": 4 ");
+        AppendText(out, end, spec.Codec);
+        AppendText(out, end, " layers ");
         AppendNumber(out, end, static_cast<i64>(baseWidth));
         AppendText(out, end, "x");
         AppendNumber(out, end, static_cast<i64>(baseHeight));
@@ -1305,6 +1374,29 @@ namespace
         OutputDebugStringA(summary);
         OutputDebugStringA("\n");
         return 0;
+    }
+
+    // The two arrays, one recipe each. The albedo is BC1 in linear-light mips; the
+    // normals are BC5 in plain-code mips (their RG are directions, not light) from
+    // the *_normal files, with a flat (128, 128) stub when none exist.
+    i32 CookTerrainAlbedo(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory) noexcept
+    {
+        static constexpr TerrainArrayCook spec = {
+            L"terrain_albedo.vtex", "terrain_albedo.vtex", "terrain albedo",
+            "terrain_albedo", "BC1", "files", L"", "",
+            VZ::VTex::kFormatBc1Srgb, true, &VZ::VTex::BuildStub
+        };
+        return CookTerrainArray(shadersDirectory, cookedDirectory, spec);
+    }
+
+    i32 CookTerrainNormals(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory) noexcept
+    {
+        static constexpr TerrainArrayCook spec = {
+            L"terrain_normals.vtex", "terrain_normals.vtex", "terrain normals",
+            "terrain_normals", "BC5", "normal-map files", L"_normal", "_normal",
+            VZ::VTex::kFormatBc5Unorm, false, &VZ::VTex::BuildStubBc5
+        };
+        return CookTerrainArray(shadersDirectory, cookedDirectory, spec);
     }
 }
 
@@ -1537,6 +1629,12 @@ int main(int argc, char** argv)
     // never depend on files nobody committed.
     const i32 albedoStatus = CookTerrainAlbedo(shadersDirectory, cookedDirectory);
 
+    // ---- bake the terrain's normal maps -------------------------------------
+    // The same recipe and the same independence from dxcompiler: BC5 layers from
+    // the *_normal files, or the flat stub - CI never has the source files, and
+    // an empty Textures folder must still leave a valid array at t3.
+    const i32 normalsStatus = CookTerrainNormals(shadersDirectory, cookedDirectory);
+
     // ---- summary -------------------------------------------------------------
     {
         char summary[160] = {};
@@ -1559,5 +1657,6 @@ int main(int argc, char** argv)
     if (meshStatus != 0) return meshStatus;
     if (heightmapStatus != 0) return heightmapStatus;
     if (albedoStatus != 0) return albedoStatus;
+    if (normalsStatus != 0) return normalsStatus;
     return 0;
 }

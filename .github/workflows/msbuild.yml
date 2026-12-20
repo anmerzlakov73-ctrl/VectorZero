@@ -305,6 +305,34 @@ jobs:
         }
         Write-Host "::notice::cooked the terrain albedo: $vtexBytes bytes, magic VVTX (stub or user textures, both valid)"
 
+        # The normal map array, same gauntlet plus the Format word: 80 =
+        # DXGI_FORMAT_BC5_UNORM, which is what TerrainPass::CreateNormalsTexture
+        # creates and what the pixel shader samples at t3. A vtex that is BC1
+        # where BC5 belongs would otherwise sail through the magic check and
+        # fail much later, on the GPU.
+        $normalsFile = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Terrain/terrain_normals.vtex"
+        if (-not (Test-Path $normalsFile)) {
+          Write-Host "::error::the cooker did not write the terrain normals ($normalsFile)"
+          exit 1
+        }
+        $normalsBytes = (Get-Item $normalsFile).Length
+        if ($normalsBytes -lt 1072) {
+          Write-Host "::error::terrain_normals.vtex is $normalsBytes bytes, expected at least 1072 (48-byte header + four 4x4 BC5 layers)"
+          exit 1
+        }
+        $normalsRaw = [System.IO.File]::ReadAllBytes($normalsFile)
+        $normalsMagic = [System.Text.Encoding]::ASCII.GetString($normalsRaw, 0, 4)
+        if ($normalsMagic -ne 'VVTX') {
+          Write-Host "::error::terrain_normals.vtex does not start with 'VVTX' (found '$normalsMagic')"
+          exit 1
+        }
+        $normalsFormat = [System.BitConverter]::ToInt32($normalsRaw, 24)
+        if ($normalsFormat -ne 80) {
+          Write-Host "::error::terrain_normals.vtex Format is $normalsFormat, expected 80 (DXGI_FORMAT_BC5_UNORM)"
+          exit 1
+        }
+        Write-Host "::notice::cooked the terrain normals: $normalsBytes bytes, magic VVTX, format BC5_UNORM (stub or user maps, both valid)"
+
     # /WX is passed as an explicit compiler flag, not as /p:TreatWarningsAsErrors:
     # "Treat Warnings As Errors" lives in the vcxproj as item metadata on
     # ClCompile (<TreatWarningAsErrors>), and a *property* of similar name never
@@ -2083,6 +2111,10 @@ jobs:
         $vtexBlob = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Terrain/terrain_albedo.vtex"
         if (-not (Test-Path $vtexBlob)) {
           Write-Host "::error::the terrain albedo array is missing (05_AssetCooker): $($cookLines -join ' || ')"
+        }
+        $normalsBlob = Join-Path $env:GITHUB_WORKSPACE "Assets/Cooked/Terrain/terrain_normals.vtex"
+        if (-not (Test-Path $normalsBlob)) {
+          Write-Host "::error::the terrain normal map array is missing (05_AssetCooker): $($cookLines -join ' || ')"
         }
 
         # --- diagnostics surfaced as CI annotations (cl logs are often cut) ---

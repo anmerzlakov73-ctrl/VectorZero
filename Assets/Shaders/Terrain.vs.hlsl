@@ -112,6 +112,8 @@ struct TerrainConstants
     uint  AlbedoSlot;       // bindless heap slot of the BC1 albedo array (the pixel
                             // shader's direct-heap path reads it; unused here)
     uint  HasCustomTextures;// 0 = the cooked neutral stub, 1 = user texture files
+    uint  NormalSlot;       // bindless heap slot of the BC5 normal array (unused here)
+    uint  HasCustomNormals; // 0 = the flat (128,128) stub, 1 = user *_normal maps
 };
 
 // Mirrors TerrainDetail in TerrainPass.h. The name is the direction of the neighbour

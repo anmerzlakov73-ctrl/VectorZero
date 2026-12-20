@@ -4,8 +4,9 @@
 #include <cstddef>       // std::size_t
 
 // TextureCompressor.h - the terrain texture pipeline inside 05_AssetCooker:
-// decode a user's BMP/TGA, build the mip chain in linear light, encode BC1, and
-// pack the result into Assets/Cooked/Terrain/terrain_albedo.vtex.
+// decode a user's BMP/TGA, build the mip chain, encode BC1 (albedo, mips in
+// linear light) or BC5 (normal maps, mips in plain code space), and pack the
+// result into Assets/Cooked/Terrain/terrain_albedo.vtex or terrain_normals.vtex.
 //
 // Everything here is written from scratch for this project - no stb_dxt, no
 // stb_image, no third-party anything - because the runtime must never grow a
@@ -95,12 +96,16 @@ namespace VZ
         // ---- mip chains ------------------------------------------------------
 
         // Fills `levels` (capacity `maxLevels`) with the halved copies of `base`,
-        // stopping when the smallest dimension reaches 4 - the whole chain a BC1
-        // texture can hold without a partial block. Averages in linear light (see
-        // the header). Returns the level count written (>= 1 on success, 0 on
-        // allocation failure). levels[0] is the base image itself (no copy).
+        // stopping when the smallest dimension reaches 4 - the whole chain a BC1 or
+        // BC5 texture can hold without a partial block. `averageInSrgb` selects the
+        // colour rule (sRGB -> linear -> box -> sRGB, see the header) for albedo
+        // layers; normal-map layers pass false and get the plain box average, whose
+        // RG components are directions, not light - the shader rebuilds z from them
+        // anyway, so an average that stays in range is the whole requirement.
+        // Returns the level count written (>= 1 on success, 0 on allocation
+        // failure). levels[0] is the base image itself (no copy).
         u32 BuildMipChain(const Image& base, MipLevel* levels, u32 maxLevels,
-                          const char*& error) noexcept;
+                          bool averageInSrgb, const char*& error) noexcept;
 
         void FreeMipChain(MipLevel* levels, u32 count) noexcept;
 
@@ -117,10 +122,13 @@ namespace VZ
 
         // Encodes every layer's chain into a vtex file. `layerMask` marks which
         // layers came from real files (the rest must already be neutral fill),
-        // `hasCustomTextures` is written verbatim. `out` receives the file;
-        // returns its byte count, or 0 with `error` set.
+        // `hasCustomTextures` is written verbatim, `format` picks the codec -
+        // VTex::kFormatBc1Srgb (RGBA -> 8-byte blocks) or VTex::kFormatBc5Unorm
+        // (each texel's RG -> a 16-byte block: two BC4 halves, the tangent normal's
+        // xy). `out` receives the file; returns its byte count, or 0 with `error`
+        // set.
         u64 BuildVTex(const MipLevel* const* layers, u32 layerCount, u32 layerMask,
-                      u32 hasCustomTextures, u8* out, u64 capacity,
+                      u32 hasCustomTextures, u32 format, u8* out, u64 capacity,
                       const char*& error) noexcept;
 
         // ---- the self-test ---------------------------------------------------

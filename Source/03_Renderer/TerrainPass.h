@@ -1038,9 +1038,10 @@ namespace VZ
         // the altitude bias: the CPU has already resolved it into CellSize.
         // Fourteen became sixteen when the texture pipeline arrived: b0 now also carries
         // the albedo array's bindless slot and the HasCustomTextures flag the pixel
-        // shader branches on (Terrain.ps.hlsl). The HLSL structs grew by the same two
+        // shader branches on (Terrain.ps.hlsl), and the same pair for the BC5 normal
+        // array - NormalSlot + HasCustomNormals. The HLSL structs grew by the same
         // words, so both static_asserts keep holding without being touched.
-        static constexpr u32 kRootConstantCount = 16u;
+        static constexpr u32 kRootConstantCount = 18u;
 
         struct DrawConstants
         {
@@ -1062,6 +1063,8 @@ namespace VZ
             i32 CellOffsetZ = 0;
             u32 AlbedoSlot = 0u;        // BindlessHeap slot of the BC1 albedo array SRV
             u32 HasCustomTextures = 0u; // 0 = the cooked stub, 1 = the user's files
+            u32 NormalSlot = 0u;        // BindlessHeap slot of the BC5 normal array SRV
+            u32 HasCustomNormals = 0u;  // 0 = the flat stub, 1 = the user's maps
         };
 
         static_assert(sizeof(DrawConstants) == (kRootConstantCount * 4u),
@@ -1088,8 +1091,10 @@ namespace VZ
             u32 Pad0 = 0u;                  // written, so the block never carries stale bytes
             u32 Pad1 = 0u;                  // the terrain's b0 grew to 16; this block follows
             u32 Pad2 = 0u;
-            u32 Pad3 = 0u;                  // the albedo words: a landmark reads neither,
-            u32 Pad4 = 0u;                  // and the block is still one value per constant
+            u32 Pad3 = 0u;                  // the albedo and normal words: a landmark
+            u32 Pad4 = 0u;                  // reads neither, and the block is still one
+            u32 Pad5 = 0u;                  // value per constant - b0 grew to 18, and
+            u32 Pad6 = 0u;                  // this struct follows it in size only.
         };
 
         static_assert(sizeof(LandmarkConstants) == (kRootConstantCount * 4u),
@@ -1252,6 +1257,13 @@ namespace VZ
         // HasCustomTextures). False for the stub: the pixel shader then keeps its
         // procedural grade, which is what CI renders.
         static bool HasCustomAlbedo() noexcept;
+
+        // The normal map array's load state, same contract as the albedo's above.
+        static const wchar_t* LastNormalsProblem() noexcept;
+        // True when the loaded file carried the user's *_normal maps; false for the
+        // flat (128, 128) stub, where the pixel shader leaves the macro normal alone
+        // and adds no sun lobe - which is exactly what CI renders.
+        static bool HasCustomNormals() noexcept;
         static f32 HeightmapMinMetres() noexcept;
         static f32 HeightmapMaxMetres() noexcept;
 
@@ -1305,6 +1317,7 @@ namespace VZ
                         ID3D12CommandQueue* uploadQueue,
                         const wchar_t* heightmapPath = nullptr,
                         const wchar_t* albedoPath = nullptr,
+                        const wchar_t* normalsPath = nullptr,
                         const wchar_t* debugName = L"VectorZero Terrain") noexcept;
         void Shutdown() noexcept;
 
@@ -1562,6 +1575,16 @@ namespace VZ
                                  Rhi::BindlessHeap& bindlessHeap,
                                  const wchar_t* path) noexcept;
 
+        // The normal map array, same shape as the albedo's above: read the cooked
+        // .vtex (never fatally - bad file = flat stub), create the four-layer BC5
+        // texture, upload every subresource, register one array SRV. Sets
+        // m_NormalsSlot/m_NormalsTable/m_HasCustomNormals, which Record() binds and
+        // hands to b0.
+        bool CreateNormalsTexture(ID3D12Device* device,
+                                  ID3D12CommandQueue* uploadQueue,
+                                  Rhi::BindlessHeap& bindlessHeap,
+                                  const wchar_t* path) noexcept;
+
         Rhi::RootSignature m_RootSignature;
         Rhi::PipelineState m_Solid;
         Rhi::PipelineState m_Wireframe;
@@ -1577,6 +1600,15 @@ namespace VZ
         D3D12_GPU_DESCRIPTOR_HANDLE m_AlbedoTable = {};
         u32 m_AlbedoSlot = 0u;
         u32 m_HasCustomTextures = 0u;
+
+        // The normal map array: BC5 layers in one resource, one array SRV, one
+        // table handle - and the flag the pixel shader branches on. A failed file
+        // leaves the flat stub texture (flag 0), never a missing binding: t3 is
+        // always valid, exactly like t2 above.
+        ID3D12Resource* m_NormalsTexture = nullptr;
+        D3D12_GPU_DESCRIPTOR_HANDLE m_NormalsTable = {};
+        u32 m_NormalsSlot = 0u;
+        u32 m_HasCustomNormals = 0u;
         Rhi::BindlessHeap* m_BindlessHeap = nullptr;    // borrowed: the slot is released on Shutdown
         bool m_Enabled = true;
         bool m_WireframeEnabled = false;
