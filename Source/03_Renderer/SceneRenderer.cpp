@@ -473,10 +473,19 @@ namespace VZ
         wchar_t terrainPath[512] = {};
         const bool haveTerrainPath = DeriveTerrainAssetPath(m_Shaders.Directory(),
                                                             L"world.heightmap.bin", terrainPath);
+
+        // The cooked albedo array, same derivation: next to the blobs, under Terrain\.
+        // Without it the pass still starts - it loads the neutral stub - but the trace
+        // below says so in as many words.
+        wchar_t albedoPath[512] = {};
+        const bool haveAlbedoPath = DeriveTerrainAssetPath(m_Shaders.Directory(),
+                                                           L"terrain_albedo.vtex", albedoPath);
+
         if (!m_Terrain.Initialize(device.Device(), m_Shaders, Binding(),
                                   swapChain.RenderTargetFormat(), swapChain.DepthStencilFormat(),
                                   m_Bindless, device.CommandQueue(),
                                   haveTerrainPath ? terrainPath : nullptr,
+                                  haveAlbedoPath ? albedoPath : nullptr,
                                   L"VectorZero Terrain"))
         {
             m_LastStage = failedStage;
@@ -567,6 +576,34 @@ namespace VZ
                                          static_cast<i64>(TerrainPass::HeightmapMaxMetres() * 100.0f));
             out = AppendWideText(out, end,
                                  L" cm, sampler: t1 root table [2] + static linear CLAMP s0\n");
+            (void)out;
+            VZ::StartupTrace::Write(line);
+        }
+
+        {
+            // The albedo array, quoted from the pass: what the pixel shader will
+            // actually sample, or the reason it will not. This is the line that answers
+            // "why is the ground procedural" without a debugger, and the line that says
+            // the user's files arrived - a stub here is the CI configuration, not a
+            // fault, so it is a statement of state rather than a warning.
+            wchar_t line[512] = {};
+            wchar_t* out = line;
+            wchar_t* end = line + 511;
+            out = AppendWideText(out, end, L"  terrain: albedo BC1_UNORM_SRGB, 4 layers, ");
+
+            if (TerrainPass::HasCustomAlbedo())
+            {
+                out = AppendWideText(out, end, L"from the user's textures, triplanar + aniso x8\n");
+            }
+            else
+            {
+                out = AppendWideText(out, end, L"neutral stub (");
+                out = AppendWideText(out, end,
+                                     (TerrainPass::LastAlbedoProblem() != nullptr)
+                                         ? TerrainPass::LastAlbedoProblem()
+                                         : L"no user texture files");
+                out = AppendWideText(out, end, L"), procedural grade\n");
+            }
             (void)out;
             VZ::StartupTrace::Write(line);
         }

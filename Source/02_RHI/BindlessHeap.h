@@ -92,6 +92,14 @@ namespace VZ
             // these slots are the only way a compute pass can see one.
             u32 CreateTextureSrv(ID3D12Resource* resource, DXGI_FORMAT format,
                                  u32 mostDetailedMip, u32 mipLevels) noexcept;
+            // SRV over a TEXTURE2D ARRAY - the terrain's four BC1 albedo layers live in
+            // one resource, so the shader reaches all four through one descriptor
+            // (D3D12_SRV_DIMENSION_TEXTURE2DARRAY, FirstArraySlice 0, ArraySize
+            // arraySize). Same contract as CreateTextureSrv: explicit mip range, kInvalidSlot
+            // when the view does not fit the resource.
+            u32 CreateTextureArraySrv(ID3D12Resource* resource, DXGI_FORMAT format,
+                                      u32 arraySize, u32 mostDetailedMip,
+                                      u32 mipLevels) noexcept;
             u32 CreateTextureUav(ID3D12Resource* resource, DXGI_FORMAT format, u32 mipSlice) noexcept;
 
             // ---- the CPU-only heap a clear needs -------------------------------

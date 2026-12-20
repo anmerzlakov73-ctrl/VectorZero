@@ -141,6 +141,7 @@
     <ClInclude Include="Math\WorldPos.h" />
     <ClInclude Include="Math\Matrix.h" />
     <ClInclude Include="Math\HeightField.h" />
+    <ClInclude Include="Texture\VTex.h" />
     <ClCompile Include="Math\Math.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

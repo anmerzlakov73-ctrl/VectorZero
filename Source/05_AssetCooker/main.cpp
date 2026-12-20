@@ -19,6 +19,8 @@
 #include "01_Core/Geometry/UnitCube.h"
 #include "01_Core/Geometry/Meshlets.h"
 #include "01_Core/Math/HeightField.h"
+#include "01_Core/Texture/VTex.h"
+#include "05_AssetCooker/TextureCompressor.h"
 
 using i32 = std::int32_t;
 using u32 = std::uint32_t;
@@ -50,8 +52,17 @@ using u64 = std::uint64_t;
 // runtime uploads the blob as a texture and Terrain.vs.hlsl samples it; see
 // 01_Core/Math/HeightField.h for the grid and the header.
 //
+// It also bakes the terrain's albedo: the four user textures in
+// <shadersDir>/../Terrain/Textures/ (sand, grass, dirt, rock - .tga or .bmp) are
+// decoded from scratch (no stb_image), mip-mapped in linear light and BC1-encoded
+// into <cookedDir>/../Terrain/terrain_albedo.vtex; with no files there at all it
+// writes the neutral stub, so CI and a fresh clone always cook. See
+// Source/05_AssetCooker/TextureCompressor.h for the whole pipeline and
+// 01_Core/Texture/VTex.h for the container.
+//
 // usage:
 //   AssetCooker.exe [--dxc-dir <dir>] <shadersDir> <cookedDir>
+//   AssetCooker.exe --self-test        (in-memory unit tests: parsers, BC1/BC5, mips)
 //
 // dxcompiler.dll is searched for in this order:
 //   1. --dxc-dir
@@ -61,8 +72,8 @@ using u64 = std::uint64_t;
 //   5. the PATH
 //
 // Exit codes: 0 ok, 1 usage, 2 dxcompiler.dll not found, 3 compile failure,
-//             4 file system failure (including a mesh the builder refuses, or a
-//               height map with the wrong size).
+//             4 file system failure (including a mesh the builder refuses, a
+//               height map or texture with the wrong size), 5 self-test failure.
 //
 
 namespace
@@ -473,6 +484,7 @@ namespace
         char Entry[128] = {};
         char Profile[32] = {};
         char Output[kMaxPath] = {};     // file name inside the cooked directory
+        char Define[64] = {};           // optional -D name (empty = no define)
     };
 
     bool CompileOne(IDxcCompiler3* compiler,
@@ -517,20 +529,31 @@ namespace
         (void)AsciiToWide(job.Entry, entry, 128);
         (void)AsciiToWide(job.Profile, profile, 32);
 
-        const wchar_t* arguments[] = {
-            L"-T", profile,
-            L"-E", entry,
-            L"-HV", L"2021",       // HLSL 2021: required for the modern template rules
-            L"-O3",
-            L"-Qstrip_debug",      // no debug info in the shipped blob
-            L"-Qstrip_reflect",    // and no reflection data either
-            sourcePath             // so #include and error messages name the real file
-        };
+        wchar_t define[64] = {};
+        if (job.Define[0] != '\0') (void)AsciiToWide(job.Define, define, 64);
+
+        const wchar_t* arguments[16] = {};
+        u32 argumentCount = 0;
+        arguments[argumentCount++] = L"-T";
+        arguments[argumentCount++] = profile;
+        arguments[argumentCount++] = L"-E";
+        arguments[argumentCount++] = entry;
+        arguments[argumentCount++] = L"-HV";
+        arguments[argumentCount++] = L"2021";     // HLSL 2021: modern template rules
+        arguments[argumentCount++] = L"-O3";
+        arguments[argumentCount++] = L"-Qstrip_debug";   // no debug info in the blob
+        arguments[argumentCount++] = L"-Qstrip_reflect"; // no reflection data either
+        if (define[0] != L'\0')
+        {
+            arguments[argumentCount++] = L"-D";
+            arguments[argumentCount++] = define;
+        }
+        arguments[argumentCount++] = sourcePath;  // so #include and errors name the file
 
         IDxcResult* result = nullptr;
         const HRESULT compileResult = compiler->Compile(&source,
                                                        arguments,
-                                                       static_cast<UINT32>(sizeof(arguments) / sizeof(arguments[0])),
+                                                       argumentCount,
                                                        includeHandler,
                                                        IID_PPV_ARGS(&result));
 
@@ -964,6 +987,325 @@ namespace
         OutputDebugStringA("\n");
         return 0;
     }
+
+    // ---- the terrain's albedo layers ----------------------------------------
+    //
+    // <shadersDir>  ...\\Assets\\Shaders         -> reads ...\\Assets\\Terrain\\Textures\\
+    // <cookedDir>   ...\\Assets\\Cooked\\Shaders  -> writes ...\\Assets\\Cooked\\Terrain\\
+    //                                                    terrain_albedo.vtex
+    //
+    // Four BC1 layers in one array, in the order the shader blends them: sand,
+    // grass, dirt, rock. Each layer comes from the first of <name>.tga and
+    // <name>.bmp that exists; a missing layer becomes the neutral fill (and stays
+    // out of the layer mask), and NO files at all produces the stub from
+    // 01_Core/Texture/VTex.h with HasCustomTextures = 0 - which is what CI and a
+    // fresh clone cook, and what keeps the build green before anyone drops
+    // textures in. A file that exists but is wrong (not a power of two, outside
+    // 4 .. 1024, or a different size from its neighbours) is a failure, not a
+    // fallback: the same rule the height map follows, for the same reason -
+    // somebody believes the file they dropped in is the one being used.
+    i32 CookTerrainAlbedo(const wchar_t* shadersDirectory, const wchar_t* cookedDirectory) noexcept
+    {
+        using namespace VZ;
+
+        wchar_t textureDirectory[kMaxPath] = {};
+        if (!SiblingPath(shadersDirectory, L"Terrain\\Textures\\", L"", textureDirectory))
+        {
+            Fail("the shader directory has no parent (cannot find Terrain\\Textures)", shadersDirectory);
+            return 4;
+        }
+
+        wchar_t outputDirectory[kMaxPath] = {};
+        if (!SiblingPath(cookedDirectory, L"Terrain\\", L"", outputDirectory))
+        {
+            Fail("the cooked directory has no parent (cannot place Terrain)", cookedDirectory);
+            return 4;
+        }
+        if (!EnsureDirectory(outputDirectory))
+        {
+            Fail("cannot create the cooked terrain directory", outputDirectory);
+            return 4;
+        }
+
+        wchar_t outputPath[kMaxPath] = {};
+        {
+            i32 length = 0;
+            for (i32 i = 0; (outputDirectory[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+            {
+                outputPath[length++] = outputDirectory[i];
+            }
+            const wchar_t* fileName = L"terrain_albedo.vtex";
+            for (i32 i = 0; (fileName[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+            {
+                outputPath[length++] = fileName[i];
+            }
+            outputPath[length] = L'\0';
+        }
+
+        // The output lives in a static buffer: the worst case is a 1024 x 1024
+        // four-layer chain (~2.8 MiB) and this is a one-shot process that has no
+        // reason to allocate it - the height map's 16 MiB is static for the same
+        // reason.
+        static u8 s_VtexFile[static_cast<u64>(
+            VTex::FileBytes(1024u, 1024u, VTex::MipCount(1024u, 1024u), VTex::kLayerCount))];
+        static constexpr u64 kVtexCapacity = sizeof(s_VtexFile);
+
+        const wchar_t* layerNames[VTex::kLayerCount] = { L"sand", L"grass", L"dirt", L"rock" };
+        const char* layerAscii[VTex::kLayerCount] = { "sand", "grass", "dirt", "rock" };
+        const wchar_t* extensions[2] = { L".tga", L".bmp" };
+
+        TextureCook::Image images[VTex::kLayerCount] = {};
+        u32 layerMask = 0u;
+        u32 baseWidth = 0u;
+        u32 baseHeight = 0u;
+        const char* decodeError = nullptr;
+
+        for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+        {
+            for (u32 extension = 0u; extension < 2u; ++extension)
+            {
+                wchar_t path[kMaxPath] = {};
+                i32 length = 0;
+                for (i32 i = 0; (textureDirectory[i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+                {
+                    path[length++] = textureDirectory[i];
+                }
+                for (i32 i = 0; (layerNames[layer][i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+                {
+                    path[length++] = layerNames[layer][i];
+                }
+                for (i32 i = 0; (extensions[extension][i] != L'\0') && (length < (kMaxPath - 1)); ++i)
+                {
+                    path[length++] = extensions[extension][i];
+                }
+                path[length] = L'\0';
+
+                void* bytes = nullptr;
+                u64 size = 0ull;
+                if (!ReadWholeFile(path, bytes, size)) continue;      // not this name: next
+
+                const bool decoded = TextureCook::DecodeTexture(
+                    static_cast<const u8*>(bytes), size, images[layer], decodeError);
+                (void)HeapFree(GetProcessHeap(), 0, bytes);
+
+                if (!decoded)
+                {
+                    char message[kMaxPath] = {};
+                    char* out = message;
+                    char* const end = message + sizeof(message) - 1;
+                    AppendText(out, end, "terrain texture ");
+                    AppendText(out, end, layerAscii[layer]);
+                    AppendText(out, end, ": ");
+                    AppendText(out, end, (decodeError != nullptr) ? decodeError : "cannot be decoded");
+                    Fail(message, path);
+
+                    for (u32 done = 0u; done <= layer; ++done) TextureCook::FreeImage(images[done]);
+                    return 4;
+                }
+
+                layerMask |= (1u << layer);
+                break;                                              // layer decoded
+            }
+
+            if ((layerMask & (1u << layer)) == 0u) continue;        // absent: neutral fill later
+
+            const TextureCook::Image& image = images[layer];
+            const bool plausible =
+                (image.Width >= VTex::kMinDimension) &&
+                (image.Height >= VTex::kMinDimension) &&
+                (image.Width <= VTex::kMaxDimension) &&
+                (image.Height <= VTex::kMaxDimension) &&
+                ((image.Width & (image.Width - 1u)) == 0u) &&
+                ((image.Height & (image.Height - 1u)) == 0u);
+            if (!plausible)
+            {
+                char message[kMaxPath] = {};
+                char* out = message;
+                char* const end = message + sizeof(message) - 1;
+                AppendText(out, end, "terrain texture ");
+                AppendText(out, end, layerAscii[layer]);
+                AppendText(out, end, " must be a power of two between 4 and 1024 px (got ");
+                AppendNumber(out, end, static_cast<i64>(image.Width));
+                AppendText(out, end, "x");
+                AppendNumber(out, end, static_cast<i64>(image.Height));
+                AppendText(out, end, ")");
+                Fail(message, textureDirectory);
+
+                for (u32 done = 0u; done <= layer; ++done) TextureCook::FreeImage(images[done]);
+                return 4;
+            }
+
+            if (baseWidth == 0u)
+            {
+                baseWidth = image.Width;
+                baseHeight = image.Height;
+            }
+            else if ((image.Width != baseWidth) || (image.Height != baseHeight))
+            {
+                char message[kMaxPath] = {};
+                char* out = message;
+                char* const end = message + sizeof(message) - 1;
+                AppendText(out, end, "terrain textures disagree on size: layer ");
+                AppendText(out, end, layerAscii[layer]);
+                AppendText(out, end, " is ");
+                AppendNumber(out, end, static_cast<i64>(image.Width));
+                AppendText(out, end, "x");
+                AppendNumber(out, end, static_cast<i64>(image.Height));
+                AppendText(out, end, ", the first file was ");
+                AppendNumber(out, end, static_cast<i64>(baseWidth));
+                AppendText(out, end, "x");
+                AppendNumber(out, end, static_cast<i64>(baseHeight));
+                Fail(message, textureDirectory);
+
+                for (u32 done = 0u; done <= layer; ++done) TextureCook::FreeImage(images[done]);
+                return 4;
+            }
+        }
+
+        // ---- no files at all: the stub ---------------------------------------
+        if (layerMask == 0u)
+        {
+            const u64 bytes = VTex::BuildStub(s_VtexFile, kVtexCapacity);
+            if (bytes == 0ull)
+            {
+                Fail("cannot build the terrain albedo stub", outputPath);
+                return 4;
+            }
+            if (!WriteWholeFile(outputPath, s_VtexFile, bytes))
+            {
+                Fail("cannot write the terrain albedo stub", outputPath);
+                return 4;
+            }
+
+            char summary[224] = {};
+            char* out = summary;
+            char* const end = summary + sizeof(summary) - 1;
+            AppendText(out, end, "terrain_albedo: stub, 4 neutral 4x4 BC1 layers, no user ");
+            AppendText(out, end, "files in Terrain\\Textures, ");
+            AppendNumber(out, end, static_cast<i64>(bytes));
+            AppendText(out, end, " bytes");
+            (void)std::fputs(summary, stdout);
+            (void)std::fputs("\n", stdout);
+            OutputDebugStringA(summary);
+            OutputDebugStringA("\n");
+            return 0;
+        }
+
+        // ---- missing layers: the neutral fill at the shared size --------------
+        for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+        {
+            if ((layerMask & (1u << layer)) != 0u) continue;
+
+            const u64 bytes = static_cast<u64>(baseWidth) * baseHeight * 4ull;
+            u8* rgba = static_cast<u8*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(bytes)));
+            if (rgba == nullptr)
+            {
+                Fail("out of memory filling a missing terrain layer", textureDirectory);
+                for (u32 done = 0u; done < VTex::kLayerCount; ++done)
+                {
+                    TextureCook::FreeImage(images[done]);
+                }
+                return 4;
+            }
+            for (u64 texel = 0ull; texel < (bytes / 4ull); ++texel)
+            {
+                rgba[(texel * 4ull) + 0ull] = 128u;
+                rgba[(texel * 4ull) + 1ull] = 128u;
+                rgba[(texel * 4ull) + 2ull] = 128u;
+                rgba[(texel * 4ull) + 3ull] = 255u;
+            }
+            images[layer].Rgba = rgba;
+            images[layer].Width = baseWidth;
+            images[layer].Height = baseHeight;
+        }
+
+        // ---- mip chains, encode, assemble ------------------------------------
+        TextureCook::MipLevel chains[VTex::kLayerCount][10] = {};
+        const TextureCook::MipLevel* layerList[VTex::kLayerCount] = {};
+        const char* mipError = nullptr;
+
+        for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+        {
+            const u32 levels = TextureCook::BuildMipChain(images[layer], chains[layer], 10u,
+                                                          mipError);
+            const u32 expected = VTex::MipCount(images[layer].Width, images[layer].Height);
+            if (levels != expected)
+            {
+                char message[kMaxPath] = {};
+                char* out = message;
+                char* const end = message + sizeof(message) - 1;
+                AppendText(out, end, "terrain texture ");
+                AppendText(out, end, layerAscii[layer]);
+                AppendText(out, end, ": ");
+                AppendText(out, end, (mipError != nullptr) ? mipError : "mip chain failed");
+                Fail(message, textureDirectory);
+
+                for (u32 done = 0u; done < VTex::kLayerCount; ++done)
+                {
+                    TextureCook::FreeMipChain(chains[done], 10u);
+                    TextureCook::FreeImage(images[done]);
+                }
+                return 4;
+            }
+            layerList[layer] = chains[layer];
+        }
+
+        const char* buildError = nullptr;
+        const u64 fileBytes = TextureCook::BuildVTex(layerList, VTex::kLayerCount, layerMask,
+                                                     1u, s_VtexFile, kVtexCapacity, buildError);
+        for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+        {
+            TextureCook::FreeMipChain(chains[layer], 10u);
+            TextureCook::FreeImage(images[layer]);
+        }
+
+        if (fileBytes == 0ull)
+        {
+            char message[kMaxPath] = {};
+            char* out = message;
+            char* const end = message + sizeof(message) - 1;
+            AppendText(out, end, "terrain_albedo: ");
+            AppendText(out, end, (buildError != nullptr) ? buildError : "cannot assemble the file");
+            Fail(message, outputPath);
+            return 4;
+        }
+
+        if (!WriteWholeFile(outputPath, s_VtexFile, fileBytes))
+        {
+            Fail("cannot write terrain_albedo.vtex", outputPath);
+            return 4;
+        }
+
+        // One line of evidence, in the same shape as the height map's: which
+        // layers were real, what the array is, how big the file is.
+        char summary[288] = {};
+        char* out = summary;
+        char* const end = summary + sizeof(summary) - 1;
+        AppendText(out, end, "terrain_albedo: 4 BC1 layers ");
+        AppendNumber(out, end, static_cast<i64>(baseWidth));
+        AppendText(out, end, "x");
+        AppendNumber(out, end, static_cast<i64>(baseHeight));
+        AppendText(out, end, ", ");
+        AppendNumber(out, end, static_cast<i64>(VTex::MipCount(baseWidth, baseHeight)));
+        AppendText(out, end, " mips, from ");
+        bool first = true;
+        for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+        {
+            if ((layerMask & (1u << layer)) == 0u) continue;
+            if (!first) AppendText(out, end, " ");
+            AppendText(out, end, layerAscii[layer]);
+            first = false;
+        }
+        AppendText(out, end, ", ");
+        AppendNumber(out, end, static_cast<i64>(fileBytes));
+        AppendText(out, end, " bytes");
+
+        (void)std::fputs(summary, stdout);
+        (void)std::fputs("\n", stdout);
+        OutputDebugStringA(summary);
+        OutputDebugStringA("\n");
+        return 0;
+    }
 }
 
 int main(int argc, char** argv)
@@ -971,10 +1313,16 @@ int main(int argc, char** argv)
     const wchar_t* shadersDirectory = nullptr;
     const wchar_t* cookedDirectory = nullptr;
     wchar_t dxcDirectory[kMaxPath] = {};
+    bool selfTest = false;
 
     // ---- arguments -----------------------------------------------------------
     for (int i = 1; i < argc; ++i)
     {
+        if (EqualsNoCase(argv[i], "--self-test"))
+        {
+            selfTest = true;
+            continue;
+        }
         if (EqualsNoCase(argv[i], "--dxc-dir") && ((i + 1) < argc))
         {
             (void)AsciiToWide(argv[++i], dxcDirectory, kMaxPath);
@@ -995,9 +1343,18 @@ int main(int argc, char** argv)
         }
     }
 
+    // The self-test needs no directories: every input it touches is a buffer it
+    // builds itself, which is the point - parsers and codecs testable without a
+    // single file on disk.
+    if (selfTest)
+    {
+        const u32 failed = VZ::TextureCook::RunSelfTest();
+        return (failed == 0u) ? 0 : 5;
+    }
+
     if ((shadersDirectory == nullptr) || (cookedDirectory == nullptr))
     {
-        Fail("usage: AssetCooker.exe [--dxc-dir <dir>] <shadersDir> <cookedDir>", nullptr);
+        Fail("usage: AssetCooker.exe [--dxc-dir <dir> | --self-test] <shadersDir> <cookedDir>", nullptr);
         return 1;
     }
 
@@ -1123,10 +1480,11 @@ int main(int argc, char** argv)
         while ((*trimmed == ' ') || (*trimmed == '\t') || (*trimmed == '\r')) ++trimmed;
         if ((*trimmed == '\0') || (*trimmed == '#')) continue;      // blank or comment
 
-        char* tokens[4] = {};
-        if (Tokenize(trimmed, tokens, 4) != 4)
+        char* tokens[5] = {};
+        const i32 tokenCount = Tokenize(trimmed, tokens, 5);
+        if ((tokenCount < 4) || (tokenCount > 5))
         {
-            Fail("malformed manifest line (expected: source entry profile output)", nullptr);
+            Fail("malformed manifest line (expected: source entry profile output [define])", nullptr);
             ++failed;
             continue;
         }
@@ -1136,6 +1494,10 @@ int main(int argc, char** argv)
         for (i32 i = 0; (tokens[1][i] != '\0') && (i < 127); ++i) job.Entry[i] = tokens[1][i];
         for (i32 i = 0; (tokens[2][i] != '\0') && (i < 31); ++i) job.Profile[i] = tokens[2][i];
         for (i32 i = 0; (tokens[3][i] != '\0') && (i < kMaxPath - 1); ++i) job.Output[i] = tokens[3][i];
+        if (tokenCount == 5)
+        {
+            for (i32 i = 0; (tokens[4][i] != '\0') && (i < 63); ++i) job.Define[i] = tokens[4][i];
+        }
 
         if (CompileOne(compiler, includeHandler,
                        shadersDirectory, cookedDirectory, job))
@@ -1167,6 +1529,14 @@ int main(int argc, char** argv)
     // shader and mesh directories the same run writes.
     const i32 heightmapStatus = CookWorldHeightmap(shadersDirectory, cookedDirectory);
 
+    // ---- bake the terrain's albedo ------------------------------------------
+    // Independent of dxcompiler for the same reason the two bakes above are: it is
+    // a decode-and-encode, not a compile, and a run that failed on a shader still
+    // leaves a texture file the next launch needs. With no user files it writes
+    // the neutral stub - CI never has the source textures, and the build must
+    // never depend on files nobody committed.
+    const i32 albedoStatus = CookTerrainAlbedo(shadersDirectory, cookedDirectory);
+
     // ---- summary -------------------------------------------------------------
     {
         char summary[160] = {};
@@ -1188,5 +1558,6 @@ int main(int argc, char** argv)
     if (failed != 0) return 3;
     if (meshStatus != 0) return meshStatus;
     if (heightmapStatus != 0) return heightmapStatus;
+    if (albedoStatus != 0) return albedoStatus;
     return 0;
 }

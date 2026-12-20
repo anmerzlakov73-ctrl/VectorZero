@@ -32,6 +32,15 @@
 //               buttress reads them as tree rings - with vertical runoff streaks where
 //               the ground is steep enough to shed soil. A cliff is rock whatever height
 //               it stands at, and the snow line only takes the peaks where it can lie.
+//   albedo      when the user has dropped sand/grass/dirt/rock files into
+//               Assets/Terrain/Textures, the cooker's BC1 array (root parameter [3] at
+//               t2; ResourceDescriptorHeap[slot] on the direct-heap path) replaces the
+//               grade's colours: triplanar projection so nothing stretches down a
+//               cliff, four layers blended by height and steepness, sampled through
+//               the static 8x anisotropic sampler at s1. With no files the cooker
+//               writes a neutral stub and HasCustomTextures is 0, so this branch never
+//               runs - the procedural grade *is* the shipped look, which is why CI's
+//               frames do not change by a single pixel.
 //   air         one directional light from the frame block: N.L, no specular (the ground
 //               is rough everywhere), plus a hemisphere ambient - sky above, warm bounce
 //               below - and a bluish haze that thickens with distance and thins with the
@@ -50,12 +59,12 @@
 // draw.
 // -----------------------------------------------------------------------------
 
-// b0: the same fourteen values the vertex shader is handed, in the same order. All the
-// pixel shader reads is the fill mode - the wireframe tint - but the block is kept
-// field-for-field with TerrainConstants in Terrain.vs.hlsl, which is what
-// TerrainPass::DrawConstants is static_asserted against. A block that disagreed here would
-// not fail: it would silently read the wrong word, which is why the whole thing is copied
-// rather than trimmed to the one field this file uses.
+// b0: the same sixteen values the vertex shader is handed, in the same order. All the
+// pixel shader reads is the fill mode - the wireframe tint - and the two albedo words,
+// but the block is kept field-for-field with TerrainConstants in Terrain.vs.hlsl, which
+// is what TerrainPass::DrawConstants is static_asserted against. A block that disagreed
+// here would not fail: it would silently read the wrong word, which is why the whole
+// thing is copied rather than trimmed to the fields this file uses.
 struct TerrainConstants
 {
     uint  QuadsX;
@@ -72,6 +81,9 @@ struct TerrainConstants
     float MorphEndMetres;
     int   CellOffsetX;      // where the rectangle's first vertex sits in the ring's grid
     int   CellOffsetZ;
+    uint  AlbedoSlot;       // bindless heap slot of the BC1 albedo array (the direct-heap
+                            // entry point reads ResourceDescriptorHeap[AlbedoSlot])
+    uint  HasCustomTextures;// 0 = the cooked neutral stub, 1 = the user's texture files
 };
 
 struct TerrainFrame
@@ -91,6 +103,16 @@ ConstantBuffer<TerrainFrame>     g_Frame   : register(b1);
 
 Texture2D<float> g_Heightmap : register(t1);
 SamplerState     g_LinearClamp : register(s0);
+
+// The cooked terrain albedo: four BC1 layers (sand, grass, dirt, rock) as one
+// Texture2DArray. t2 is root parameter [3] - a single-descriptor table in BOTH binding
+// modes, like the height field's t1; s1 is the static anisotropic sampler (8x) that
+// sits beside the height map's linear one. The direct-heap entry point does not read
+// t2 - it reaches the same descriptor through ResourceDescriptorHeap[g_Terrain.AlbedoSlot]
+// - but the table exists in both signatures so Record() binds one handle without
+// knowing which mode the process runs in.
+Texture2DArray<float4> g_AlbedoArray : register(t2);
+SamplerState           g_Aniso       : register(s1);
 
 struct PsInput
 {
@@ -489,7 +511,103 @@ float3 SurfaceAlbedo(float3 worldPos, float3 normal, float curvature,
     return saturate(colour * (1.0f + mottle));
 }
 
-float4 PSMain(PsInput input) : SV_Target
+// ---- the textured path (HasCustomTextures != 0) -------------------------------
+//
+// Everything below runs only when the user's sand/grass/dirt/rock files made it
+// into the cooked array; the flag is a root constant, so the branch is uniform and
+// the stub configuration - CI, a fresh clone - never executes a single instruction
+// of it and renders exactly the grade above. The CPU's side of the pipeline
+// (decode, mips, BC1) happened in the cooker; the GPU's side is triplanar
+// sampling and a weight blend. Lighting stays what the grade gets: one sun, one
+// hemisphere, no PBR.
+
+// DXGI_FORMAT_BC1_UNORM_SRGB hands every tap over in LINEAR light - the hardware
+// decodes on sample, which is also what makes its mip filtering physically right.
+// The grade's constants and the whole lighting path are display-space, so the
+// texel is encoded back before it meets them; without this the texture would read
+// a stop darker than the procedural sand beside it.
+float SrgbEncode(float linearValue)
+{
+    const float value = saturate(linearValue);
+    if (value <= 0.0031308f) return value * 12.92f;
+    return (1.055f * pow(value, 1.0f / 2.4f)) - 0.055f;
+}
+
+float3 LinearToSrgb(float3 linear)
+{
+    return float3(SrgbEncode(linear.r), SrgbEncode(linear.g), SrgbEncode(linear.b));
+}
+
+// One texture repeat every 4 m of world space, on each of the three axis planes,
+// weighted by |normal|^4: the plane facing the eye carries the sample, the other
+// two close the seams around corners. A 2D projection stretched down a cliff is
+// exactly the smear this exists to avoid - a3D field of world positions has no
+// stretching on any surface, whichever way it faces.
+static const float kAlbedoTileMetres = 4.0f;
+
+float4 SampleTriplanar(Texture2DArray albedo, float3 worldPos, float3 normal, float layer)
+{
+    float3 weights = abs(normal);
+    weights *= weights;
+    weights *= weights;                     // |n|^4: a sharp but continuous blend
+    const float total = weights.x + weights.y + weights.z;
+    weights = (total > 1e-6f) ? (weights / total)
+                              : float3(0.3333f, 0.3333f, 0.3333f);
+
+    const float scale = 1.0f / kAlbedoTileMetres;
+    const float4 alongX = albedo.Sample(g_Aniso, float3(worldPos.zy * scale, layer));
+    const float4 alongY = albedo.Sample(g_Aniso, float3(worldPos.xz * scale, layer));
+    const float4 alongZ = albedo.Sample(g_Aniso, float3(worldPos.xy * scale, layer));
+    return (alongX * weights.x) + (alongY * weights.y) + (alongZ * weights.z);
+}
+
+// Four layers, blended by height and steepness - the same geography the grade
+// encodes by hand: sand at the waterline (0 .. ~3 m), grass over the wet
+// lowlands, dirt on the dry slopes above them, rock on every face too steep to
+// hold soil and on the high ground. Weights are normalised to one; a layer whose
+// weight is negligible is not sampled at all, so a beach pixel pays two fetches
+// per dominant plane rather than four.
+float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal)
+{
+    const float height = worldPos.y;
+    const float steep = saturate((1.0f - normal.y) * 2.2f);
+
+    float sandWeight = 1.0f - saturate((height - 1.0f) * 0.45f);
+    float grassWeight = saturate((height - 1.0f) * 0.45f) *
+                        (1.0f - saturate((height - 45.0f) * (1.0f / 45.0f)));
+    float dirtWeight = saturate((height - 25.0f) * (1.0f / 40.0f)) * (1.0f - (steep * 0.6f));
+    float rockWeight = steep + saturate((height - 90.0f) * (1.0f / 70.0f));
+
+    const float total = max(sandWeight + grassWeight + dirtWeight + rockWeight, 1e-4f);
+    sandWeight /= total;
+    grassWeight /= total;
+    dirtWeight /= total;
+    rockWeight /= total;
+
+    float3 colour = float3(0.0f, 0.0f, 0.0f);
+    if (sandWeight > 0.002f)
+    {
+        colour += SampleTriplanar(albedo, worldPos, normal, 0.0f).rgb * sandWeight;
+    }
+    if (grassWeight > 0.002f)
+    {
+        colour += SampleTriplanar(albedo, worldPos, normal, 1.0f).rgb * grassWeight;
+    }
+    if (dirtWeight > 0.002f)
+    {
+        colour += SampleTriplanar(albedo, worldPos, normal, 2.0f).rgb * dirtWeight;
+    }
+    if (rockWeight > 0.002f)
+    {
+        colour += SampleTriplanar(albedo, worldPos, normal, 3.0f).rgb * rockWeight;
+    }
+    return LinearToSrgb(colour);
+}
+
+// One body, two entry points. The parameter is the array either way; how it is
+// reached - heap slot or root table - is the entry point's whole difference, and
+// the #ifdef keeps the 6.0 compile from ever parsing ResourceDescriptorHeap[].
+float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
 {
     // The wireframe keeps the one bright line colour: it is drawn to be followed, and a
     // 0.5 m cell on a 4 km field is thin enough already.
@@ -507,8 +625,18 @@ float4 PSMain(PsInput input) : SV_Target
     const float3 reliefSlope = DetailRelief(input.World, distanceMetres, grain);
     const float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
     const float curvature = Curvature(input.World.xz, distanceMetres);
-    const float3 albedo = SurfaceAlbedo(input.World, normal, curvature, distanceMetres,
-                                        grain);
+
+    float3 albedo;
+    if (g_Terrain.HasCustomTextures != 0u)
+    {
+        // The user's files: BC1 layers through triplanar projection.
+        albedo = SampleTerrainAlbedo(albedoTexture, input.World, normal);
+    }
+    else
+    {
+        // The cooked stub: the procedural grade, byte-for-byte what CI renders.
+        albedo = SurfaceAlbedo(input.World, normal, curvature, distanceMetres, grain);
+    }
 
     // Direct light, wrapped a little so a slope facing away from the sun is shaded but not
     // black; ambient from the sky above and the ground below, by the normal's tilt.
@@ -542,3 +670,25 @@ float4 PSMain(PsInput input) : SV_Target
     colour = saturate(colour * 1.06f);
     return float4(colour, 1.0f);
 }
+
+#if defined(VZ_TABLE_BINDING)
+
+// The portable path (ps_6_0): the array through root parameter [3] at t2, the
+// same single-descriptor table the height field uses at t1. One blob, no heap
+// indexing, works on every binding tier the engine supports.
+float4 PSMainTable(PsInput input) : SV_Target
+{
+    return ShadeTerrain(input, g_AlbedoArray);
+}
+
+#else
+
+// The direct-heap path (ps_6_6): the same descriptor by its BindlessHeap slot,
+// read straight out of ResourceDescriptorHeap - no root table in the way, which
+// is what the SM 6.6 binding model exists for.
+float4 PSMain(PsInput input) : SV_Target
+{
+    return ShadeTerrain(input, ResourceDescriptorHeap[g_Terrain.AlbedoSlot]);
+}
+
+#endif

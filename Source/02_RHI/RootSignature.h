@@ -7,7 +7,7 @@
 //
 // RootSignature.h - the two binding models the draw path can use.
 //
-// Both models share the same two root parameters and differ only in how the
+// Both models share the same core root parameters and differ only in how the
 // vertex buffer is reached:
 //
 //   [0] D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, register b0 - small per-draw
@@ -29,24 +29,31 @@
 //       (ByteAddressBuffer g_Vertices[] : register(t0, space0)) with the same
 //       slot number, so the CPU side and the DrawConstants block are identical.
 //
-// One optional parameter, for the one sampled texture in the tree - the world height
-// field the terrain's vertex shader reads (Terrain.vs.hlsl):
+// Two optional parameters, for the two sampled textures in the tree - both belong
+// to the terrain alone (Terrain.vs.hlsl and Terrain.ps.hlsl):
 //
 //   [2] D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE holding exactly one SRV at
-//       t1/space0, plus a static linear CLAMP sampler at s0. It sits at the same
-//       index in both binding modes, so one draw call binds it without knowing which
-//       mode is running. A signature with the height field does *not* also get the
-//       unbounded t0 table: an unbounded range from t0 claims the rest of space 0, so
-//       a range at t1 in the same space would overlap it, and a PSO built against such
-//       a signature fails with E_INVALIDARG. The terrain never reads t0.
-//       it - the table is *not* part of the unbounded t0 range, so the same terrain
-//       shader works through it in either mode, and no shader in the tree needs
-//       ResourceDescriptorHeap[] just to read one height map.
+//       t1/space0, plus a static linear CLAMP sampler at s0: the world height field
+//       the vertex shader reads.
+//   [3] the same shape at t2/space0: the four BC1 albedo layers as one
+//       Texture2DArray, sampled by the pixel shader - through the table in the
+//       portable mode, and (via the array's heap slot, which the table also covers)
+//       through ResourceDescriptorHeap[] in the direct-heap mode. Its sampler is
+//       static too: D3D12_FILTER_ANISOTROPIC with MaxAnisotropy 8 at s1.
 //
-// The sampler is static on purpose. D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_
-// INDEXED obliges every command list to have a sampler heap bound *before* the root
-// signature, and nothing in the tree binds one; a static sampler lives in the root
-// signature itself and needs no heap at all.
+// Both tables sit at the same index in both binding modes, so one draw call binds
+// them without knowing which mode is running. A signature with these does *not*
+// also get the unbounded t0 table: an unbounded range from t0 claims the rest of
+// space 0, so ranges at t1 and t2 in the same space would overlap it, and a PSO
+// built against such a signature fails with E_INVALIDARG. The terrain never reads
+// t0 - its table is *not* part of the unbounded range, so the same shaders work
+// through it in either mode, and no shader in the tree needs
+// ResourceDescriptorHeap[] just to reach a texture the CPU filled.
+//
+// The samplers are static on purpose. D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_
+// DIRECTLY_INDEXED obliges every command list to have a sampler heap bound *before*
+// the root signature, and nothing in the tree binds one; a static sampler lives in
+// the root signature itself and needs no heap at all.
 //
 // Neither mode sets D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS or
 // DENY_PIXEL_SHADER_ROOT_ACCESS: the vertex shader reads b0/b1, and denying root
@@ -111,21 +118,23 @@ namespace VZ
                             bool withRootConstantBuffer = true,
                             const wchar_t* debugName = nullptr) noexcept;
 
-            // The same signature plus the sampled-height-field parameter described above:
-            // [2] one SRV at t1/space0 and a static linear CLAMP sampler at s0. The
-            // terrain is the only caller - its vertex shader samples the cooked height map
-            // once per vertex, so it is also the only pass that needs a sampler at all.
-            bool InitializeWithHeightmap(ID3D12Device* device,
-                                         BindingMode mode,
-                                         u32 rootConstantCount,
-                                         bool withRootConstantBuffer = true,
-                                         const wchar_t* debugName = nullptr) noexcept;
+            // The same signature plus the terrain's two sampled-resource parameters
+            // described above: [2] the height field's t1 table with its static linear
+            // sampler at s0, and [3] the BC1 albedo array's t2 table with its static
+            // anisotropic (8x) sampler at s1. The terrain is the only caller - the only
+            // pass that reads a texture the CPU filled - and it binds both tables before
+            // every draw, in both binding modes.
+            bool InitializeWithTerrain(ID3D12Device* device,
+                                       BindingMode mode,
+                                       u32 rootConstantCount,
+                                       bool withRootConstantBuffer = true,
+                                       const wchar_t* debugName = nullptr) noexcept;
 
             void Shutdown() noexcept;
 
-            // True when the last successful Initialize*() added the height-field parameter:
-            // the caller has to bind a one-descriptor table at root index 2 before it draws.
-            bool HasHeightmapTexture() const noexcept { return m_HasHeightmapTexture; }
+            // True when the last successful Initialize*() added the terrain's tables:
+            // the caller has to bind root indices 2 and 3 before it draws.
+            bool HasTerrainTextures() const noexcept { return m_HasTerrainTextures; }
 
             bool IsValid() const noexcept { return m_RootSignature != nullptr; }
             u32  RootConstantCount() const noexcept { return m_RootConstantCount; }
@@ -142,13 +151,13 @@ namespace VZ
                         BindingMode mode,
                         u32 rootConstantCount,
                         bool withRootConstantBuffer,
-                        bool withHeightmapTexture,
+                        bool withTerrainTextures,
                         const wchar_t* debugName) noexcept;
 
             ID3D12RootSignature* m_RootSignature = nullptr;
             u32                  m_RootConstantCount = 0;
             bool                 m_HasRootConstantBuffer = false;
-            bool                 m_HasHeightmapTexture = false;
+            bool                 m_HasTerrainTextures = false;
             BindingMode          m_Mode = BindingMode::DirectHeapIndexing;
             long                 m_LastResult = 0;
             char                 m_LastError[kMaxErrorText] = {};

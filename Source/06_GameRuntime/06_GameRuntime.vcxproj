@@ -196,11 +196,14 @@
          Inputs   every .hlsl and .hlsli in Assets\Shaders, the manifest that lists the
                   entry points, the optional user height map in Assets\Terrain (a .f32,
                   .r16 or .raw file - whichever exists, the newest one decides), the
-                  cooker itself (a rebuilt cooker must re-cook), and the cooker's own
-                  source header that defines the height map format.
-         Outputs  every .dxil the manifest produces plus the cooked height map and the
-                  meshlet table. One cooked blob is the target's stamp: if all of them
-                  are newer than every input, the cook is skipped.
+                  optional user terrain textures in Assets\Terrain\Textures (.tga and
+                  .bmp - a file added or edited there must re-cook the albedo array),
+                  the cooker itself (a rebuilt cooker must re-cook), and the cooker's
+                  own source header that defines the height map format.
+         Outputs  every .dxil the manifest produces plus the cooked height map, the
+                  terrain albedo array and the meshlet table. One cooked blob is the
+                  target's stamp: if all of them are newer than every input, the cook
+                  is skipped.
 
        The list of .dxil names is the one thing that cannot be globbed (the manifest is
        the authority on entry points), so it is written out and kept in step with
@@ -212,8 +215,10 @@
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.f32" Condition="Exists('$(VZ_TerrainSource)\heightmap.f32')" />
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.r16" Condition="Exists('$(VZ_TerrainSource)\heightmap.r16')" />
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.raw" Condition="Exists('$(VZ_TerrainSource)\heightmap.raw')" />
+    <VZ_ShaderInput Include="$(VZ_TerrainSource)\Textures\*.tga" Condition="Exists('$(VZ_TerrainSource)\Textures')" />
+    <VZ_ShaderInput Include="$(VZ_TerrainSource)\Textures\*.bmp" Condition="Exists('$(VZ_TerrainSource)\Textures')" />
     <VZ_ShaderInput Include="$(VZ_CookerExe)" />
-    <!-- One line per shaders.manifest row, in the manifest's order: 19 blobs. -->
+    <!-- One line per shaders.manifest row, in the manifest's order: 20 blobs. -->
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\MeshTriangles.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.ps.dxil" />
@@ -229,11 +234,13 @@
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TriangleArgs.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Terrain.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Terrain.ps.dxil" />
+    <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TerrainTable.ps.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TerrainLandmark.vs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\TerrainLandmark.ps.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZ.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZMips.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_TerrainOutput)\world.heightmap.bin" />
+    <VZ_CookedOutput Include="$(VZ_TerrainOutput)\terrain_albedo.vtex" />
     <VZ_CookedOutput Include="$(VZ_RootDir)Assets\Cooked\Meshes\unit_cube.meshlets.bin" />
   </ItemGroup>
 

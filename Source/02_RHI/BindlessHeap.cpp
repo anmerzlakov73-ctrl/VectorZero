@@ -269,6 +269,48 @@ namespace VZ
             return slot;
         }
 
+        u32 BindlessHeap::CreateTextureArraySrv(ID3D12Resource* resource, DXGI_FORMAT format,
+                                                u32 arraySize, u32 mostDetailedMip,
+                                                u32 mipLevels) noexcept
+        {
+            if (!IsValid() || (resource == nullptr)) return kInvalidSlot;
+            if ((mipLevels == 0u) || (format == DXGI_FORMAT_UNKNOWN) || (arraySize == 0u))
+            {
+                return kInvalidSlot;
+            }
+
+            // The view must fit inside what the resource actually is: an array SRV over a
+            // plain 2D texture (or past its last slice) is a silent misread at best, so it
+            // is refused here rather than handed to the shader.
+            const D3D12_RESOURCE_DESC resourceDesc = resource->GetDesc();
+            if ((resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+                (resourceDesc.DepthOrArraySize < arraySize) ||
+                ((mostDetailedMip + mipLevels) > resourceDesc.MipLevels))
+            {
+                return kInvalidSlot;
+            }
+
+            const u32 slot = FindFreeSlot();
+            if (slot == kInvalidSlot) return kInvalidSlot;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = format;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Texture2DArray.MostDetailedMip = mostDetailedMip;
+            desc.Texture2DArray.MipLevels = mipLevels;
+            desc.Texture2DArray.FirstArraySlice = 0;
+            desc.Texture2DArray.ArraySize = arraySize;
+            desc.Texture2DArray.PlaneSlice = 0;
+            desc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+
+            m_Device->CreateShaderResourceView(resource, &desc, CpuHandle(slot));
+
+            m_Occupied[slot >> 6] |= (u64(1) << (slot & 63u));
+            ++m_Allocated;
+            return slot;
+        }
+
         u32 BindlessHeap::CreateTextureUav(ID3D12Resource* resource, DXGI_FORMAT format,
                                            u32 mipSlice) noexcept
         {

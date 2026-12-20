@@ -34,6 +34,9 @@
     <Filter Include="Geometry">
       <UniqueIdentifier>{3C1F6A24-9B7D-4E15-8A62-5D4E7C9B1A30}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Texture">
+      <UniqueIdentifier>{7C82B6E3-4685-4035-A1DE-114216992227}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Diagnostics">
       <UniqueIdentifier>{E3F8A1B2-7C4D-4e5f-A6B7-8C9D0E1F2A3B}</UniqueIdentifier>
     </Filter>
@@ -50,6 +53,9 @@
     </ClInclude>
     <ClInclude Include="Math\HeightField.h">
       <Filter>Math</Filter>
+    </ClInclude>
+    <ClInclude Include="Texture\VTex.h">
+      <Filter>Texture</Filter>
     </ClInclude>
     <ClInclude Include="Math\Simd.h">
       <Filter>Math</Filter>

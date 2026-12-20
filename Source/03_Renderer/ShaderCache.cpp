@@ -152,6 +152,7 @@ namespace VZ
         case Id::TriangleArgumentsCS:    return L"TriangleArgs.cs.dxil";
         case Id::TerrainVS:              return L"Terrain.vs.dxil";
         case Id::TerrainPS:              return L"Terrain.ps.dxil";
+        case Id::TerrainTablePS:         return L"TerrainTable.ps.dxil";
         case Id::TerrainLandmarkVS:      return L"TerrainLandmark.vs.dxil";
         case Id::TerrainLandmarkPS:      return L"TerrainLandmark.ps.dxil";
         default:                  return L"";

@@ -15,8 +15,8 @@ namespace VZ
 
         void RootSignature::Shutdown() noexcept {}
 
-        bool RootSignature::InitializeWithHeightmap(ID3D12Device*, BindingMode, u32,
-                                                    bool, const wchar_t*) noexcept
+        bool RootSignature::InitializeWithTerrain(ID3D12Device*, BindingMode, u32,
+                                                  bool, const wchar_t*) noexcept
         {
             return false;
         }

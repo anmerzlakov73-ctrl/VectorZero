@@ -40,13 +40,22 @@ TriangleCull.hlsl  BuildTriangleArguments cs_6_0  TriangleArgs.cs.dxil
 
 # The terrain clipmap: rings of cells generated from SV_VertexID, so there is no vertex
 # buffer and no index buffer to get wrong - which is exactly why it is the smallest
-# possible smoke test of the draw path. Its one input is the world height field, a
-# 2048 x 2048 R32_FLOAT texture reached through a *root descriptor table* at t1 plus a
-# static linear CLAMP sampler at s0 (root parameter [2], the same index in both binding
-# modes), not through ResourceDescriptorHeap[] - which is why this is still vs_6_0 and
-# why one blob serves the direct-heap path and the portable table path alike.
+# possible smoke test of the draw path. The vertex shader's input is the world height
+# field, a 2048 x 2048 R32_FLOAT texture reached through a *root descriptor table* at
+# t1 plus a static linear CLAMP sampler at s0 (root parameter [2], the same index in
+# both binding modes), not through ResourceDescriptorHeap[] - which is why it stays
+# vs_6_0 and one blob serves the direct-heap path and the portable table path alike.
+#
+# The pixel shader is one body with two entry points, chosen by an optional fifth
+# manifest token that becomes a -D define. PSMain (ps_6_6) samples the cooked BC1
+# albedo array through ResourceDescriptorHeap[slot] - the direct-heap path.
+# PSMainTable (ps_6_0, VZ_TABLE_BINDING) samples the same array through the t2
+# descriptor table - the portable path, for devices without SM 6.6 heap indexing.
+# The define guards which entry point *exists* in each compile, so the 6.0 blob
+# never parses the 6.6-only intrinsic at all.
 Terrain.vs.hlsl  VSMain         vs_6_0  Terrain.vs.dxil
-Terrain.ps.hlsl  PSMain         ps_6_0  Terrain.ps.dxil
+Terrain.ps.hlsl  PSMain         ps_6_6  Terrain.ps.dxil
+Terrain.ps.hlsl  PSMainTable    ps_6_0  TerrainTable.ps.dxil  VZ_TABLE_BINDING
 
 # The scale references on 'B': one box (or a trunk and a crown) per landmark, generated
 # from SV_VertexID and the same b0 the terrain rectangles use - the root signature is
