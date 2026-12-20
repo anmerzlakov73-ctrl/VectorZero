@@ -53,8 +53,9 @@ using u64 = std::uint64_t;
 // 01_Core/Math/HeightField.h for the grid and the header.
 //
 // It also bakes two terrain arrays from <shadersDir>/../Terrain/Textures/: the
-// albedo (sand, grass, dirt, rock - .tga or .bmp) decoded from scratch (no
-// stb_image), mip-mapped in linear light and BC1-encoded into
+// albedo (sand, grass, dirt, rock - .tga, .bmp, .png, .jpg, ...) decoded
+// with stb_image (a cooker-only dependency, never linked by the runtime),
+// mip-mapped in linear light and BC1-encoded into
 // <cookedDir>/../Terrain/terrain_albedo.vtex; and the normal maps
 // (sand_normal, grass_normal, dirt_normal, rock_normal - same extensions),
 // mip-mapped in plain code space and BC5-encoded into terrain_normals.vtex.

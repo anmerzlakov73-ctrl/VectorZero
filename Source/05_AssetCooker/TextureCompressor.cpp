@@ -7,8 +7,37 @@
 
 #include "01_Core/Texture/VTex.h"
 
+// stb_image - the decode side only, and only in this translation unit (see
+// the note above DecodeTexture). v2.34 from nothings/stb, commit
+// 21866938dc82, byte-identical to upstream. MSVC sees it at warning level 0
+// so /W4 /WX keeps meaning "our code"; the GCC pragmas below collect exactly
+// what this project's local flags trip inside it, verified by building.
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#pragma GCC diagnostic ignored "-Wcast-align"
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#include "05_AssetCooker/stb_image.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 //
-// TextureCompressor.cpp - BMP/TGA decoding, linear-light mips, BC1/BC5 encoding,
+// TextureCompressor.cpp - image decoding (stb_image), linear-light mips, BC1/BC5
+// encoding,
 // vtex assembly. Written from scratch; see TextureCompressor.h for the contract.
 //
 // The block codecs favour provable correctness over compression ratio: a
@@ -35,27 +64,6 @@ namespace VZ
             void Free(void* memory) noexcept
             {
                 if (memory != nullptr) (void)HeapFree(GetProcessHeap(), 0, memory);
-            }
-
-            // ---- little-endian readers ----------------------------------------
-
-            u16 ReadU16(const u8* p) noexcept
-            {
-                return static_cast<u16>(static_cast<u32>(p[0]) |
-                                        (static_cast<u32>(p[1]) << 8u));
-            }
-
-            u32 ReadU32(const u8* p) noexcept
-            {
-                return static_cast<u32>(p[0]) |
-                       (static_cast<u32>(p[1]) << 8u) |
-                       (static_cast<u32>(p[2]) << 16u) |
-                       (static_cast<u32>(p[3]) << 24u);
-            }
-
-            i32 ReadI32(const u8* p) noexcept
-            {
-                return static_cast<i32>(ReadU32(p));   // modular conversion, C++20
             }
 
             bool IsPowerOfTwo(u32 value) noexcept
@@ -200,209 +208,69 @@ namespace VZ
         }
 
         // ---- decoding ---------------------------------------------------------
-
-        bool DecodeBmp(const u8* data, u64 size, Image& out, const char*& error) noexcept
-        {
-            out = Image{};
-            error = "BMP: unknown problem";
-
-            if ((data == nullptr) || (size < 54ull))
-            {
-                error = "BMP: too small to hold its headers";
-                return false;
-            }
-            if ((data[0] != 'B') || (data[1] != 'M'))
-            {
-                error = "BMP: missing the 'BM' signature";
-                return false;
-            }
-
-            const u32 pixelOffset = ReadU32(data + 10);
-            const u32 infoSize = ReadU32(data + 14);
-            if (infoSize < 40u)
-            {
-                error = "BMP: unsupported pre-V3 info header";
-                return false;
-            }
-
-            const i32 width = ReadI32(data + 18);
-            const i32 rawHeight = ReadI32(data + 22);
-            const u16 planes = ReadU16(data + 26);
-            const u16 bitsPerPixel = ReadU16(data + 28);
-            const u32 compression = ReadU32(data + 30);
-
-            if ((width <= 0) || (rawHeight == 0) || (rawHeight == (-2147483647 - 1)))
-            {
-                error = "BMP: implausible dimensions";
-                return false;
-            }
-            if (planes != 1u)
-            {
-                error = "BMP: planes must be 1";
-                return false;
-            }
-            if ((bitsPerPixel != 24u) && (bitsPerPixel != 32u))
-            {
-                error = "BMP: only 24/32-bit pixels are supported";
-                return false;
-            }
-            if (compression != 0u)
-            {
-                error = "BMP: compressed files are not supported (BI_RGB only)";
-                return false;
-            }
-
-            const bool bottomUp = (rawHeight > 0);
-            const u32 height = bottomUp ? static_cast<u32>(rawHeight)
-                                        : static_cast<u32>(-static_cast<i64>(rawHeight));
-            if ((static_cast<u32>(width) > 4096u) || (height > 4096u))
-            {
-                error = "BMP: image larger than 4096 px";
-                return false;
-            }
-
-            const u64 bytesPerPixel = static_cast<u64>(bitsPerPixel) / 8ull;
-            const u64 rowStride = ((static_cast<u64>(width) * bytesPerPixel) + 3ull) & ~3ull;
-            if ((static_cast<u64>(pixelOffset) > size) ||
-                ((static_cast<u64>(height) * rowStride) > (size - pixelOffset)))
-            {
-                error = "BMP: pixel data runs past the end of the file";
-                return false;
-            }
-
-            const u64 rgbaBytes = static_cast<u64>(width) * static_cast<u64>(height) * 4ull;
-            u8* rgba = static_cast<u8*>(Alloc(rgbaBytes));
-            if (rgba == nullptr)
-            {
-                error = "BMP: out of memory";
-                return false;
-            }
-
-            for (u32 y = 0u; y < height; ++y)
-            {
-                // Bottom-up files store the image's LAST row first; the decoder
-                // always hands out row 0 = top so nothing downstream flips.
-                const u32 sourceRow = bottomUp ? (height - 1u - y) : y;
-                const u8* source = data + pixelOffset + (static_cast<u64>(sourceRow) * rowStride);
-                u8* destination = rgba + (static_cast<u64>(y) * static_cast<u64>(width) * 4ull);
-
-                for (u32 x = 0u; x < static_cast<u32>(width); ++x)
-                {
-                    const u8* pixel = source + (static_cast<u64>(x) * bytesPerPixel);
-                    // The file holds B, G, R (BMP's byte order); the image is RGB.
-                    destination[(x * 4u) + 0u] = pixel[2];     // R
-                    destination[(x * 4u) + 1u] = pixel[1];     // G
-                    destination[(x * 4u) + 2u] = pixel[0];     // B
-                    destination[(x * 4u) + 3u] =
-                        static_cast<u8>((bitsPerPixel == 32u) ? pixel[3] : 255u);
-                }
-            }
-
-            out.Rgba = rgba;
-            out.Width = static_cast<u32>(width);
-            out.Height = height;
-            error = nullptr;
-            return true;
-        }
-
-        bool DecodeTga(const u8* data, u64 size, Image& out, const char*& error) noexcept
-        {
-            out = Image{};
-            error = "TGA: unknown problem";
-
-            if ((data == nullptr) || (size < 18ull))
-            {
-                error = "TGA: too small to hold its header";
-                return false;
-            }
-
-            const u8 idLength = data[0];
-            const u8 colourMapType = data[1];
-            const u8 imageType = data[2];
-            const u32 width = ReadU16(data + 12);
-            const u32 height = ReadU16(data + 14);
-            // Bits per pixel is ONE byte at offset 16; offset 17 is the image
-            // descriptor (origin, interleave). Reading a u16 there swallows the
-            // descriptor into the depth - which made every top-left-origin file
-            // fail the depth check, because 24 | (0x20 << 8) is not 24.
-            const u8 depth = data[16];
-            const u8 descriptor = data[17];
-
-            if (colourMapType != 0u)
-            {
-                error = "TGA: colour-mapped files are not supported";
-                return false;
-            }
-            if (imageType != 2u)
-            {
-                error = "TGA: only uncompressed true-colour (type 2) is supported";
-                return false;
-            }
-            if ((width == 0u) || (height == 0u) || (width > 4096u) || (height > 4096u))
-            {
-                error = "TGA: implausible dimensions";
-                return false;
-            }
-            if ((depth != 24u) && (depth != 32u))
-            {
-                error = "TGA: only 24/32-bit pixels are supported";
-                return false;
-            }
-
-            const u64 bytesPerPixel = static_cast<u64>(depth) / 8ull;
-            const u64 rowBytes = static_cast<u64>(width) * bytesPerPixel;
-            const u64 pixelOffset = 18ull + static_cast<u64>(idLength);
-            if ((pixelOffset + (rowBytes * height)) > size)
-            {
-                error = "TGA: pixel data runs past the end of the file";
-                return false;
-            }
-
-            // Image descriptor bit 5: set = the first row stored is the TOP row.
-            const bool topDown = ((descriptor & 0x20u) != 0u);
-            const u64 rgbaBytes = static_cast<u64>(width) * static_cast<u64>(height) * 4ull;
-            u8* rgba = static_cast<u8*>(Alloc(rgbaBytes));
-            if (rgba == nullptr)
-            {
-                error = "TGA: out of memory";
-                return false;
-            }
-
-            for (u32 y = 0u; y < height; ++y)
-            {
-                const u32 sourceRow = topDown ? y : (height - 1u - y);
-                const u8* source = data + pixelOffset + (static_cast<u64>(sourceRow) * rowBytes);
-                u8* destination = rgba + (static_cast<u64>(y) * static_cast<u64>(width) * 4ull);
-
-                for (u32 x = 0u; x < width; ++x)
-                {
-                    const u8* pixel = source + (static_cast<u64>(x) * bytesPerPixel);
-                    // TGA stores true-colour pixels as B, G, R too (R, G, B, A for
-                    // 32-bit); the image is RGB, so the endpoints swap.
-                    destination[(x * 4u) + 0u] = pixel[2];     // R
-                    destination[(x * 4u) + 1u] = pixel[1];     // G
-                    destination[(x * 4u) + 2u] = pixel[0];     // B
-                    destination[(x * 4u) + 3u] =
-                        static_cast<u8>((depth == 32u) ? pixel[3] : 255u);
-                }
-            }
-
-            out.Rgba = rgba;
-            out.Width = width;
-            out.Height = height;
-            error = nullptr;
-            return true;
-        }
+        // stb_image.h (v2.34, nothings/stb @21866938dc82, unmodified - its
+        // public-domain dedication rides inside the file) does the decode side:
+        // PNG, JPEG, BMP, TGA raw *and* RLE, GIF, PSD, PNM, HDR, 16-bit - one
+        // audited header linked by this translation unit only. The runtime
+        // still depends on nothing it cannot audit, which was the point of the
+        // original rule; what stays ours is everything the GPU must agree with
+        // us on: the BC1/BC5 encoders, the mip rule, the vtex assembly.
+        //
+        // The orientation contract is unchanged: whatever the file's origin,
+        // the Image comes back with row 0 at the TOP - stb normalizes every
+        // format to top-left first, and the self-test proves it on a bottom-up
+        // BMP and on both TGA origins every run.
 
         bool DecodeTexture(const u8* data, u64 size, Image& out, const char*& error) noexcept
         {
-            // BMP announces itself; TGA has no magic, so anything else goes to the
-            // TGA parser, which reports what its header actually said.
-            if ((data != nullptr) && (size >= 2ull) && (data[0] == 'B') && (data[1] == 'M'))
+            out = Image{};
+            error = "image: unknown problem";
+
+            if ((data == nullptr) || (size == 0ull))
             {
-                return DecodeBmp(data, size, out, error);
+                error = "image: empty file";
+                return false;
             }
-            return DecodeTga(data, size, out, error);
+            if (size > 0x7FFFFFFFull)
+            {
+                error = "image: file larger than 2 GiB";
+                return false;
+            }
+
+            int width = 0;
+            int height = 0;
+            int channels = 0;
+            u8* pixels = stbi_load_from_memory(data, static_cast<int>(size),
+                                               &width, &height, &channels, 4);
+            if (pixels == nullptr)
+            {
+                const char* reason = stbi_failure_reason();
+                error = (reason != nullptr) ? reason : "image: unrecognized format";
+                return false;
+            }
+            if ((width <= 0) || (height <= 0))
+            {
+                stbi_image_free(pixels);
+                error = "image: zero-sized image";
+                return false;
+            }
+
+            const u64 bytes = static_cast<u64>(width) * static_cast<u64>(height) * 4ull;
+            u8* rgba = static_cast<u8*>(Alloc(bytes));
+            if (rgba == nullptr)
+            {
+                stbi_image_free(pixels);
+                error = "image: out of memory";
+                return false;
+            }
+            (void)std::memcpy(rgba, pixels, bytes);
+            stbi_image_free(pixels);
+
+            out.Rgba = rgba;
+            out.Width = static_cast<u32>(width);
+            out.Height = static_cast<u32>(height);
+            error = nullptr;
+            return true;
         }
 
         void FreeImage(Image& image) noexcept
@@ -934,6 +802,33 @@ namespace VZ
                 return kOffset + kPixels;
             }
 
+            // A solid 8 x 8 24-bit TGA in RLE (type 10): one run packet per
+            // scanline, eight pixels each - the packing this pipeline used to
+            // refuse by policy and now reads through stb_image.
+            u32 BuildTestTga24RleSolid(u8* out) noexcept
+            {
+                constexpr u32 kWidth = 8u;
+                constexpr u32 kHeight = 8u;
+                constexpr u32 kOffset = 18u;
+
+                for (u32 byte = 0u; byte < (kOffset + (kHeight * 4u)); ++byte) out[byte] = 0u;
+                out[2] = 10u;                          // RLE true-colour
+                out[12] = static_cast<u8>(kWidth);
+                out[14] = static_cast<u8>(kHeight);
+                out[16] = 24u;
+                out[17] = 0x00u;                       // bottom-left origin
+
+                u32 at = kOffset;
+                for (u32 row = 0u; row < kHeight; ++row)
+                {
+                    out[at++] = static_cast<u8>(0x80u | (kWidth - 1u));  // run of 8
+                    out[at++] = 7u;                        // B
+                    out[at++] = 111u;                      // G
+                    out[at++] = 222u;                      // R
+                }
+                return at;
+            }
+
             bool PixelMatches(const Image& image, u32 x, u32 y,
                               u8 red, u8 green, u8 blue) noexcept
             {
@@ -953,7 +848,7 @@ namespace VZ
                 const u32 size = BuildTestBmp24(file, false);
                 Image image;
                 const char* error = nullptr;
-                checks.Expect(DecodeBmp(file, size, image, error), "bmp24 decodes");
+                checks.Expect(DecodeTexture(file, size, image, error), "bmp24 decodes");
                 if (image.Rgba != nullptr)
                 {
                     // Row 0 must be the image's TOP: (0,0) has G = 0, (0,7) G = 210.
@@ -968,9 +863,18 @@ namespace VZ
                 FreeImage(image);
 
                 const u32 badSize = BuildTestBmp24(file, true);
-                checks.Expect(!DecodeBmp(file, badSize, image, error) &&
+                checks.Expect(!DecodeTexture(file, badSize, image, error) &&
                               (error != nullptr),
                               "bmp rejects compressed files");
+                FreeImage(image);
+
+                // Bytes that are no format at all: every loader must decline
+                // them - an all-zero header fails even the TGA fallback's own
+                // field checks, so `error` always says something.
+                u8 junk[32];
+                for (u32 byte = 0u; byte < 32u; ++byte) junk[byte] = 0u;
+                checks.Expect(!DecodeTexture(junk, 32ull, image, error) &&
+                              (error != nullptr), "rejects unrecognized bytes");
                 FreeImage(image);
             }
 
@@ -981,23 +885,26 @@ namespace VZ
                 const char* error = nullptr;
 
                 u32 size = BuildTestTga24(file, false, false);      // bottom-left origin
-                checks.Expect(DecodeTga(file, size, image, error), "tga24 bottom-left decodes");
+                checks.Expect(DecodeTexture(file, size, image, error), "tga24 bottom-left decodes");
                 checks.Expect(image.Rgba != nullptr &&
                               PixelMatches(image, 0u, 0u, 0u, 0u, 7u),
                               "tga24 bottom-left flips to top-first");
                 FreeImage(image);
 
                 size = BuildTestTga24(file, true, false);           // top-left origin
-                checks.Expect(DecodeTga(file, size, image, error), "tga24 top-left decodes");
+                checks.Expect(DecodeTexture(file, size, image, error), "tga24 top-left decodes");
                 checks.Expect(image.Rgba != nullptr &&
                               PixelMatches(image, 7u, 7u, 140u, 210u, 7u),
                               "tga24 top-left keeps its order");
                 FreeImage(image);
 
-                size = BuildTestTga24(file, false, true);           // RLE, rejected
-                checks.Expect(!DecodeTga(file, size, image, error) && (error != nullptr),
-                              "tga rejects RLE files");
+                size = BuildTestTga24RleSolid(file);                // valid RLE stream
+                checks.Expect(DecodeTexture(file, size, image, error), "tga RLE decodes");
+                checks.Expect(image.Rgba != nullptr &&
+                              PixelMatches(image, 0u, 0u, 222u, 111u, 7u),
+                              "tga RLE pixel correct");
                 FreeImage(image);
+
             }
 
             // ---- BC1 ---------------------------------------------------------
