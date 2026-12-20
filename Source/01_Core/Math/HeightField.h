@@ -4,6 +4,20 @@
 #include <cmath>
 #include <cstdint>
 
+// The generator runs under /fp:precise semantics even though the engine compiles the
+// rest of itself with /fp:fast (Directory.Build.props). The bake is a feedback system:
+// 131 072 droplets whose path decisions branch on float comparisons, then a thermal
+// pass routing scree along an envelope built from those heights - an FMA fusion or a
+// reassociation anywhere in it changes the rounding, the droplets take different
+// channels, and the two CI configurations bake two different worlds (measured: with
+// fusion the field peaks at 26613 cm, without it at 26529 cm, and every field pin -
+// landmarks, frustum probes, the spawn ground under the camera - would then have to
+// mean two different numbers). Precise regions keep Release, Debug and the g++ harness
+// (-ffp-contract=off) on the same bits. The engine's hot paths keep their fast math.
+#ifdef _MSC_VER
+#pragma float_control(precise, on)
+#endif
+
 //
 // HeightField.h - the world height field, shared by the asset cooker and the runtime.
 //
@@ -874,3 +888,10 @@ namespace VZ
         }
     }
 }
+
+// End of the precise region: everything this header declared keeps /fp:precise
+// semantics, the rest of the including translation unit returns to the project's
+// /fp:fast model it had before the include.
+#ifdef _MSC_VER
+#pragma float_control(precise, off)
+#endif

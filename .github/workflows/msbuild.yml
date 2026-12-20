@@ -1601,7 +1601,7 @@ jobs:
           if ($run.Trace.IndexOf($prefix) -lt 0) {
             Stop-WithTrace "base $($level.Lod) did not report itself (expected '$prefix...')" $run.Trace
           }
-          $suffix = "$($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
+          $suffix = "$($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.4, -360.0)"
           if ($run.Trace.IndexOf($suffix) -lt 0) {
             Stop-WithTrace "base $($level.Lod) did not report its seams, centre and camera (expected '...$suffix')" $run.Trace
           }
@@ -1661,7 +1661,7 @@ jobs:
         if ($auto.Trace.IndexOf($autoPrefix) -lt 0) {
           Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoPrefix...')" $auto.Trace
         }
-        $autoSuffix = '79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
+        $autoSuffix = '79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.4, -360.0)'
         if ($auto.Trace.IndexOf($autoSuffix) -lt 0) {
           Stop-WithTrace "the default run did not report its seams, centre and camera (expected '...$autoSuffix')" $auto.Trace
         }
