@@ -20,11 +20,18 @@ test -s harness/helpers.inc
 test -s harness/test.inc
 grep -q "RunTerrainLodTest" harness/test.inc
 
-g++ -std=c++20 -O2 -msse4.1 -mavx2 -Wall -Wextra -Wno-unknown-pragmas \
+# -ffp-contract=off: MSVC compiles /fp:precise with no FMA fusion, and the erosion's
+# feedback loops would amplify any rounding difference into different channels - the
+# harness has to measure the same field CI bakes.
+g++ -std=c++20 -O2 -msse4.1 -mavx2 -ffp-contract=off -Wall -Wextra -Wno-unknown-pragmas \
     -I Source -I harness/stubs \
     harness/main.cpp \
     harness/link_stubs.cpp \
     Source/03_Renderer/TerrainPass.cpp \
     -o harness/terrain_lod_test
 
+g++ -std=c++20 -O2 -msse4.1 -mavx2 -ffp-contract=off -Wall -Wextra \
+    -I Source harness/bake_heightmap.cpp -o harness/bake_heightmap
+
+./harness/bake_heightmap
 ./harness/terrain_lod_test

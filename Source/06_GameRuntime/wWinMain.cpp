@@ -3130,8 +3130,10 @@ int WINAPI wWinMain(
     // climb with the ground instead of finding a stale "base LOD 0" under the window.
     VZ::u32 printedTerrainBase = 0xFFFFFFFFu;
     bool printedTerrainAuto = false;
-    VZ::u32 baselineDrawn = 0;      // coverage of the first frame (occlusion off)
+    VZ::u32 baselineDrawn = 0;      // coverage of the reference frame (occlusion off)
     VZ::u32 baselineTotal = 0;
+    VZ::f32 baselineYaw = camera.Yaw();              // where that reference was
+    VZ::Vec3d baselineEye = camera.WorldPosition();  // captured from
 
     // What the automated freeze test compares: where the camera stood when the cull
     // camera was pinned, and where object 0 was then (as its camera-relative centre).
@@ -3437,7 +3439,65 @@ int WINAPI wWinMain(
         // culling enabled a winding mistake draws nothing at all, and with GPU-side
         // culling a plane mistake does the same - "nothing at all" looks exactly
         // like a successful launch from the outside.
-        const bool captureThisFrame = options.SmokeTest && (framesPresented == 0u);
+        // The reference for the coverage comparison is captured at frame one, but a
+        // long automated run turns the camera: two views hundreds of degrees apart
+        // are two different pictures - the horizon moves and the sky (the clear
+        // colour, which is not "drawn") grows and shrinks - so the 2 % tolerance,
+        // which only ever meant "the camera moved a few centimetres", starts
+        // measuring the turn instead of the pyramid. When the camera has actually
+        // travelled since the reference, the frame before the last one re-captures
+        // the reference with occlusion off, at the final pose; the last frame then
+        // compares against a picture of its own view, which is what the check was
+        // always meant to judge: that the pyramid removed nothing that was on
+        // screen. Static runs never leave the reference, so they keep the exact
+        // frame-one behaviour they were tuned on.
+        const VZ::Vec3d eyeNow = camera.WorldPosition();
+        const VZ::f32 yawDelta = camera.Yaw() - baselineYaw;
+        const VZ::f64 eyeDeltaX = eyeNow.x - baselineEye.x;
+        const VZ::f64 eyeDeltaY = eyeNow.y - baselineEye.y;
+        const VZ::f64 eyeDeltaZ = eyeNow.z - baselineEye.z;
+        const bool cameraLeftReference =
+            ((yawDelta > 0.02f) || (-yawDelta > 0.02f)) ||
+            (((eyeDeltaX * eyeDeltaX) + (eyeDeltaY * eyeDeltaY) +
+              (eyeDeltaZ * eyeDeltaZ)) > 1.0);
+        constexpr VZ::u32 kStatsTailFrames = 8u;
+        // Every frame of the tail that would compare against a reference the camera
+        // has long left re-captures that reference instead - except the final frame,
+        // which must be the one that compares. The pyramid and its matrix stay a
+        // consistent pair while occlusion is off (SceneRenderer gates both together),
+        // so phase 1 of the final frame tests against the last reference's depth and
+        // phase 2 re-checks its rejects against this frame's fresh pyramid: exactly
+        // the staleness the two-phase design exists to absorb.
+        const bool rebaselineThisFrame =
+            options.SmokeTest && !options.Freeze && (framesPresented > 0u) &&
+            (framesPresented + 1u < options.SmokeFrameCount) &&
+            ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount) &&
+            cameraLeftReference;
+        const bool captureThisFrame = options.SmokeTest &&
+                                      ((framesPresented == 0u) || rebaselineThisFrame);
+
+        // The last frames of an automated run say out loud which way the coverage
+        // reference is going: a turning run must re-capture it at the final pose,
+        // and this line is how a run that did not (or did) is told apart in the
+        // trace without a debugger.
+        if (options.SmokeTest &&
+            ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount))
+        {
+            wchar_t coverage[224] = {};
+            VZ::u32 coverageLength = 0;
+            AppendText(coverage, 224, coverageLength, L"coverage: frame ");
+            AppendUnsigned(coverage, 224, coverageLength, framesPresented);
+            AppendText(coverage, 224, coverageLength, L" of ");
+            AppendUnsigned(coverage, 224, coverageLength, options.SmokeFrameCount);
+            AppendText(coverage, 224, coverageLength, L", rebaseline ");
+            AppendAscii(coverage, 224, coverageLength, rebaselineThisFrame ? "yes" : "no");
+            AppendText(coverage, 224, coverageLength, L", left reference ");
+            AppendAscii(coverage, 224, coverageLength, cameraLeftReference ? "yes" : "no");
+            AppendText(coverage, 224, coverageLength, L", yaw delta ");
+            AppendFixed2(coverage, 224, coverageLength, yawDelta);
+            VZ::StartupTrace::Write(coverage);
+            VZ::StartupTrace::Write(L"\n");
+        }
 
         // Also ask for the numbers on the very last frame of a long run: the scene
         // disappearing after a while is exactly what a first-frame-only check cannot
@@ -3447,7 +3507,6 @@ int WINAPI wWinMain(
         // wall, nothing opened up, and "0 rescued" says nothing about whether the
         // second dispatch works. Eight frames of tail make the statistic stable
         // without turning every frame of a 240-frame run into a GPU stall.
-        constexpr VZ::u32 kStatsTailFrames = 8u;
         const bool lastSmokeFrame = options.SmokeTest &&
                                     ((framesPresented + kStatsTailFrames) >= options.SmokeFrameCount);
         // A frozen run asks for no readback. Everything its gate needs (how far the
@@ -3475,6 +3534,12 @@ int WINAPI wWinMain(
                                       !options.Freeze;
         const bool captureAnyFrame = captureThisFrame || captureLastFrame;
 
+        // The reference frame is drawn with the pyramid switched off - frame one
+        // has no pyramid yet, a re-captured reference disables it for that frame
+        // and puts it straight back on afterwards.
+        const bool occlusionWasOn = rebaselineThisFrame && renderer->OcclusionEnabled();
+        if (occlusionWasOn) renderer->SetOcclusionEnabled(false);
+
         if (!renderer->RenderFrame(camera, clearColor, captureAnyFrame))
         {
             // The old code broke out of the loop and said nothing, so "the window
@@ -3496,6 +3561,7 @@ int WINAPI wWinMain(
             presented = false;
             break;
         }
+        if (occlusionWasOn) renderer->SetOcclusionEnabled(true);
         ++framesPresented;
 
         // Periodic, CPU-side-only status: frames, frame time and how much of the
@@ -3678,12 +3744,15 @@ int WINAPI wWinMain(
                     break;
                 }
 
-                // Frame one is the reference: it was drawn with occlusion off, so its
-                // coverage is what the frame looks like when nothing is culled.
+                // Frame one - or a reference re-captured at the final pose of a
+                // turning run - is drawn with occlusion off, so its coverage is what
+                // the frame looks like when nothing is culled.
                 if (captureThisFrame)
                 {
                     baselineDrawn = drawn;
                     baselineTotal = total;
+                    baselineYaw = camera.Yaw();
+                    baselineEye = camera.WorldPosition();
                 }
                 else if (renderer->CullFrozen())
                 {

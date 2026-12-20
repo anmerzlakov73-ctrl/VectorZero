@@ -115,6 +115,7 @@ namespace VZ
         // mouse, the keys) keeps flying, so the culled geometry can be inspected from
         // any angle.
         bool ToggleOcclusion() noexcept { return m_Scene.ToggleOcclusion(); }
+        void SetOcclusionEnabled(bool enabled) noexcept { m_Scene.SetOcclusionEnabled(enabled); }
 
         // ---- terrain: the clipmap rings ---------------------------------------
         // 'G' flips the ground between solid fill and wireframe. Both PSOs are built

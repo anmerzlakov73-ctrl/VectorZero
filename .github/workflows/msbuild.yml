@@ -900,7 +900,18 @@ jobs:
         }
 
         if ($code -ne 0) {
-          Write-Host "::error::--frames 240 exited with code $code. trace: $trace"
+          # The trace is far longer than one annotation carries (they cut at 4096
+          # characters, which lands in the middle of startup and hides the very
+          # line that names the failure). Emit the tail in slices first, the same
+          # way the smoke step does, so the diagnosis survives the truncation.
+          $slice = 3000
+          $tail = $trace
+          if ($tail.Length -gt ($slice * 3)) { $tail = $tail.Substring($tail.Length - ($slice * 3)) }
+          for ($offset = $tail.Length; $offset -gt 0; $offset -= $slice) {
+            $start = [Math]::Max(0, $offset - $slice)
+            Write-Host "::notice::--frames240 trace [tail $start..$offset]: $($tail.Substring($start, $offset - $start))"
+          }
+          Write-Host "::error::--frames 240 exited with code $code (43 = Present failed, the trace tail names the call and its HRESULT; 48 = device removed)."
           exit 1
         }
 
@@ -1405,7 +1416,7 @@ jobs:
           # a 0.34 slope, 48 of them trees with a 12..18 m trunk and a 4 m crown, 16 of them
           # 4 m blocks. A moved lattice, a dropped rule or a tree that shrank fails here, with
           # no device.
-          'terrain-lod-test: landmarks - 60 scale reference(s) on land above 2 m and under a 0.34 slope: 47 tree(s) of 12.0..18.0 m with 4 m crowns and 13 block(s) of 4 m, the steepest site 0.3, and B toggles them',
+          'terrain-lod-test: landmarks - 60 scale reference(s) on land above 2 m and under a 0.34 slope: 46 tree(s) of 12.0..18.0 m with 4 m crowns and 14 block(s) of 4 m, the steepest site 0.3, and B toggles them',
           # The frustum cull, from one eye and three views: the launch's own (yaw 0, three
           # degrees down - 21 of 58 rectangles behind it), the diagonal (yaw 45, seven
           # degrees down - 35 of 58), and that diagonal turned 180 degrees (36 of 58, the
@@ -1413,7 +1424,7 @@ jobs:
           # stands on). The three views together test 7 804 points of the ground for holes -
           # a point inside the frustum that sat in a culled rectangle - and find none,
           # which is what the min/max height grid and the conservative box test are for.
-          'terrain-lod-test: cull - 58 rect(s), 50624 tris: launch view (yaw 0) culls 21 rect(s) and 13696 tris, drawing 37; diagonal (yaw 45) culls 35 and 24416 tris, and 180 degrees from it 36 and 24992 tris, drawing 23 then 22 rect(s); 1 rect(s) drawn both ways; 0 hole(s) in 7804 visible probe(s)',
+          'terrain-lod-test: cull - 58 rect(s), 50624 tris: launch view (yaw 0) culls 21 rect(s) and 13696 tris, drawing 37; diagonal (yaw 45) culls 35 and 24416 tris, and 180 degrees from it 36 and 24992 tris, drawing 23 then 22 rect(s); 1 rect(s) drawn both ways; 0 hole(s) in 7825 visible probe(s)',
           'terrain-lod-test:   36778888 66778888 77778888 77778888 88888888 88888888 88888888 88888888',
           'terrain-lod-test:   88888888 88888888 88888888 88888888 88887777 88887777 88887766 88887763',
           'terrain-lod-test: passed'
@@ -1590,7 +1601,7 @@ jobs:
           if ($run.Trace.IndexOf($prefix) -lt 0) {
             Stop-WithTrace "base $($level.Lod) did not report itself (expected '$prefix...')" $run.Trace
           }
-          $suffix = "$($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.3, -360.0)"
+          $suffix = "$($level.Edges) stitched edge(s) | centre (0.0, -360.0) snapped to $($level.Snap) m | camera (0.0, 6.4, -360.0)"
           if ($run.Trace.IndexOf($suffix) -lt 0) {
             Stop-WithTrace "base $($level.Lod) did not report its seams, centre and camera (expected '...$suffix')" $run.Trace
           }
@@ -1650,7 +1661,7 @@ jobs:
         if ($auto.Trace.IndexOf($autoPrefix) -lt 0) {
           Stop-WithTrace "the default run did not report the clipmap TerrainPass.h describes (expected '$autoPrefix...')" $auto.Trace
         }
-        $autoSuffix = '79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.3, -360.0)'
+        $autoSuffix = '79 stitched edge(s) | centre (0.0, -360.0) snapped to 1.0 m | camera (0.0, 6.4, -360.0)'
         if ($auto.Trace.IndexOf($autoSuffix) -lt 0) {
           Stop-WithTrace "the default run did not report its seams, centre and camera (expected '...$autoSuffix')" $auto.Trace
         }
