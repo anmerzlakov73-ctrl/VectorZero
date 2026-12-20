@@ -18,6 +18,15 @@
     <ClInclude Include="DemoRenderer.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
+    <ClInclude Include="$(VZ_ShaderSource)\*.hlsl">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
+    <ClInclude Include="$(VZ_ShaderSource)\*.hlsli">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
+    <ClInclude Include="$(VZ_ShaderSource)\shaders.manifest">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
     <ClCompile Include="wWinMain.cpp">
       <Filter>Исходные файлы</Filter>
     </ClCompile>
