@@ -250,6 +250,20 @@
     <VZ_CookedOutput Include="$(VZ_RootDir)Assets\Cooked\Meshes\unit_cube.meshlets.bin" />
   </ItemGroup>
 
+  <!-- Shader sources as first-class ClInclude items, for the IDE's up-to-date check
+       only: that check knows the standard item types, and CookShaders is a custom
+       target it cannot see. Without these entries a pulled or edited .hlsl leaves the
+       project "up to date", Visual Studio skips the build entirely, CookShaders never
+       runs, and the runtime keeps loading the previous DXIL - every shader fix would
+       then look like it did nothing. The cook itself stays incremental through the
+       CookShaders Inputs/Outputs below; these items only guarantee that the build is
+       invoked at all. -->
+  <ItemGroup>
+    <ClInclude Include="$(VZ_ShaderSource)\*.hlsl" />
+    <ClInclude Include="$(VZ_ShaderSource)\*.hlsli" />
+    <ClInclude Include="$(VZ_ShaderSource)\shaders.manifest" />
+  </ItemGroup>
+
   <Target Name="CookShaders" BeforeTargets="ClCompile" DependsOnTargets="ResolveProjectReferences"
           Inputs="@(VZ_ShaderInput)"
           Outputs="@(VZ_CookedOutput)">
