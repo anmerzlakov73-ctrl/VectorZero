@@ -8,11 +8,15 @@
 // material now answers to more than height:
 //
 //   normal      the height field's gradient, per pixel, from four taps one full texel out
-//               (2 m - the data's own step), plus the detail relief's analytic micro-slope
-//               folded in through the tangent plane while the camera is close enough to
-//               see it; past 200 m the relief fades and the macro gradient is the normal.
-//               Nothing is interpolated from vertices and nothing is ddx of position, so
-//               the 0.5 m clipmap triangles cannot facet the shading.
+//               (2 m - the data's own step) read off a Catmull-Rom bicubic of the field's
+//               knots: the hardware's bilinear is only C0 - creased at every lattice line
+//               - and differencing across those creases drew the ground at low sun as a
+//               parquet of 2 m rectangles, while the bicubic is C1 and its slope is
+//               continuous where the lattice is. Plus the detail relief's analytic
+//               micro-slope folded in through the tangent plane while the camera is close
+//               enough to see it; past 200 m the relief fades and the macro gradient is
+//               the normal. Nothing is interpolated from vertices and nothing is ddx of
+//               position, so the 0.5 m clipmap triangles cannot facet the shading.
 //   micro       procedural relief as three octaves of 3D gradient noise on the world
 //               position - chips at 2.5 m, stones at 0.4 m, grain at 0.06 m - each
 //               faded out with distance, in world space so the same patch of ground has
@@ -24,9 +28,11 @@
 //               the answer to a 2 m height field under half-metre geometry: the
 //               silhouette cannot carry detail finer than its texture, but the *shading*
 //               can, and that is what the eye reads as roughness instead of clay.
-//   cavity      the local curvature of the field, four taps four metres out: a gully is
-//               darker than its walls, a ridge crest lighter than its flanks. It is the
-//               term that makes the water's channels read as channels from the air.
+//   cavity      the local curvature of the field, four taps four metres out - both ends
+//               read off the same C1 surface as the normal, so the cavity carries no
+//               lattice of its own either: a gully is darker than its walls, a ridge
+//               crest lighter than its flanks. It is the term that makes the water's
+//               channels read as channels from the air.
 //   grade       wet dark sand at the waterline and light dry sand above it, dense
 //               tropical green on the wet flat ground in 50..200 m patches that follow a
 //               moisture noise and the slope's aspect, forest on the hills, and
@@ -53,9 +59,12 @@
 //               on the direct-heap path) tilts the macro normal per pixel: RG comes
 //               straight from the hardware (zero decode), z is rebuilt, and the
 //               tilt meets the macro normal by Whiteout blending inside each
-//               triplanar plane's frame - same layer weights, same anti-tiling
-//               taps as the albedo, so the bumps sit under the colour. With no
-//               files the cooker writes a flat (128, 128) stub and
+//               triplanar plane's frame - same layer weights and the albedo's
+//               anti-tiling pattern (straight tap plus a ~37 degree rotated one,
+//               cross-faded by the same ~46 m noise) so the bumps sit under the
+//               colour, but on the normal's own scales: 3.5 m per repeat for the
+//               near tap, 25 m for the macro one. With no files the cooker
+//               writes a flat (128, 128) stub and
 //               HasCustomNormals is 0; that branch is [branch] and adds no sun
 //               lobe, which is why CI's frames still do not change.
 //   air         one directional light from the frame block: N.L - no specular on
@@ -123,8 +132,11 @@ struct TerrainFrame
 ConstantBuffer<TerrainConstants> g_Terrain : register(b0);
 ConstantBuffer<TerrainFrame>     g_Frame   : register(b1);
 
+// The height field, read by Load straight from texel memory: the pixel shader
+// does not filter it itself - TerrainSmooth's bicubic does that arithmetically.
+// (The static linear CLAMP sampler at s0 belongs to the vertex shader, which
+// still samples the field for the mesh; this stage no longer declares it.)
 Texture2D<float> g_Heightmap : register(t1);
-SamplerState     g_LinearClamp : register(s0);
 
 // The cooked terrain albedo: four BC1 layers (sand, grass, dirt, rock) as one
 // Texture2DArray. t2 is root parameter [3] - a single-descriptor table in BOTH binding
@@ -157,26 +169,61 @@ static const float kHalfMetres = 2048.0f;
 static const float kFieldMetres = 4096.0f;
 
 // The radius the field's gradient is read at: one full texel - texelSize 1/2048 of the
-// 4 096 m field, 2 m of world - the step at which the data itself resolves. The height
-// map is hardware-bilinear between texel centres, so a full-texel central difference
-// straddles exactly one texel: its samples land on the field's own knots whenever the
-// pixel does, and every crease the difference has lands on a crease the bilinear surface
-// already has - the gradient reads the slope the filter actually draws, with no lattice
-// of its own. Half a texel read the gradient below the data's resolution and put those
-// creases at the midpoints between centres, a step pattern the surface does not have -
-// the faceting that showed the 0.5 m clipmap triangles. A radius that changed with the
-// ring, or with the distance, would shade the same hill two ways either side of a ring
-// boundary - the one thing this pass cannot afford now that nine rings draw the ground.
+// 4 096 m field, 2 m of world - the step at which the data itself resolves. A radius
+// that changed with the ring, or with the distance, would shade the same hill two ways
+// either side of a ring boundary - the one thing this pass cannot afford now that nine
+// rings draw the ground.
 //
 // Nothing in this file reads the ring, the level, the camera or the frame time except the
 // haze and the relief fade, both of which are functions of the world position (the camera's
 // is a frame constant, so every ring computes the same value for the same pixel).
 static const float kNormalRadiusMetres = kTexelMetres;    // 2 m: one full texel of the field
 
-float TerrainHeight(float2 xz)
+// The field as a surface instead of as a filter: a Catmull-Rom bicubic through the
+// height map's knots - texel (i, j) sits at world (-kHalfMetres + (i + 0.5) * kTexelMetres,
+// ...) - fetched by Load at the knot coordinates. The hardware's bilinear is only C0:
+// continuous in value, creased at every one of the 2 m lattice lines, so any difference
+// taken across the field inherited those creases, and at a low sun the crease lines lit
+// up and the ground read as a parquet of texel-sized rectangles. A Sobel 3x3 over the
+// same bilinear samples would not help - it is still a fixed stencil of the C0 surface
+// and keeps the same creases; the fix has to be in the interpolant. Catmull-Rom is C1
+// (value and slope continuous through every knot), so the four-tap central difference
+// in SurfaceNormal is a difference of a smooth surface and carries no lattice of its
+// own. The taps still stand one full texel out - the data's own step - so the estimate
+// reads the slope at the resolution the field actually has, without the creases.
+float TerrainSmooth(float2 xz)
 {
-    const float2 uv = (xz + float2(kHalfMetres, kHalfMetres)) * (1.0f / kFieldMetres);
-    return g_Heightmap.SampleLevel(g_LinearClamp, uv, 0.0f);
+    const float2 t = (xz + float2(kHalfMetres, kHalfMetres)) * (1.0f / kTexelMetres);
+    const float2 knot = floor(t - 0.5f);    // the lower/left knot of the cell
+    const float2 f = t - 0.5f - knot;       // fraction towards the next knot, [0, 1)
+
+    // Catmull-Rom weights for the four knots {i-1, i, i+1, i+2}: interpolating (the
+    // curve passes through every knot), C1 across the lattice, and local - four knots
+    // of support each way, clamped to the field exactly like the old CLAMP sampler.
+    const float fx = f.x;
+    const float4 wx = float4(-0.5f * fx + (fx * fx) - (0.5f * fx * fx * fx),
+                              1.0f - (2.5f * fx * fx) + (1.5f * fx * fx * fx),
+                              0.5f * fx + (2.0f * fx * fx) - (1.5f * fx * fx * fx),
+                              -(0.5f * fx * fx) + (0.5f * fx * fx * fx));
+    const float fz = f.y;
+    const float4 wz = float4(-0.5f * fz + (fz * fz) - (0.5f * fz * fz * fz),
+                              1.0f - (2.5f * fz * fz) + (1.5f * fz * fz * fz),
+                              0.5f * fz + (2.0f * fz * fz) - (1.5f * fz * fz * fz),
+                              -(0.5f * fz * fz) + (0.5f * fz * fz * fz));
+
+    float height = 0.0f;
+    [unroll]
+    for (int row = 0; row < 4; ++row)
+    {
+        [unroll]
+        for (int col = 0; col < 4; ++col)
+        {
+            const int ix = clamp((int)knot.x + col - 1, 0, 2047);
+            const int iz = clamp((int)knot.y + row - 1, 0, 2047);
+            height += wx[col] * wz[row] * g_Heightmap.Load(int3(ix, iz, 0));
+        }
+    }
+    return height;
 }
 
 // ---- noise ------------------------------------------------------------------------
@@ -369,10 +416,11 @@ float RockCracks(float2 xz)
 
 // The field's normal at a point: the gradient by central differences one full texel out,
 // the data's own step, so the pair straddles exactly one texel and the difference is the
-// slope of the surface the bilinear filter draws - a macro-normal that varies per pixel
-// and has no knowledge of the mesh, which is what keeps the 0.5 m clipmap triangles out
-// of the shading. It turns the ridge lines and the gully walls into slopes instead of
-// flat colour. The detail relief arrives as a ready-made 3D slope
+// slope of the surface the filter draws - a macro-normal that varies per pixel and has
+// no knowledge of the mesh, which is what keeps the 0.5 m clipmap triangles out of the
+// shading. The surface is TerrainSmooth's C1 bicubic, so the slope runs continuous
+// across the lattice: no 2 m crease lines for a low sun to catch. It turns the ridge
+// lines and the gully walls into slopes instead of flat colour. The detail relief arrives as a ready-made 3D slope
 // from DetailRelief - the noise's analytic gradient, so nothing here is finite-differenced
 // and no octave is undersampled - and is folded in through the surface's tangent plane:
 // the component along the normal is dropped, which is what lets one isotropic field bump
@@ -381,10 +429,10 @@ float3 SurfaceNormal(float2 xz, float3 reliefSlope)
 {
     const float e = kNormalRadiusMetres;
 
-    const float hl = TerrainHeight(xz - float2(e, 0.0f));
-    const float hr = TerrainHeight(xz + float2(e, 0.0f));
-    const float hb = TerrainHeight(xz - float2(0.0f, e));
-    const float hf = TerrainHeight(xz + float2(0.0f, e));
+    const float hl = TerrainSmooth(xz - float2(e, 0.0f));
+    const float hr = TerrainSmooth(xz + float2(e, 0.0f));
+    const float hb = TerrainSmooth(xz - float2(0.0f, e));
+    const float hf = TerrainSmooth(xz + float2(0.0f, e));
 
     const float2 gradient = float2(hr - hl, hf - hb) * (1.0f / (2.0f * e));
     const float3 base = normalize(float3(-gradient.x, 1.0f, -gradient.y));
@@ -396,18 +444,20 @@ float3 SurfaceNormal(float2 xz, float3 reliefSlope)
 // ---- cavity ------------------------------------------------------------------------
 //
 // The field's curvature, four taps four metres out: the average of the ring minus the
-// centre. Positive in a gully (the walls stand above the floor), negative on a crest.
-// Measured in metres and faded with the same distance curve as the relief, because past a
-// few hundred metres a four-metre basin is under a pixel and the term would be noise.
+// centre, both ends read off TerrainSmooth's C1 surface so the cavity carries no
+// lattice of its own. Positive in a gully (the walls stand above the floor), negative
+// on a crest. Measured in metres and faded with the same distance curve as the relief,
+// because past a few hundred metres a four-metre basin is under a pixel and the term
+// would be noise.
 
 float Curvature(float2 xz, float distanceMetres)
 {
     const float e = kTexelMetres * 2.0f;
-    const float centre = TerrainHeight(xz);
-    const float around = (TerrainHeight(xz + float2(e, 0.0f)) +
-                          TerrainHeight(xz - float2(e, 0.0f)) +
-                          TerrainHeight(xz + float2(0.0f, e)) +
-                          TerrainHeight(xz - float2(0.0f, e))) * 0.25f;
+    const float centre = TerrainSmooth(xz);
+    const float around = (TerrainSmooth(xz + float2(e, 0.0f)) +
+                          TerrainSmooth(xz - float2(e, 0.0f)) +
+                          TerrainSmooth(xz + float2(0.0f, e)) +
+                          TerrainSmooth(xz - float2(0.0f, e))) * 0.25f;
     const float fade = saturate(1.0f - (distanceMetres * (1.0f / 900.0f)));
     return (around - centre) * fade;
 }
@@ -695,16 +745,43 @@ float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal
 //
 // A BC5 layer stores the tangent normal's xy (the shader never decodes a block:
 // the hardware hands RG straight over); z is rebuilt from them, since a unit
-// sphere only needs two coordinates. The tilt is combined with the macro normal
-// by Whiteout blending - sum the xy lean, multiply the z lean - performed in the
-// frame each triplanar plane defines, with that plane's swizzle carrying the
-// result back to world space. The two anti-tiling taps follow the albedo's
-// exactly (same rotation, same golden-ratio scale, same ~46 m noise), so the
-// bumps stay under the colour wherever the crossfade sits.
+// sphere only needs two coordinates - xy = rg * 2 - 1, z = sqrt(1 - dot(xy, xy)).
+// The tilt is combined with the macro normal by Whiteout blending - sum the xy
+// lean, multiply the z lean - performed in the frame each triplanar plane
+// defines (YZ, XZ, XY: each plane's own swizzle puts its normal on z), with that
+// plane's swizzle carrying the result back to world space. The anti-tiling pair
+// keeps the albedo's pattern - straight tap plus a ~37 degree rotated one,
+// cross-faded by the same ~46 m noise, so the bumps sit under the colour
+// wherever the crossfade sits - but on the normal's own scales: a 3.5 m repeat
+// for the near tap (1024x1024 BC5 at ~3.4 mm a texel, grain the eye resolves
+// from a metre away) and 25 m for the macro tap. The rotated tap's xy arrive in
+// the rotated frame, so UnrotateTangentXy turns them back into the plane's own
+// (u, v) axes before any blending - a gradient of h(R uv) is R-transposed times
+// the image's - or the bumps would lean 37 degrees off the lattice they belong
+// to. Every fetch is a hardware Sample through the anisotropic x8 wrap sampler,
+// never SampleLevel: the baked mip chain is what keeps the repeat from
+// shimmering when the camera pulls back.
+
+// The normal map's own repeat sizes (the albedo keeps its 10 m band): 3.5 m near
+// so a 1024x1024 layer resolves ~3.4 mm texels under the camera, 25 m for the
+// anti-tiling partner so the two lattices sit far apart in scale.
+static const float kNormalTileMetres = 3.5f;
+static const float kNormalMacroTileMetres = 25.0f;
 
 float3 ReconstructTangentZ(float2 xy)
 {
     return float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
+}
+
+// The anti-tiling tap samples at a rotated UV, so its xy are slopes in the rotated
+// frame: h(uv) = hImage(R uv) has gradient R-transposed times the image's. Turn
+// them back into the plane's own (u, v) axes before the blend. Identity for the
+// straight tap (cos = 1, sin = 0), so that path is untouched.
+float3 UnrotateTangentXy(float3 tn, float rotationCos, float rotationSin)
+{
+    return float3((tn.x * rotationCos) + (tn.y * rotationSin),
+                  -(tn.x * rotationSin) + (tn.y * rotationCos),
+                  tn.z);
 }
 
 float3 WhiteoutBlend(float3 macroN, float3 tangentN)
@@ -714,21 +791,28 @@ float3 WhiteoutBlend(float3 macroN, float3 tangentN)
 
 float3 SampleNormalTriplanar(Texture2DArray normals, float3 worldPos, float3 macroN,
                              float layer, float rotationCos, float rotationSin,
-                             float uvScale)
+                             float tileMetres)
 {
     const float3 weights = TriplanarWeights(macroN);
-    const float scale = uvScale / kAlbedoTileMetres;
+    const float scale = 1.0f / tileMetres;
 
-    const float3 tX = ReconstructTangentZ(normals.Sample(
-        g_Aniso, float3(RotateUv(worldPos.zy * scale, rotationCos, rotationSin), layer)).rg);
-    const float3 tY = ReconstructTangentZ(normals.Sample(
-        g_Aniso, float3(RotateUv(worldPos.xz * scale, rotationCos, rotationSin), layer)).rg);
-    const float3 tZ = ReconstructTangentZ(normals.Sample(
-        g_Aniso, float3(RotateUv(worldPos.xy * scale, rotationCos, rotationSin), layer)).rg);
+    // Hardware Sample through the anisotropic x8 wrap sampler (s1) - the filter
+    // and addressing the triplanar projection needs at grazing angles; the mip
+    // chain the cooker baked is what stops the repeat from shimmering.
+    const float3 tX = UnrotateTangentXy(ReconstructTangentZ(normals.Sample(
+        g_Aniso, float3(RotateUv(worldPos.zy * scale, rotationCos, rotationSin), layer)).rg),
+        rotationCos, rotationSin);
+    const float3 tY = UnrotateTangentXy(ReconstructTangentZ(normals.Sample(
+        g_Aniso, float3(RotateUv(worldPos.xz * scale, rotationCos, rotationSin), layer)).rg),
+        rotationCos, rotationSin);
+    const float3 tZ = UnrotateTangentXy(ReconstructTangentZ(normals.Sample(
+        g_Aniso, float3(RotateUv(worldPos.xy * scale, rotationCos, rotationSin), layer)).rg),
+        rotationCos, rotationSin);
 
     // Each plane's swizzle maps its tangent frame onto the world axes (and back:
     // the swizzle is its own inverse), so the whiteout runs in the frame where
-    // the plane's own normal is z.
+    // the plane's own normal is z: the YZ projection lives on x, the XZ on y,
+    // the XY is already aligned.
     const float3 worldX = WhiteoutBlend(macroN.zyx, tX).zyx;
     const float3 worldY = WhiteoutBlend(macroN.xzy, tY).xzy;
     const float3 worldZ = WhiteoutBlend(macroN, tZ);
@@ -744,33 +828,33 @@ float3 SampleTerrainTangentNormal(Texture2DArray normals, float3 worldPos, float
     if (layerWeight.x > 0.002f)
     {
         const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 0.0f,
-                                                      1.0f, 0.0f, 1.0f);
+                                                      1.0f, 0.0f, kNormalTileMetres);
         const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 0.0f,
-                                                     0.7986f, 0.6018f, 0.618034f);
+                                                     0.7986f, 0.6018f, kNormalMacroTileMetres);
         result += layerWeight.x * lerp(straight, rotated, blend);
     }
     if (layerWeight.y > 0.002f)
     {
         const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 1.0f,
-                                                      1.0f, 0.0f, 1.0f);
+                                                      1.0f, 0.0f, kNormalTileMetres);
         const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 1.0f,
-                                                     0.7986f, 0.6018f, 0.618034f);
+                                                     0.7986f, 0.6018f, kNormalMacroTileMetres);
         result += layerWeight.y * lerp(straight, rotated, blend);
     }
     if (layerWeight.z > 0.002f)
     {
         const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 2.0f,
-                                                      1.0f, 0.0f, 1.0f);
+                                                      1.0f, 0.0f, kNormalTileMetres);
         const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 2.0f,
-                                                     0.7986f, 0.6018f, 0.618034f);
+                                                     0.7986f, 0.6018f, kNormalMacroTileMetres);
         result += layerWeight.z * lerp(straight, rotated, blend);
     }
     if (layerWeight.w > 0.002f)
     {
         const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 3.0f,
-                                                      1.0f, 0.0f, 1.0f);
+                                                      1.0f, 0.0f, kNormalTileMetres);
         const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 3.0f,
-                                                     0.7986f, 0.6018f, 0.618034f);
+                                                     0.7986f, 0.6018f, kNormalMacroTileMetres);
         result += layerWeight.w * lerp(straight, rotated, blend);
     }
     return normalize(result);
@@ -797,7 +881,7 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture,
     // the light breaks on are exactly the texture the colour carries.
     //
     // The lighting normal is this per-pixel pair and nothing else: the height map's own
-    // gradient differenced at a full texel (macro), plus DetailRelief's analytic
+    // gradient differenced at a full texel off the C1 bicubic (macro), plus DetailRelief's analytic
     // micro-slope folded in through the tangent plane. No vertex normal is interpolated
     // - VsOutput carries World only - and nothing here is ddx/ddy of the position, so
     // a 0.5 m triangle cannot put a facet into the shading: every pixel's normal is a
