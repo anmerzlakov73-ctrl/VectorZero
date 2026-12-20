@@ -533,9 +533,12 @@ float SrgbEncode(float linearValue)
     return (1.055f * pow(value, 1.0f / 2.4f)) - 0.055f;
 }
 
-float3 LinearToSrgb(float3 linear)
+float3 LinearToSrgb(float3 linearRgb)
 {
-    return float3(SrgbEncode(linear.r), SrgbEncode(linear.g), SrgbEncode(linear.b));
+    // `linear` itself is an HLSL interpolation-modifier keyword, so the parameter is
+    // named linearRgb - a parameter called `linear` does not parse.
+    return float3(SrgbEncode(linearRgb.r), SrgbEncode(linearRgb.g),
+                  SrgbEncode(linearRgb.b));
 }
 
 // One texture repeat every 4 m of world space, on each of the three axis planes,
