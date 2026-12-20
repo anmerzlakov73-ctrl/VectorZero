@@ -481,11 +481,20 @@ namespace VZ
         const bool haveAlbedoPath = DeriveTerrainAssetPath(m_Shaders.Directory(),
                                                            L"terrain_albedo.vtex", albedoPath);
 
+        // The cooked normal map array, same derivation again: next to the blobs,
+        // under Terrain\. Without it the pass still starts - it loads the flat
+        // stub - and the trace says so below.
+        wchar_t normalsPath[512] = {};
+        const bool haveNormalsPath = DeriveTerrainAssetPath(m_Shaders.Directory(),
+                                                            L"terrain_normals.vtex",
+                                                            normalsPath);
+
         if (!m_Terrain.Initialize(device.Device(), m_Shaders, Binding(),
                                   swapChain.RenderTargetFormat(), swapChain.DepthStencilFormat(),
                                   m_Bindless, device.CommandQueue(),
                                   haveTerrainPath ? terrainPath : nullptr,
                                   haveAlbedoPath ? albedoPath : nullptr,
+                                  haveNormalsPath ? normalsPath : nullptr,
                                   L"VectorZero Terrain"))
         {
             m_LastStage = failedStage;
@@ -606,6 +615,30 @@ namespace VZ
             }
             (void)out;
             VZ::StartupTrace::Write(line);
+
+            // And the normal maps, in the same voice: what the pixel shader will
+            // tilt the ground with, or the flat stub it will not tilt at all.
+            wchar_t normalsLine[512] = {};
+            wchar_t* nOut = normalsLine;
+            wchar_t* nEnd = normalsLine + 511;
+            nOut = AppendWideText(nOut, nEnd, L"  terrain: normals BC5_UNORM, 4 layers, ");
+
+            if (TerrainPass::HasCustomNormals())
+            {
+                nOut = AppendWideText(nOut, nEnd,
+                                      L"from the user's maps, whiteout triplanar + aniso x8\n");
+            }
+            else
+            {
+                nOut = AppendWideText(nOut, nEnd, L"neutral stub (");
+                nOut = AppendWideText(nOut, nEnd,
+                                      (TerrainPass::LastNormalsProblem() != nullptr)
+                                          ? TerrainPass::LastNormalsProblem()
+                                          : L"no user *_normal files");
+                nOut = AppendWideText(nOut, nEnd, L"), macro normal only\n");
+            }
+            (void)nOut;
+            VZ::StartupTrace::Write(normalsLine);
         }
 
         {

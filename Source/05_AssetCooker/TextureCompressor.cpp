@@ -414,7 +414,7 @@ namespace VZ
         // ---- mip chains -------------------------------------------------------
 
         u32 BuildMipChain(const Image& base, MipLevel* levels, u32 maxLevels,
-                          const char*& error) noexcept
+                          bool averageInSrgb, const char*& error) noexcept
         {
             error = nullptr;
             if ((base.Rgba == nullptr) || (levels == nullptr) || (maxLevels == 0u))
@@ -465,8 +465,12 @@ namespace VZ
                 {
                     for (u32 x = 0u; x < width; ++x)
                     {
-                        // sRGB -> linear, 2 x 2 box, linear -> sRGB: the average a
-                        // physically lit surface would actually produce.
+                        // Colour layers average in light: sRGB -> linear, 2 x 2
+                        // box, linear -> sRGB - the average a physically lit surface
+                        // would actually produce. Normal-map layers pass
+                        // averageInSrgb = false and get the plain code-space box:
+                        // RG are direction components, not light, and the shader
+                        // rebuilds z from them on sample.
                         f32 sum[3] = { 0.0f, 0.0f, 0.0f };
                         for (u32 tap = 0u; tap < 4u; ++tap)
                         {
@@ -477,8 +481,9 @@ namespace VZ
                                   sourceX) * 4ull);
                             for (u32 channel = 0u; channel < 3u; ++channel)
                             {
-                                sum[channel] += SrgbToLinear(
-                                    static_cast<f32>(texel[channel]) * (1.0f / 255.0f));
+                                const f32 code =
+                                    static_cast<f32>(texel[channel]) * (1.0f / 255.0f);
+                                sum[channel] += averageInSrgb ? SrgbToLinear(code) : code;
                             }
                         }
 
@@ -486,7 +491,10 @@ namespace VZ
                             ((static_cast<u64>(y) * width + x) * 4ull);
                         for (u32 channel = 0u; channel < 3u; ++channel)
                         {
-                            destination[channel] = LinearToSrgb(sum[channel] * 0.25f);
+                            const f32 mean = sum[channel] * 0.25f;
+                            destination[channel] = averageInSrgb
+                                ? LinearToSrgb(mean)                  // u8, 0 .. 255
+                                : static_cast<u8>(mean * 255.0f + 0.5f);
                         }
                         destination[3] = 255u;
                     }
@@ -595,7 +603,7 @@ namespace VZ
         // ---- assembly ---------------------------------------------------------
 
         u64 BuildVTex(const MipLevel* const* layers, u32 layerCount, u32 layerMask,
-                      u32 hasCustomTextures, u8* out, u64 capacity,
+                      u32 hasCustomTextures, u32 format, u8* out, u64 capacity,
                       const char*& error) noexcept
         {
             error = nullptr;
@@ -604,6 +612,12 @@ namespace VZ
                 error = "vtex: exactly four layers are required";
                 return 0ull;
             }
+            if ((format != VTex::kFormatBc1Srgb) && (format != VTex::kFormatBc5Unorm))
+            {
+                error = "vtex: unknown format";
+                return 0ull;
+            }
+            const u64 bytesPerBlock = VTex::BytesPerBlock(format);
 
             const u32 width = layers[0][0].Width;
             const u32 height = layers[0][0].Height;
@@ -641,7 +655,8 @@ namespace VZ
                 }
             }
 
-            const u64 fileBytes = VTex::FileBytes(width, height, mips, layerCount);
+            const u64 fileBytes =
+                VTex::FileBytes(width, height, mips, layerCount, bytesPerBlock);
             if (capacity < fileBytes)
             {
                 error = "vtex: output buffer too small";
@@ -655,7 +670,7 @@ namespace VZ
             header.Height = height;
             header.MipLevels = mips;
             header.LayerCount = layerCount;
-            header.Format = VTex::kFormatBc1Srgb;
+            header.Format = format;
             header.HasCustomTextures = hasCustomTextures;
             header.LayerMask = layerMask;
             std::memcpy(out, &header, sizeof(header));
@@ -667,7 +682,7 @@ namespace VZ
                 for (u32 mip = 0u; mip < mips; ++mip)
                 {
                     const MipLevel& level = layers[layer][mip];
-                    const u64 rowBytes = VTex::Bc1RowBytes(level.Width);
+                    const u64 rowBytes = VTex::BlockRowBytes(level.Width, bytesPerBlock);
                     const u64 rowPitch = VTex::AlignRowPitch(rowBytes);
                     const u32 blocksWide = level.Width / 4u;
                     const u32 blocksHigh = level.Height / 4u;
@@ -693,10 +708,29 @@ namespace VZ
                                 }
                             }
 
-                            u8 encoded[8];
-                            EncodeBc1Block(block, encoded);
-                            u8* destination = payload + (blockX * 8u);
-                            for (u32 byte = 0u; byte < 8u; ++byte)
+                            // BC1 takes the RGBA block as it stands; BC5 takes the
+                            // texels' RG - the tangent normal's xy - as two BC4
+                            // halves, red first (the container's block order).
+                            u8 encoded[16];
+                            u64 encodedBytes = 0ull;
+                            if (bytesPerBlock == 16ull)
+                            {
+                                u8 rg[32];
+                                for (u32 texel = 0u; texel < 16u; ++texel)
+                                {
+                                    rg[(texel * 2u) + 0u] = block[(texel * 4u) + 0u];
+                                    rg[(texel * 2u) + 1u] = block[(texel * 4u) + 1u];
+                                }
+                                EncodeBc5Block(rg, encoded);
+                                encodedBytes = 16ull;
+                            }
+                            else
+                            {
+                                EncodeBc1Block(block, encoded);
+                                encodedBytes = 8ull;
+                            }
+                            u8* destination = payload + (blockX * bytesPerBlock);
+                            for (u64 byte = 0ull; byte < encodedBytes; ++byte)
                             {
                                 destination[byte] = encoded[byte];
                             }
@@ -1156,7 +1190,7 @@ namespace VZ
 
                     MipLevel levels[8] = {};
                     const char* error = nullptr;
-                    const u32 count = BuildMipChain(base, levels, 8u, error);
+                    const u32 count = BuildMipChain(base, levels, 8u, true, error);
                     checks.Expect(count == 2u, "8x8 builds two levels");
 
                     if ((count == 2u) && (levels[1].Rgba != nullptr))
@@ -1170,6 +1204,19 @@ namespace VZ
                         checks.Expect((value >= 185) && (value <= 191),
                                       "mip averages in linear light (~188, not 128)");
                     }
+
+                    // The same chain with the colour rule off: two black and two
+                    // white source texels average to code 128 in plain code space,
+                    // which is what a normal-map layer needs - RG are directions,
+                    // not light, and must not be gamma-warped on the way down.
+                    MipLevel plain[8] = {};
+                    const u32 plainCount = BuildMipChain(base, plain, 8u, false, error);
+                    if ((plainCount == 2u) && (plain[1].Rgba != nullptr))
+                    {
+                        checks.Expect(plain[1].Rgba[0] == 128u,
+                                      "plain mip average is code space (128)");
+                    }
+                    FreeMipChain(plain, plainCount);
                     FreeMipChain(levels, count);
                 }
                 FreeImage(base);
@@ -1236,7 +1283,8 @@ namespace VZ
                     };
                     const char* error = nullptr;
                     const u64 bytes = BuildVTex(layerList, 4u, 0xFu, 1u,
-                                                file, sizeof(file), error);
+                                                VTex::kFormatBc1Srgb, file, sizeof(file),
+                                                error);
                     checks.Expect(bytes == VTex::kStubFileBytes,
                                   "custom 4x4 build has the stub's size");
                     if (bytes > 0ull)
@@ -1251,6 +1299,60 @@ namespace VZ
                 else
                 {
                     checks.Expect(false, "self-test allocations for the custom build");
+                }
+
+                // The BC5 stub: same 1 072-byte file, format 80, flat (128, 128)
+                // tangent normals in every layer.
+                const u64 stubBc5Bytes = VTex::BuildStubBc5(file, sizeof(file));
+                checks.Expect(stubBc5Bytes == VTex::kStubFileBytes,
+                              "bc5 stub is 1072 bytes");
+                if (stubBc5Bytes > 0ull)
+                {
+                    std::memcpy(&header, file, sizeof(header));
+                    checks.Expect((header.Format == VTex::kFormatBc5Unorm) &&
+                                  (header.HasCustomTextures == 0u) &&
+                                  (header.LayerMask == 0u),
+                                  "bc5 stub header (format 80, neutral)");
+                    checks.Expect(std::memcmp(file + sizeof(VTex::Header),
+                                              VTex::kStubBlockBc5,
+                                              sizeof(VTex::kStubBlockBc5)) == 0,
+                                  "bc5 stub payload starts with the flat-normal block");
+                }
+
+                // The same four layers through the BC5 codec - what
+                // terrain_normals.vtex is: format 80, the stub's size (one padded
+                // block row per layer either way), and layer 0's constant RG pattern
+                // surviving exactly through both BC4 halves.
+                if (built)
+                {
+                    const MipLevel* layerList[4] = {
+                        levels[0], levels[1], levels[2], levels[3]
+                    };
+                    const char* error = nullptr;
+                    const u64 bytes = BuildVTex(layerList, 4u, 0xFu, 1u,
+                                                VTex::kFormatBc5Unorm, file, sizeof(file),
+                                                error);
+                    checks.Expect(bytes == VTex::kStubFileBytes,
+                                  "bc5 4x4 build has the stub's size");
+                    if (bytes > 0ull)
+                    {
+                        std::memcpy(&header, file, sizeof(header));
+                        checks.Expect(header.Format == VTex::kFormatBc5Unorm,
+                                      "bc5 build writes format 80");
+
+                        u8 red[16];
+                        u8 green[16];
+                        const u8* block0 = file + sizeof(VTex::Header);
+                        DecodeBc4Reference(block0, red);
+                        DecodeBc4Reference(block0 + 8, green);
+                        bool exact = true;
+                        for (u32 texel = 0u; texel < 16u; ++texel)
+                        {
+                            if ((red[texel] != 0u) || (green[texel] != 128u)) exact = false;
+                        }
+                        checks.Expect(exact,
+                                      "bc5 assembly round-trips layer 0 RG exactly");
+                    }
                 }
 
                 for (u32 layer = 0u; layer < 4u; ++layer) FreeImage(images[layer]);

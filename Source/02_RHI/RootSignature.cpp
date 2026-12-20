@@ -70,10 +70,11 @@ namespace VZ
                                                   const wchar_t* debugName) noexcept
         {
             // The terrain's signature: everything the other passes have, plus the height
-            // field's t1 table with its static linear sampler at s0, and the albedo
-            // array's t2 table with its static anisotropic sampler at s1 (see the
-            // header). Create() starts with Shutdown(), so the flag has to be set from
-            // its result, not before it.
+            // field's t1 table with its static linear sampler at s0, the albedo
+            // array's t2 table, and the normal map array's t3 table - both sharing
+            // the static anisotropic sampler at s1 (see the header). Create() starts
+            // with Shutdown(), so the flag has to be set from its result, not before
+            // it.
             const bool created = Create(device, mode, rootConstantCount, withRootConstantBuffer,
                                         true, debugName);
             m_HasTerrainTextures = created;
@@ -112,16 +113,18 @@ namespace VZ
             const bool unboundedTable =
                 (mode == BindingMode::DescriptorTable) && !withTerrainTextures;
             const u32 parameterCount = 1u + (withRootConstantBuffer ? 1u : 0u) +
-                                       (withTerrainTextures ? 2u : 0u) +
+                                       (withTerrainTextures ? 3u : 0u) +
                                        (unboundedTable ? 1u : 0u);
 
             // ---- 1.1 description (used by the first attempt) --------------------
-            // Five is the ceiling: b0, b1, t1, t2, and - in a non-terrain table-mode
-            // signature - the unbounded t0. Only four can ever be present at once.
-            D3D12_ROOT_PARAMETER1 parameters11[5] = {};
+            // Six is the ceiling: b0, b1, t1, t2, t3, and - in a non-terrain
+            // table-mode signature - the unbounded t0. Only five can ever be
+            // present at once (the terrain signature never carries t0).
+            D3D12_ROOT_PARAMETER1 parameters11[6] = {};
             D3D12_DESCRIPTOR_RANGE1 tableRange11{};
             D3D12_DESCRIPTOR_RANGE1 heightRange11{};
             D3D12_DESCRIPTOR_RANGE1 albedoRange11{};
+            D3D12_DESCRIPTOR_RANGE1 normalsRange11{};
 
             u32 parameterIndex = 0;
 
@@ -183,6 +186,23 @@ namespace VZ
                 parameters11[parameterIndex].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 parameters11[parameterIndex].DescriptorTable.NumDescriptorRanges = 1;
                 parameters11[parameterIndex].DescriptorTable.pDescriptorRanges = &albedoRange11;
+                parameters11[parameterIndex].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                ++parameterIndex;
+
+                // [4] the normal map array: one SRV at t3/space0 - the same shape
+                // as the albedo's t2, and the same dual life: the portable pixel
+                // shader reaches it as a table, the direct-heap one through
+                // ResourceDescriptorHeap[NormalSlot], from one SRV write.
+                normalsRange11.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                normalsRange11.NumDescriptors = 1;
+                normalsRange11.BaseShaderRegister = 3;        // t3
+                normalsRange11.RegisterSpace = 0;
+                normalsRange11.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+                normalsRange11.OffsetInDescriptorsFromTableStart = 0;
+
+                parameters11[parameterIndex].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                parameters11[parameterIndex].DescriptorTable.NumDescriptorRanges = 1;
+                parameters11[parameterIndex].DescriptorTable.pDescriptorRanges = &normalsRange11;
                 parameters11[parameterIndex].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
                 ++parameterIndex;
             }
@@ -281,10 +301,11 @@ namespace VZ
             // Same logical layout, expressed with the types version 1.0 knows: the
             // volatile flag is a 1.1 refinement (it only relaxes renaming rules for
             // the driver), so dropping it keeps the description valid.
-            D3D12_ROOT_PARAMETER parameters10[5] = {};
+            D3D12_ROOT_PARAMETER parameters10[6] = {};
             D3D12_DESCRIPTOR_RANGE tableRange10{};
             D3D12_DESCRIPTOR_RANGE heightRange10{};
             D3D12_DESCRIPTOR_RANGE albedoRange10{};
+            D3D12_DESCRIPTOR_RANGE normalsRange10{};
 
             parameterIndex = 0;
 
@@ -327,6 +348,18 @@ namespace VZ
                 parameters10[parameterIndex].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 parameters10[parameterIndex].DescriptorTable.NumDescriptorRanges = 1;
                 parameters10[parameterIndex].DescriptorTable.pDescriptorRanges = &albedoRange10;
+                parameters10[parameterIndex].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                ++parameterIndex;
+
+                normalsRange10.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                normalsRange10.NumDescriptors = 1;
+                normalsRange10.BaseShaderRegister = 3;        // t3
+                normalsRange10.RegisterSpace = 0;
+                normalsRange10.OffsetInDescriptorsFromTableStart = 0;
+
+                parameters10[parameterIndex].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                parameters10[parameterIndex].DescriptorTable.NumDescriptorRanges = 1;
+                parameters10[parameterIndex].DescriptorTable.pDescriptorRanges = &normalsRange10;
                 parameters10[parameterIndex].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
                 ++parameterIndex;
             }

@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <cstring>
 
-// VTex.h - the cooked terrain texture container, terrain_albedo.vtex: four BC1 layers
-// of one Texture2DArray, written by 05_AssetCooker (Source/05_AssetCooker/
-// TextureCompressor.cpp) and read by TerrainPass::CreateAlbedoTexture.
+// VTex.h - the cooked terrain texture containers: terrain_albedo.vtex (four BC1
+// layers) and terrain_normals.vtex (four BC5 layers), each one Texture2DArray,
+// written by 05_AssetCooker (Source/05_AssetCooker/TextureCompressor.cpp) and read
+// by TerrainPass::CreateAlbedoTexture / CreateNormalsTexture. The Format word says
+// which of the two a file is; everything else about the layout is shared.
 //
 // The format lives in a shared header the same way the height map's does
 // (01_Core/Math/HeightField.h): the cooker lays the file out, the runtime validates
@@ -34,7 +36,8 @@
 //                         CopyTextureRegion from a placed footprint wants, so the
 //                         runtime copies blocks and never decodes anything.
 //
-// A stub file is Header + 4 subresources x 256 bytes = 1 072 bytes.
+// A stub file is Header + 4 subresources x 256 bytes = 1 072 bytes - the same
+// figure for BC1 and BC5: one block row padded to the 256-byte pitch either way.
 
 namespace VZ
 {
@@ -57,6 +60,7 @@ namespace VZ
         constexpr u32 kMagic = 0x58545656u;        // 'VVTX' as it sits in the file
         constexpr u32 kVersion = 1u;
         constexpr u32 kFormatBc1Srgb = 72u;        // DXGI_FORMAT_BC1_UNORM_SRGB
+        constexpr u32 kFormatBc5Unorm = 80u;       // DXGI_FORMAT_BC5_UNORM (normals)
         constexpr u32 kLayerCount = 4u;            // sand, grass, dirt, rock
         constexpr u32 kMinDimension = 4u;          // the chain stops at 4 x 4
         constexpr u32 kMaxDimension = 1024u;
@@ -106,43 +110,82 @@ namespace VZ
             return levels;
         }
 
+        // Bytes one block of the given format holds: BC1 = 8, BC5 = 16.
+        constexpr u64 BytesPerBlock(u32 format) noexcept
+        {
+            return (format == kFormatBc5Unorm) ? 16ull : 8ull;
+        }
+
+        // One block row: width/4 blocks of `bytesPerBlock` bytes each.
+        constexpr u64 BlockRowBytes(u32 mipWidth, u64 bytesPerBlock) noexcept
+        {
+            return static_cast<u64>(mipWidth / 4u) * bytesPerBlock;
+        }
+
         // One BC1 block row: width/4 blocks of 8 bytes.
         constexpr u64 Bc1RowBytes(u32 mipWidth) noexcept
         {
-            return static_cast<u64>(mipWidth / 4u) * 8ull;
+            return BlockRowBytes(mipWidth, 8ull);
+        }
+
+        // One BC5 block row: width/4 blocks of 16 bytes (two BC4 halves).
+        constexpr u64 Bc5RowBytes(u32 mipWidth) noexcept
+        {
+            return BlockRowBytes(mipWidth, 16ull);
         }
 
         // Bytes one subresource occupies in the file: its block rows at the aligned
         // pitch, packed tightly (row pitch is a multiple of 256, so the next
-        // subresource also starts 256-aligned).
-        constexpr u64 SubresourceBytes(u32 mipWidth, u32 mipHeight) noexcept
+        // subresource also starts 256-aligned). The block-size overload serves BC5;
+        // the two-argument form is the BC1 every existing caller means.
+        constexpr u64 SubresourceBytes(u32 mipWidth, u32 mipHeight,
+                                      u64 bytesPerBlock) noexcept
         {
-            return AlignRowPitch(Bc1RowBytes(mipWidth)) * static_cast<u64>(mipHeight / 4u);
+            return AlignRowPitch(BlockRowBytes(mipWidth, bytesPerBlock)) *
+                   static_cast<u64>(mipHeight / 4u);
         }
 
-        constexpr u64 PayloadBytes(u32 width, u32 height, u32 mips, u32 layers) noexcept
+        constexpr u64 SubresourceBytes(u32 mipWidth, u32 mipHeight) noexcept
+        {
+            return SubresourceBytes(mipWidth, mipHeight, 8ull);
+        }
+
+        constexpr u64 PayloadBytes(u32 width, u32 height, u32 mips, u32 layers,
+                                   u64 bytesPerBlock) noexcept
         {
             u64 perLayer = 0ull;
             u32 mipWidth = width;
             u32 mipHeight = height;
             for (u32 mip = 0u; mip < mips; ++mip)
             {
-                perLayer += SubresourceBytes(mipWidth, mipHeight);
+                perLayer += SubresourceBytes(mipWidth, mipHeight, bytesPerBlock);
                 mipWidth >>= 1;
                 mipHeight >>= 1;
             }
             return perLayer * static_cast<u64>(layers);
         }
 
+        constexpr u64 PayloadBytes(u32 width, u32 height, u32 mips, u32 layers) noexcept
+        {
+            return PayloadBytes(width, height, mips, layers, 8ull);
+        }
+
+        constexpr u64 FileBytes(u32 width, u32 height, u32 mips, u32 layers,
+                                u64 bytesPerBlock) noexcept
+        {
+            return static_cast<u64>(sizeof(Header)) +
+                   PayloadBytes(width, height, mips, layers, bytesPerBlock);
+        }
+
         constexpr u64 FileBytes(u32 width, u32 height, u32 mips, u32 layers) noexcept
         {
-            return static_cast<u64>(sizeof(Header)) + PayloadBytes(width, height, mips, layers);
+            return FileBytes(width, height, mips, layers, 8ull);
         }
 
         // Byte offset of one subresource in the payload, in the same order the runtime
         // walks them: index = layer * mips + mip (D3D12CalcSubresource).
         constexpr u64 SubresourceOffset(u32 subresource, u32 width, u32 height,
-                                        u32 mips) noexcept
+                                        u32 mips, u64 bytesPerBlock) noexcept
         {
             const u32 layer = subresource / mips;
             const u32 mip = subresource % mips;
@@ -152,7 +195,7 @@ namespace VZ
             u32 mipHeight = height;
             for (u32 level = 0u; level < mips; ++level)
             {
-                layerBytes += SubresourceBytes(mipWidth, mipHeight);
+                layerBytes += SubresourceBytes(mipWidth, mipHeight, bytesPerBlock);
                 mipWidth >>= 1;
                 mipHeight >>= 1;
             }
@@ -162,11 +205,17 @@ namespace VZ
             mipHeight = height;
             for (u32 level = 0u; level < mip; ++level)
             {
-                offset += SubresourceBytes(mipWidth, mipHeight);
+                offset += SubresourceBytes(mipWidth, mipHeight, bytesPerBlock);
                 mipWidth >>= 1;
                 mipHeight >>= 1;
             }
             return (static_cast<u64>(layer) * layerBytes) + offset;
+        }
+
+        constexpr u64 SubresourceOffset(u32 subresource, u32 width, u32 height,
+                                        u32 mips) noexcept
+        {
+            return SubresourceOffset(subresource, width, height, mips, 8ull);
         }
 
         // The neutral stub every path can build byte-for-byte identically: 4 x 4,
@@ -210,6 +259,49 @@ namespace VZ
                 u8* const subresource = payload + (static_cast<u64>(layer) * rowPitch);
                 std::memcpy(subresource, kStubBlock, sizeof(kStubBlock));
                 for (u64 pad = sizeof(kStubBlock); pad < rowPitch; ++pad)
+                {
+                    subresource[pad] = 0u;
+                }
+            }
+            return bytes;
+        }
+
+        // The neutral BC5 stub: two BC4 halves of a flat (128, 128) tangent normal.
+        // Each half is alpha0 = 128, alpha1 = 127 (the encoder's nudge for a constant
+        // block) with every index 0, so all sixteen texels decode to exactly 128 -
+        // xy = (0, 0) after rg * 2 - 1, z = 1: a surface that points straight up in
+        // tangent space and perturbs nothing. Never sampled when HasCustomTextures is
+        // 0; it exists so the descriptor, the upload and the root table are real.
+        inline constexpr u8 kStubBlockBc5[16] = {
+            0x80, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   // red BC4 half
+            0x80, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00    // green BC4 half
+        };
+
+        // Writes the full BC5 stub file. Same contract as BuildStub.
+        inline u64 BuildStubBc5(u8* out, u64 capacity) noexcept
+        {
+            const u64 bytes = FileBytes(kMinDimension, kMinDimension, 1u, kLayerCount, 16ull);
+            if ((out == nullptr) || (capacity < bytes)) return 0ull;
+
+            Header header{};
+            header.Magic = kMagic;
+            header.Version = kVersion;
+            header.Width = kMinDimension;
+            header.Height = kMinDimension;
+            header.MipLevels = 1u;
+            header.LayerCount = kLayerCount;
+            header.Format = kFormatBc5Unorm;
+            header.HasCustomTextures = 0u;
+            header.LayerMask = 0u;
+            std::memcpy(out, &header, sizeof(header));
+
+            const u64 rowPitch = AlignRowPitch(Bc5RowBytes(kMinDimension));
+            u8* const payload = out + sizeof(Header);
+            for (u32 layer = 0u; layer < kLayerCount; ++layer)
+            {
+                u8* const subresource = payload + (static_cast<u64>(layer) * rowPitch);
+                std::memcpy(subresource, kStubBlockBc5, sizeof(kStubBlockBc5));
+                for (u64 pad = sizeof(kStubBlockBc5); pad < rowPitch; ++pad)
                 {
                     subresource[pad] = 0u;
                 }

@@ -29,8 +29,8 @@
 //       (ByteAddressBuffer g_Vertices[] : register(t0, space0)) with the same
 //       slot number, so the CPU side and the DrawConstants block are identical.
 //
-// Two optional parameters, for the two sampled textures in the tree - both belong
-// to the terrain alone (Terrain.vs.hlsl and Terrain.ps.hlsl):
+// Three optional parameters, for the three sampled textures in the tree - all
+// belong to the terrain alone (Terrain.vs.hlsl and Terrain.ps.hlsl):
 //
 //   [2] D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE holding exactly one SRV at
 //       t1/space0, plus a static linear CLAMP sampler at s0: the world height field
@@ -40,12 +40,16 @@
 //       portable mode, and (via the array's heap slot, which the table also covers)
 //       through ResourceDescriptorHeap[] in the direct-heap mode. Its sampler is
 //       static too: D3D12_FILTER_ANISOTROPIC with MaxAnisotropy 8 at s1.
+//   [4] the same shape at t3/space0: the four BC5 normal map layers as one
+//       Texture2DArray - same dual life (table, or ResourceDescriptorHeap[] via
+//       NormalSlot), same anisotropic sampler at s1.
 //
-// Both tables sit at the same index in both binding modes, so one draw call binds
-// them without knowing which mode is running. A signature with these does *not*
-// also get the unbounded t0 table: an unbounded range from t0 claims the rest of
-// space 0, so ranges at t1 and t2 in the same space would overlap it, and a PSO
-// built against such a signature fails with E_INVALIDARG. The terrain never reads
+// All three tables sit at the same index in both binding modes, so one draw call
+// binds them without knowing which mode is running. A signature with these does
+// *not* also get the unbounded t0 table: an unbounded range from t0 claims the
+// rest of space 0, so ranges at t1, t2 and t3 in the same space would overlap it,
+// and a PSO built against such a signature fails with E_INVALIDARG. The terrain
+// never reads
 // t0 - its table is *not* part of the unbounded range, so the same shaders work
 // through it in either mode, and no shader in the tree needs
 // ResourceDescriptorHeap[] just to reach a texture the CPU filled.
@@ -118,12 +122,13 @@ namespace VZ
                             bool withRootConstantBuffer = true,
                             const wchar_t* debugName = nullptr) noexcept;
 
-            // The same signature plus the terrain's two sampled-resource parameters
+            // The same signature plus the terrain's three sampled-resource parameters
             // described above: [2] the height field's t1 table with its static linear
-            // sampler at s0, and [3] the BC1 albedo array's t2 table with its static
-            // anisotropic (8x) sampler at s1. The terrain is the only caller - the only
-            // pass that reads a texture the CPU filled - and it binds both tables before
-            // every draw, in both binding modes.
+            // sampler at s0, [3] the BC1 albedo array's t2 table, and [4] the BC5
+            // normal map array's t3 table - the last two sharing the static
+            // anisotropic (8x) sampler at s1. The terrain is the only caller - the
+            // only pass that reads textures the CPU filled - and it binds all three
+            // tables before every draw, in both binding modes.
             bool InitializeWithTerrain(ID3D12Device* device,
                                        BindingMode mode,
                                        u32 rootConstantCount,

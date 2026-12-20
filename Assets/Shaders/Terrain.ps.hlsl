@@ -47,8 +47,21 @@
 //               is [branch], so not one albedo fetch is issued - the procedural
 //               grade *is* the shipped look, which is why CI's frames do not change
 //               by a single pixel.
-//   air         one directional light from the frame block: N.L, no specular (the ground
-//               is rough everywhere), plus a hemisphere ambient - sky above, warm bounce
+//   normals     when the user has dropped sand_normal/grass_normal/dirt_normal/
+//               rock_normal files into Assets/Terrain/Textures, the cooker's BC5
+//               array (root parameter [4] at t3; ResourceDescriptorHeap[NormalSlot]
+//               on the direct-heap path) tilts the macro normal per pixel: RG comes
+//               straight from the hardware (zero decode), z is rebuilt, and the
+//               tilt meets the macro normal by Whiteout blending inside each
+//               triplanar plane's frame - same layer weights, same anti-tiling
+//               taps as the albedo, so the bumps sit under the colour. With no
+//               files the cooker writes a flat (128, 128) stub and
+//               HasCustomNormals is 0; that branch is [branch] and adds no sun
+//               lobe, which is why CI's frames still do not change.
+//   air         one directional light from the frame block: N.L - no specular on
+//               the macro path (the ground is rough everywhere), and with the
+//               user's normal maps a faint, tight sun lobe on the perturbed
+//               normal - plus a hemisphere ambient - sky above, warm bounce
 //               below - and a bluish haze that thickens with distance and thins with the
 //               pixel's own height, so valleys pool air and summits stand clear.
 //
@@ -90,6 +103,9 @@ struct TerrainConstants
     uint  AlbedoSlot;       // bindless heap slot of the BC1 albedo array (the direct-heap
                             // entry point reads ResourceDescriptorHeap[AlbedoSlot])
     uint  HasCustomTextures;// 0 = the cooked neutral stub, 1 = the user's texture files
+    uint  NormalSlot;       // bindless heap slot of the BC5 normal array (the direct-
+                            // heap entry point reads ResourceDescriptorHeap[NormalSlot])
+    uint  HasCustomNormals; // 0 = the flat (128,128) stub, 1 = the user's *_normal maps
 };
 
 struct TerrainFrame
@@ -118,6 +134,14 @@ SamplerState     g_LinearClamp : register(s0);
 // - but the table exists in both signatures so Record() binds one handle without
 // knowing which mode the process runs in.
 Texture2DArray<float4> g_AlbedoArray : register(t2);
+
+// The cooked normal map array: four BC5 layers (sand, grass, dirt, rock) as one
+// Texture2DArray. t3 is root parameter [4] - the same single-descriptor table in
+// BOTH binding modes as the albedo's t2, sampled through the same static aniso x8
+// sampler at s1. The direct-heap entry point reaches the same descriptor through
+// ResourceDescriptorHeap[g_Terrain.NormalSlot]. BC5 holds the tangent normal's xy;
+// z is rebuilt on sample, so nothing here ever decodes a block on the CPU.
+Texture2DArray<float4> g_NormalsArray : register(t3);
 SamplerState           g_Aniso       : register(s1);
 
 struct PsInput
@@ -574,15 +598,23 @@ float2 RotateUv(float2 uv, float rotationCos, float rotationSin)
 // One plane of the triplanar projection at an arbitrary rotation and repeat
 // scale: the rotation is what makes the anti-tiling pair below incommensurable
 // with the straight tap instead of a second copy of the same lattice.
-float4 SampleTriplanar(Texture2DArray albedo, float3 worldPos, float3 normal, float layer,
-                       float rotationCos, float rotationSin, float uvScale)
+// The triplanar plane blend: |n|^4 normalised - the plane facing the eye carries
+// the sample, the other two close the seams around corners. Shared by the albedo
+// and the normal map so both project the world the same way.
+float3 TriplanarWeights(float3 normal)
 {
     float3 weights = abs(normal);
     weights *= weights;
     weights *= weights;                     // |n|^4: a sharp but continuous blend
     const float total = weights.x + weights.y + weights.z;
-    weights = (total > 1e-6f) ? (weights / total)
-                              : float3(0.3333f, 0.3333f, 0.3333f);
+    return (total > 1e-6f) ? (weights / total)
+                           : float3(0.3333f, 0.3333f, 0.3333f);
+}
+
+float4 SampleTriplanar(Texture2DArray albedo, float3 worldPos, float3 normal, float layer,
+                       float rotationCos, float rotationSin, float uvScale)
+{
+    const float3 weights = TriplanarWeights(normal);
 
     const float scale = uvScale / kAlbedoTileMetres;
     const float4 alongX = albedo.Sample(
@@ -618,7 +650,9 @@ float4 SampleLayerAntiTiled(Texture2DArray albedo, float3 worldPos, float3 norma
 // hold soil and on the high ground. Weights are normalised to one; a layer whose
 // weight is negligible is not sampled at all, so a beach pixel pays the
 // anti-tiled pair of taps on its dominant planes rather than every layer at once.
-float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal)
+// Shared by the albedo and the normal map: both must pick their layers from the
+// same geography or the bumps would sit where the colour does not.
+float4 TerrainLayerWeights(float3 worldPos, float3 normal)
 {
     const float height = worldPos.y;
     const float steep = saturate((1.0f - normal.y) * 2.2f);
@@ -630,35 +664,124 @@ float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal
     float rockWeight = steep + saturate((height - 90.0f) * (1.0f / 70.0f));
 
     const float total = max(sandWeight + grassWeight + dirtWeight + rockWeight, 1e-4f);
-    sandWeight /= total;
-    grassWeight /= total;
-    dirtWeight /= total;
-    rockWeight /= total;
+    return float4(sandWeight, grassWeight, dirtWeight, rockWeight) * (1.0f / total);
+}
+
+float3 SampleTerrainAlbedo(Texture2DArray albedo, float3 worldPos, float3 normal)
+{
+    const float4 layerWeight = TerrainLayerWeights(worldPos, normal);
 
     float3 colour = float3(0.0f, 0.0f, 0.0f);
-    if (sandWeight > 0.002f)
+    if (layerWeight.x > 0.002f)
     {
-        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 0.0f).rgb * sandWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 0.0f).rgb * layerWeight.x;
     }
-    if (grassWeight > 0.002f)
+    if (layerWeight.y > 0.002f)
     {
-        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 1.0f).rgb * grassWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 1.0f).rgb * layerWeight.y;
     }
-    if (dirtWeight > 0.002f)
+    if (layerWeight.z > 0.002f)
     {
-        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 2.0f).rgb * dirtWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 2.0f).rgb * layerWeight.z;
     }
-    if (rockWeight > 0.002f)
+    if (layerWeight.w > 0.002f)
     {
-        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 3.0f).rgb * rockWeight;
+        colour += SampleLayerAntiTiled(albedo, worldPos, normal, 3.0f).rgb * layerWeight.w;
     }
     return LinearToSrgb(colour);
 }
 
-// One body, two entry points. The parameter is the array either way; how it is
-// reached - heap slot or root table - is the entry point's whole difference, and
-// the #ifdef keeps the 6.0 compile from ever parsing ResourceDescriptorHeap[].
-float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
+// ---- the tangent normal path (HasCustomNormals != 0) -------------------------
+//
+// A BC5 layer stores the tangent normal's xy (the shader never decodes a block:
+// the hardware hands RG straight over); z is rebuilt from them, since a unit
+// sphere only needs two coordinates. The tilt is combined with the macro normal
+// by Whiteout blending - sum the xy lean, multiply the z lean - performed in the
+// frame each triplanar plane defines, with that plane's swizzle carrying the
+// result back to world space. The two anti-tiling taps follow the albedo's
+// exactly (same rotation, same golden-ratio scale, same ~46 m noise), so the
+// bumps stay under the colour wherever the crossfade sits.
+
+float3 ReconstructTangentZ(float2 xy)
+{
+    return float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
+}
+
+float3 WhiteoutBlend(float3 macroN, float3 tangentN)
+{
+    return normalize(float3(macroN.xy + tangentN.xy, macroN.z * tangentN.z));
+}
+
+float3 SampleNormalTriplanar(Texture2DArray normals, float3 worldPos, float3 macroN,
+                             float layer, float rotationCos, float rotationSin,
+                             float uvScale)
+{
+    const float3 weights = TriplanarWeights(macroN);
+    const float scale = uvScale / kAlbedoTileMetres;
+
+    const float3 tX = ReconstructTangentZ(normals.Sample(
+        g_Aniso, float3(RotateUv(worldPos.zy * scale, rotationCos, rotationSin), layer)).rg);
+    const float3 tY = ReconstructTangentZ(normals.Sample(
+        g_Aniso, float3(RotateUv(worldPos.xz * scale, rotationCos, rotationSin), layer)).rg);
+    const float3 tZ = ReconstructTangentZ(normals.Sample(
+        g_Aniso, float3(RotateUv(worldPos.xy * scale, rotationCos, rotationSin), layer)).rg);
+
+    // Each plane's swizzle maps its tangent frame onto the world axes (and back:
+    // the swizzle is its own inverse), so the whiteout runs in the frame where
+    // the plane's own normal is z.
+    const float3 worldX = WhiteoutBlend(macroN.zyx, tX).zyx;
+    const float3 worldY = WhiteoutBlend(macroN.xzy, tY).xzy;
+    const float3 worldZ = WhiteoutBlend(macroN, tZ);
+    return normalize((worldX * weights.x) + (worldY * weights.y) + (worldZ * weights.z));
+}
+
+float3 SampleTerrainTangentNormal(Texture2DArray normals, float3 worldPos, float3 macroN)
+{
+    const float4 layerWeight = TerrainLayerWeights(worldPos, macroN);
+    const float blend = ValueNoise(worldPos.xz * (1.0f / 46.0f));
+
+    float3 result = float3(0.0f, 0.0f, 0.0f);
+    if (layerWeight.x > 0.002f)
+    {
+        const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 0.0f,
+                                                      1.0f, 0.0f, 1.0f);
+        const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 0.0f,
+                                                     0.7986f, 0.6018f, 0.618034f);
+        result += layerWeight.x * lerp(straight, rotated, blend);
+    }
+    if (layerWeight.y > 0.002f)
+    {
+        const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 1.0f,
+                                                      1.0f, 0.0f, 1.0f);
+        const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 1.0f,
+                                                     0.7986f, 0.6018f, 0.618034f);
+        result += layerWeight.y * lerp(straight, rotated, blend);
+    }
+    if (layerWeight.z > 0.002f)
+    {
+        const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 2.0f,
+                                                      1.0f, 0.0f, 1.0f);
+        const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 2.0f,
+                                                     0.7986f, 0.6018f, 0.618034f);
+        result += layerWeight.z * lerp(straight, rotated, blend);
+    }
+    if (layerWeight.w > 0.002f)
+    {
+        const float3 straight = SampleNormalTriplanar(normals, worldPos, macroN, 3.0f,
+                                                      1.0f, 0.0f, 1.0f);
+        const float3 rotated = SampleNormalTriplanar(normals, worldPos, macroN, 3.0f,
+                                                     0.7986f, 0.6018f, 0.618034f);
+        result += layerWeight.w * lerp(straight, rotated, blend);
+    }
+    return normalize(result);
+}
+
+// One body, two entry points. The parameters are the two arrays either way; how
+// they are reached - heap slot or root table - is the entry point's whole
+// difference, and the #ifdef keeps the 6.0 compile from ever parsing
+// ResourceDescriptorHeap[].
+float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture,
+                    Texture2DArray normalsTexture)
 {
     // The wireframe keeps the one bright line colour: it is drawn to be followed, and a
     // 0.5 m cell on a 4 km field is thin enough already.
@@ -681,7 +804,20 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
     // function of its world position alone.
     float grain = 0.0f;
     const float3 reliefSlope = DetailRelief(input.World, distanceMetres, grain);
-    const float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
+    float3 normal = SurfaceNormal(input.World.xz, reliefSlope);
+
+    // The user's tangent normals, when they exist: the macro normal above,
+    // whiteout-blended with the BC5 maps' triplanar tilt - one evaluation feeds
+    // the lambert term, the ambient, the triplanar weights and the sun lobe, so
+    // everything the light touches agrees on which way the ground faces. The flat
+    // stub (HasCustomNormals == 0) takes no branch at all: CI's frames are the
+    // macro normal alone, byte for byte what they were before.
+    [branch]
+    if (g_Terrain.HasCustomNormals != 0u)
+    {
+        normal = SampleTerrainTangentNormal(normalsTexture, input.World, normal);
+    }
+
     const float curvature = Curvature(input.World.xz, distanceMetres);
 
     // The grade first: at HasCustomTextures == 0 it is the whole path. The textured
@@ -711,6 +847,19 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
 
     float3 colour = albedo * ((g_Frame.SunColour.rgb * lambert) + ambient);
 
+    // A tight sun lobe on the perturbed normal - the payoff of the normal maps.
+    // The ground itself is rough (that is why the macro path has no specular at
+    // all), so the highlight is faint and narrow, and it exists only when the
+    // user's maps do: the stub configuration keeps the exact lighting CI pins.
+    [branch]
+    if (g_Terrain.HasCustomNormals != 0u)
+    {
+        const float3 viewDirection = normalize(toCamera);
+        const float3 halfVector = normalize(sunDirection + viewDirection);
+        const float lobe = pow(saturate(dot(normal, halfVector)), 48.0f);
+        colour += g_Frame.SunColour.rgb * (lobe * 0.12f);
+    }
+
     // Haze: what the air does at 200 m and at 4 km. Exponential on distance, linear in the
     // frame's density, so the far rings fade into one colour and the field's edge is the
     // horizon rather than a cut. The weight stops short of the full curve: the haze colour
@@ -737,7 +886,7 @@ float4 ShadeTerrain(PsInput input, Texture2DArray albedoTexture)
 // indexing, works on every binding tier the engine supports.
 float4 PSMainTable(PsInput input) : SV_Target
 {
-    return ShadeTerrain(input, g_AlbedoArray);
+    return ShadeTerrain(input, g_AlbedoArray, g_NormalsArray);
 }
 
 #else
@@ -747,7 +896,8 @@ float4 PSMainTable(PsInput input) : SV_Target
 // is what the SM 6.6 binding model exists for.
 float4 PSMain(PsInput input) : SV_Target
 {
-    return ShadeTerrain(input, ResourceDescriptorHeap[g_Terrain.AlbedoSlot]);
+    return ShadeTerrain(input, ResourceDescriptorHeap[g_Terrain.AlbedoSlot],
+                        ResourceDescriptorHeap[g_Terrain.NormalSlot]);
 }
 
 #endif

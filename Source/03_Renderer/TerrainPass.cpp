@@ -273,7 +273,7 @@ namespace VZ
             VTex::FileBytes(VTex::kMaxDimension, VTex::kMaxDimension,
                             VTex::MipCount(VTex::kMaxDimension, VTex::kMaxDimension),
                             VTex::kLayerCount);
-        constexpr u32 kMaxAlbedoSlices =
+        constexpr u32 kMaxTextureSlices =
             VTex::kLayerCount * VTex::MipCount(VTex::kMaxDimension, VTex::kMaxDimension);
 
         u8 s_AlbedoFile[kMaxAlbedoFileBytes] = {};
@@ -285,12 +285,12 @@ namespace VZ
         const wchar_t* s_AlbedoProblem = nullptr;
         bool s_AlbedoFromFile = false;
 
-        struct AlbedoSlice
+        struct TextureSlice
         {
             const u8* Data;
             u64       Bytes;
         };
-        AlbedoSlice s_AlbedoSlices[kMaxAlbedoSlices] = {};
+        TextureSlice s_AlbedoSlices[kMaxTextureSlices] = {};
         u32 s_AlbedoSliceCount = 0u;
 
         // The neutral stub in slice form: four 4 x 4 BC1 layers, one mip, flag 0.
@@ -481,6 +481,211 @@ namespace VZ
 #endif
         }
 
+        // -----------------------------------------------------------------------
+        // The terrain's normal map array.
+        //
+        // The same container as the albedo's, format 80 (DXGI_FORMAT_BC5_UNORM):
+        // four layers of tangent-space RG, uploaded as blocks and never decoded.
+        // Same rules, same words: a missing, truncated or foreign file is not a
+        // launch failure - it becomes the flat (128, 128) stub with a reason
+        // attached, which is the state a CI run and an empty Textures folder
+        // cook. Either way the draw gets a real t3 and a real [4] table; only
+        // HasCustomNormals differs, and that is one root constant.
+        constexpr u64 kMaxNormalsFileBytes =
+            VTex::FileBytes(VTex::kMaxDimension, VTex::kMaxDimension,
+                            VTex::MipCount(VTex::kMaxDimension, VTex::kMaxDimension),
+                            VTex::kLayerCount, 16ull);
+
+        u8 s_NormalsFile[kMaxNormalsFileBytes] = {};
+        u64 s_NormalsFileBytes = 0ull;
+        u32 s_NormalsWidth = 0u;
+        u32 s_NormalsHeight = 0u;
+        u32 s_NormalsMips = 0u;
+        u8 s_NormalsHasCustom = 0u;
+        const wchar_t* s_NormalsProblem = nullptr;
+        bool s_NormalsFromFile = false;
+
+        TextureSlice s_NormalsSlices[kMaxTextureSlices] = {};
+        u32 s_NormalsSliceCount = 0u;
+
+        // The neutral stub in slice form: four 4 x 4 BC5 layers of flat (128, 128),
+        // one mip, flag 0. Offsets come from the container's own layout math at
+        // sixteen bytes a block, so the slices cannot drift from BuildStubBc5.
+        void UseNormalsStub(const wchar_t* problem) noexcept
+        {
+            s_NormalsProblem = problem;
+            s_NormalsHasCustom = 0u;
+            s_NormalsFromFile = false;
+            s_NormalsFileBytes = VTex::BuildStubBc5(s_NormalsFile, sizeof(s_NormalsFile));
+            s_NormalsWidth = VTex::kMinDimension;
+            s_NormalsHeight = VTex::kMinDimension;
+            s_NormalsMips = 1u;
+            s_NormalsSliceCount = VTex::kLayerCount;
+            for (u32 layer = 0u; layer < VTex::kLayerCount; ++layer)
+            {
+                const u32 subresource = layer * s_NormalsMips;
+                s_NormalsSlices[layer].Data =
+                    s_NormalsFile + sizeof(VTex::Header) +
+                    VTex::SubresourceOffset(subresource, s_NormalsWidth, s_NormalsHeight,
+                                            s_NormalsMips, 16ull);
+                s_NormalsSlices[layer].Bytes =
+                    VTex::SubresourceBytes(s_NormalsWidth, s_NormalsHeight, 16ull);
+            }
+        }
+
+        // Reads the cooked normal map array into s_NormalsFile and slices it. Never
+        // returns false: every failure path installs the flat stub, because a launch
+        // without normal maps is a supported configuration - the shader then lights
+        // the macro normal alone, which is what CI renders.
+        void LoadNormalsVtex(const wchar_t* path) noexcept
+        {
+            s_NormalsProblem = nullptr;
+            s_NormalsFromFile = false;
+
+#if !defined(_MSC_VER)
+            (void)path;
+            UseNormalsStub(L"cooked normal maps need a Windows build");
+#else
+            if ((path == nullptr) || (path[0] == L'\0'))
+            {
+                UseNormalsStub(L"no cooked normal maps were named");
+                return;
+            }
+
+            const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+            {
+                UseNormalsStub(L"the cooked normal maps could not be opened");
+                return;
+            }
+
+            LARGE_INTEGER size{};
+            VTex::Header header{};
+            const wchar_t* problem = nullptr;
+            bool readOk = false;
+
+            do
+            {
+                if ((GetFileSizeEx(file, &size) == FALSE) ||
+                    (size.QuadPart < static_cast<LONGLONG>(sizeof(VTex::Header))))
+                {
+                    problem = L"the cooked normal maps are smaller than their header";
+                    break;
+                }
+
+                DWORD headerRead = 0u;
+                if ((ReadFile(file, &header, static_cast<DWORD>(sizeof(header)),
+                              &headerRead, nullptr) == FALSE) ||
+                    (headerRead != sizeof(header)))
+                {
+                    problem = L"the cooked normal maps header could not be read";
+                    break;
+                }
+
+                // The same gauntlet as the albedo: magic, version, BC5 (the only
+                // format the normal path samples), four layers, power-of-two sides,
+                // a complete mip chain, and a payload that matches the arithmetic.
+                const bool dimensionsPlausible =
+                    (header.Width >= VTex::kMinDimension) &&
+                    (header.Height >= VTex::kMinDimension) &&
+                    (header.Width <= VTex::kMaxDimension) &&
+                    (header.Height <= VTex::kMaxDimension) &&
+                    ((header.Width & (header.Width - 1u)) == 0u) &&
+                    ((header.Height & (header.Height - 1u)) == 0u);
+                const bool mipsMatch =
+                    (header.MipLevels == VTex::MipCount(header.Width, header.Height));
+
+                if (header.Magic != VTex::kMagic)
+                {
+                    problem = L"the cooked normal maps are not a VVTX file";
+                }
+                else if (header.Version != VTex::kVersion)
+                {
+                    problem = L"the cooked normal maps have a version this build does not know";
+                }
+                else if (header.Format != VTex::kFormatBc5Unorm)
+                {
+                    problem = L"the cooked normal maps are not BC5 UNORM";
+                }
+                else if (header.LayerCount != VTex::kLayerCount)
+                {
+                    problem = L"the cooked normal maps do not have exactly four layers";
+                }
+                else if (!dimensionsPlausible)
+                {
+                    problem = L"the cooked normal maps are not a power of two in 4 .. 1024";
+                }
+                else if (!mipsMatch)
+                {
+                    problem = L"the cooked normal maps mip count does not match their size";
+                }
+                else if (size.QuadPart !=
+                         static_cast<LONGLONG>(VTex::FileBytes(header.Width, header.Height,
+                                                               header.MipLevels,
+                                                               header.LayerCount, 16ull)))
+                {
+                    problem = L"the cooked normal maps are not the size their header describes";
+                }
+                if (problem != nullptr) break;
+
+                const u64 payloadBytes = static_cast<u64>(size.QuadPart) -
+                                         static_cast<u64>(sizeof(VTex::Header));
+                if ((sizeof(VTex::Header) + payloadBytes) > kMaxNormalsFileBytes)
+                {
+                    problem = L"the cooked normal maps are larger than this build expects";
+                    break;
+                }
+
+                DWORD payloadRead = 0u;
+                if ((ReadFile(file, s_NormalsFile + sizeof(VTex::Header),
+                              static_cast<DWORD>(payloadBytes), &payloadRead, nullptr) == FALSE) ||
+                    (payloadRead != payloadBytes))
+                {
+                    problem = L"the cooked normal maps payload could not be read";
+                    break;
+                }
+
+                std::memcpy(s_NormalsFile, &header, sizeof(header));
+                s_NormalsFileBytes = static_cast<u64>(size.QuadPart);
+                s_NormalsWidth = header.Width;
+                s_NormalsHeight = header.Height;
+                s_NormalsMips = header.MipLevels;
+                // Same consistency guard as the albedo: flag 1 with an empty mask is
+                // a file the cooker never writes - treat it as the flat stub.
+                s_NormalsHasCustom = static_cast<u8>(
+                    ((header.HasCustomTextures != 0u) && (header.LayerMask != 0u)) ? 1u : 0u);
+                s_NormalsFromFile = true;
+                s_NormalsProblem = nullptr;
+
+                s_NormalsSliceCount = header.LayerCount * header.MipLevels;
+                for (u32 subresource = 0u; subresource < s_NormalsSliceCount; ++subresource)
+                {
+                    s_NormalsSlices[subresource].Data =
+                        s_NormalsFile + sizeof(VTex::Header) +
+                        VTex::SubresourceOffset(subresource, header.Width, header.Height,
+                                                header.MipLevels, 16ull);
+                    s_NormalsSlices[subresource].Bytes =
+                        VTex::SubresourceBytes(VTex::MipDimension(header.Width,
+                                                                  subresource % header.MipLevels),
+                                               VTex::MipDimension(header.Height,
+                                                                  subresource % header.MipLevels),
+                                               16ull);
+                }
+                readOk = true;
+            }
+            while (false);
+
+            (void)CloseHandle(file);
+
+            if (!readOk)
+            {
+                UseNormalsStub((problem != nullptr) ? problem
+                                                    : L"the cooked normal maps could not be read");
+            }
+#endif
+        }
+
         // The general texture upload the albedo array needs: the same one-shot staging
         // copy as UploadHeightmap, but over every subresource of an array. Each layer's
         // rows land at the *device's* footprints - 256-byte row pitch, the runtime's own
@@ -491,7 +696,7 @@ namespace VZ
         bool UploadTextureSlices(ID3D12Device* device,
                                  ID3D12CommandQueue* queue,
                                  ID3D12Resource* texture,
-                                 const AlbedoSlice* slices,
+                                 const TextureSlice* slices,
                                  u32 sliceCount) noexcept
         {
 #if !defined(_MSC_VER)
@@ -499,16 +704,16 @@ namespace VZ
             return false;
 #else
             if ((device == nullptr) || (queue == nullptr) || (texture == nullptr) ||
-                (slices == nullptr) || (sliceCount == 0u) || (sliceCount > kMaxAlbedoSlices))
+                (slices == nullptr) || (sliceCount == 0u) || (sliceCount > kMaxTextureSlices))
             {
                 return false;
             }
 
             D3D12_RESOURCE_DESC desc = texture->GetDesc();
 
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[kMaxAlbedoSlices] = {};
-            UINT rowCounters[kMaxAlbedoSlices] = {};
-            UINT64 rowSizes[kMaxAlbedoSlices] = {};
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[kMaxTextureSlices] = {};
+            UINT rowCounters[kMaxTextureSlices] = {};
+            UINT64 rowSizes[kMaxTextureSlices] = {};
             UINT64 totalBytes = 0ull;
             device->GetCopyableFootprints(&desc, 0u, sliceCount, 0ull, footprints,
                                           rowCounters, rowSizes, &totalBytes);
@@ -648,6 +853,7 @@ namespace VZ
                                  ID3D12CommandQueue* uploadQueue,
                                  const wchar_t* heightmapPath,
                                  const wchar_t* albedoPath,
+                                 const wchar_t* normalsPath,
                                  const wchar_t* debugName) noexcept
     {
         Shutdown();
@@ -719,6 +925,18 @@ namespace VZ
         // fails the launch (missing file = neutral stub = the CI configuration); only
         // the resource or the SRV themselves failing is fatal here.
         if (!CreateAlbedoTexture(device, uploadQueue, bindlessHeap, albedoPath))
+        {
+            m_RootSignature.Shutdown();
+            return false;
+        }
+
+        // ---- the terrain's normal map array ---------------------------------
+        //
+        // Same rule, same position in the sequence: the t3 descriptor exists
+        // before any PSO is validated against the signature that declares it.
+        // LoadNormalsVtex never fails the launch (missing file = flat stub = the
+        // CI configuration); only the resource or the SRV failing is fatal.
+        if (!CreateNormalsTexture(device, uploadQueue, bindlessHeap, normalsPath))
         {
             m_RootSignature.Shutdown();
             return false;
@@ -805,12 +1023,18 @@ namespace VZ
             m_AlbedoTexture->Release();
             m_AlbedoTexture = nullptr;
         }
+        if (m_NormalsTexture != nullptr)
+        {
+            m_NormalsTexture->Release();
+            m_NormalsTexture = nullptr;
+        }
         if (m_BindlessHeap != nullptr)
         {
             // Release() treats kInvalidSlot as a no-op, so a pass that failed before
             // its SRVs were created still shuts down cleanly.
             m_BindlessHeap->Release(m_HeightmapSlot);
             m_BindlessHeap->Release(m_AlbedoSlot);
+            m_BindlessHeap->Release(m_NormalsSlot);
             m_BindlessHeap = nullptr;
         }
         m_HeightmapSlot = 0u;
@@ -818,6 +1042,9 @@ namespace VZ
         m_AlbedoSlot = 0u;
         m_AlbedoTable = D3D12_GPU_DESCRIPTOR_HANDLE{};
         m_HasCustomTextures = 0u;
+        m_NormalsSlot = 0u;
+        m_NormalsTable = D3D12_GPU_DESCRIPTOR_HANDLE{};
+        m_HasCustomNormals = 0u;
         m_WireframeEnabled = false;
         m_Enabled = true;
         m_LandmarksEnabled = false;
@@ -1148,6 +1375,91 @@ namespace VZ
 
     const wchar_t* TerrainPass::LastAlbedoProblem() noexcept { return s_AlbedoProblem; }
     bool TerrainPass::HasCustomAlbedo() noexcept { return (s_AlbedoHasCustom != 0u); }
+
+    bool TerrainPass::CreateNormalsTexture(ID3D12Device* device,
+                                           ID3D12CommandQueue* uploadQueue,
+                                           Rhi::BindlessHeap& bindlessHeap,
+                                           const wchar_t* path) noexcept
+    {
+#if !defined(_MSC_VER)
+        (void)device; (void)uploadQueue; (void)bindlessHeap; (void)path;
+        return false;
+#else
+        if ((device == nullptr) || (uploadQueue == nullptr) || !bindlessHeap.IsValid())
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        // The load never fails: no file, a bad file, a foreign format - all of them
+        // end in the flat (128, 128) stub with a reason attached, the same state a
+        // CI run and an empty Textures folder cook. What the caller gets either way
+        // is a drawable array at t3 and a flag that says which of the two it is.
+        (void)LoadNormalsVtex(path);
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = 1;
+        heap.VisibleNodeMask = 1;
+
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = s_NormalsWidth;
+        desc.Height = s_NormalsHeight;
+        desc.DepthOrArraySize = static_cast<UINT16>(VTex::kLayerCount);
+        desc.MipLevels = static_cast<UINT16>(s_NormalsMips);
+        desc.Format = DXGI_FORMAT_BC5_UNORM;      // the container's kFormatBc5Unorm
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        // COPY_DEST on creation, like the albedo: filled once, and the upload's own
+        // barrier moves it to a shader-read state before the first draw. BC5 blocks
+        // travel exactly as the file packs them - zero decode, on any driver.
+        HRESULT result = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST,
+                                                         nullptr,
+                                                         IID_PPV_ARGS(&m_NormalsTexture));
+        m_LastResult = static_cast<long>(result);
+        if (FAILED(result) || (m_NormalsTexture == nullptr))
+        {
+            m_NormalsTexture = nullptr;
+            return false;
+        }
+        (void)m_NormalsTexture->SetName(L"VectorZero Terrain Normals");
+
+        if (!UploadTextureSlices(device, uploadQueue, m_NormalsTexture, s_NormalsSlices,
+                                 s_NormalsSliceCount))
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        // One array SRV - four slices through a single descriptor - and the GPU
+        // handle root parameter [4] is set from. The same descriptor is what the
+        // direct-heap pixel shader reads through NormalSlot: one write, both modes,
+        // with the same anisotropic x8 filter the albedo array uses (the triplanar
+        // normal projection needs it for the same grazing-angle reasons).
+        m_NormalsSlot = bindlessHeap.CreateTextureArraySrv(m_NormalsTexture,
+                                                           DXGI_FORMAT_BC5_UNORM,
+                                                           VTex::kLayerCount, 0u,
+                                                           s_NormalsMips);
+        if (m_NormalsSlot == Rhi::BindlessHeap::kInvalidSlot)
+        {
+            m_LastResult = static_cast<long>(E_FAIL);
+            return false;
+        }
+
+        m_BindlessHeap = &bindlessHeap;
+        m_NormalsTable = bindlessHeap.GpuHandleFor(m_NormalsSlot);
+        m_HasCustomNormals = s_NormalsHasCustom;
+        return true;
+#endif
+    }
+
+    const wchar_t* TerrainPass::LastNormalsProblem() noexcept { return s_NormalsProblem; }
+    bool TerrainPass::HasCustomNormals() noexcept { return (s_NormalsHasCustom != 0u); }
 
     void TerrainPass::AppendRect(const TerrainDetail::ClippedRect& clipped, u32 ring, u32 lod) noexcept
     {
@@ -1806,6 +2118,11 @@ namespace VZ
         // flags - so this is bound unconditionally, next to the height field.
         commandList->SetGraphicsRootDescriptorTable(3, m_AlbedoTable);
 
+        // [4] once: the normal map array, stub or not - bound unconditionally for
+        // the same reason the albedo table is: a table the signature declares but
+        // a draw never sets is what the debug layer flags.
+        commandList->SetGraphicsRootDescriptorTable(4, m_NormalsTable);
+
         for (u32 index = 0; index < m_RectCount; ++index)
         {
             const Rect& rect = m_Rects[index];
@@ -1843,6 +2160,11 @@ namespace VZ
             // ride b0 because b0 is where per-draw values live and these cost two words.
             draw.AlbedoSlot = m_AlbedoSlot;
             draw.HasCustomTextures = m_HasCustomTextures;
+            // The normal words, for the same reason: b0 is where per-draw values
+            // live, these cost two more of them, and the file cannot change
+            // mid-frame either.
+            draw.NormalSlot = m_NormalsSlot;
+            draw.HasCustomNormals = m_HasCustomNormals;
 
             commandList->SetGraphicsRoot32BitConstants(0, kRootConstantCount, &draw, 0);
             commandList->DrawInstanced(draw.VertexCount, 1u, 0u, 0u);

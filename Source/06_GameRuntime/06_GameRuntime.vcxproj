@@ -246,6 +246,7 @@
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\BuildHiZMips.cs.dxil" />
     <VZ_CookedOutput Include="$(VZ_TerrainOutput)\world.heightmap.bin" />
     <VZ_CookedOutput Include="$(VZ_TerrainOutput)\terrain_albedo.vtex" />
+    <VZ_CookedOutput Include="$(VZ_TerrainOutput)\terrain_normals.vtex" />
     <VZ_CookedOutput Include="$(VZ_RootDir)Assets\Cooked\Meshes\unit_cube.meshlets.bin" />
   </ItemGroup>
 
