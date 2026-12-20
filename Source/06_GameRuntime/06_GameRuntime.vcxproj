@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -217,6 +217,11 @@
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\heightmap.raw" Condition="Exists('$(VZ_TerrainSource)\heightmap.raw')" />
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\Textures\*.tga" Condition="Exists('$(VZ_TerrainSource)\Textures')" />
     <VZ_ShaderInput Include="$(VZ_TerrainSource)\Textures\*.bmp" Condition="Exists('$(VZ_TerrainSource)\Textures')" />
+    <!-- The folder itself, not just the files inside it: deleting a texture changes
+         the folder's timestamp even when both globs above come up empty, so an
+         emptied Textures folder still dirties the cook and the stale custom-texture
+         vtex gets rewritten as the neutral stub instead of surviving the rebuild. -->
+    <VZ_ShaderInput Include="$(VZ_TerrainSource)\Textures" Condition="Exists('$(VZ_TerrainSource)\Textures')" />
     <VZ_ShaderInput Include="$(VZ_CookerExe)" />
     <!-- One line per shaders.manifest row, in the manifest's order: 20 blobs. -->
     <VZ_CookedOutput Include="$(VZ_ShaderOutput)\Mesh.vs.dxil" />

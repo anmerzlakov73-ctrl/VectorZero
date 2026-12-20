@@ -1044,6 +1044,47 @@ namespace VZ
                 }
                 checks.Expect((absolute / 16u) <= 30u,
                               "bc1 gradient mean error <= 30");
+
+                // Bit-order pins: DXT1 puts texel (x, y) at bits 2 * (y * 4 + x), so
+                // (0, 0) sits in the least significant pair and the index block is
+                // written little-endian. The round-trips above decode with the very
+                // traversal the encoder used, so a reversed or transposed order would
+                // pass them and surface only on the GPU, as a mosaic of shuffled
+                // blocks. These three blocks are hand-computed against the spec -
+                // one white texel against fifteen black ones, at (0, 0), at (3, 3)
+                // and at (x=1, y=0) - and compared as exact bytes.
+                const u8 whiteTexel[4] = { 255u, 255u, 255u, 255u };
+                const u8 blackTexel[4] = { 0u, 0u, 0u, 255u };
+                const u32 pinnedTexels[3] = { 0u, 15u, 1u }; // (0,0), (3,3), (x=1, y=0)
+                const u8 pinnedExpected[3][8] = {
+                    { 0xFFu, 0xFFu, 0x00u, 0x00u, 0x54u, 0x55u, 0x55u, 0x55u },
+                    { 0xFFu, 0xFFu, 0x00u, 0x00u, 0x55u, 0x55u, 0x55u, 0x15u },
+                    { 0xFFu, 0xFFu, 0x00u, 0x00u, 0x51u, 0x55u, 0x55u, 0x55u },
+                };
+                const char* const orderNames[3] = {
+                    "bc1 index order: (0,0) in bits 0..1 (spec pin)",
+                    "bc1 index order: (3,3) in bits 30..31 (spec pin)",
+                    "bc1 index order: (x=1,y=0) not transposed (spec pin)",
+                };
+                for (u32 pin = 0u; pin < 3u; ++pin)
+                {
+                    for (u32 texel = 0u; texel < 16u; ++texel)
+                    {
+                        const u8* source =
+                            (texel == pinnedTexels[pin]) ? whiteTexel : blackTexel;
+                        for (u32 channel = 0u; channel < 4u; ++channel)
+                        {
+                            solid[(texel * 4u) + channel] = source[channel];
+                        }
+                    }
+                    EncodeBc1Block(solid, block);
+                    bool exactBytes = true;
+                    for (u32 byte = 0u; byte < 8u; ++byte)
+                    {
+                        if (block[byte] != pinnedExpected[pin][byte]) exactBytes = false;
+                    }
+                    checks.Expect(exactBytes, orderNames[pin]);
+                }
             }
 
             // ---- BC5 ---------------------------------------------------------

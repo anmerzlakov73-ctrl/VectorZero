@@ -442,8 +442,11 @@ namespace VZ
                 s_AlbedoWidth = header.Width;
                 s_AlbedoHeight = header.Height;
                 s_AlbedoMips = header.MipLevels;
-                s_AlbedoHasCustom =
-                    static_cast<u8>((header.HasCustomTextures != 0u) ? 1u : 0u);
+                // A flag of 1 with an empty LayerMask is a file the cooker never
+                // writes (it sets both together): treat it as the stub rather than
+                // sampling an array whose layers the mask says do not exist.
+                s_AlbedoHasCustom = static_cast<u8>(
+                    ((header.HasCustomTextures != 0u) && (header.LayerMask != 0u)) ? 1u : 0u);
                 s_AlbedoFromFile = true;
                 s_AlbedoProblem = nullptr;
 
